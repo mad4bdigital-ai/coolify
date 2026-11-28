@@ -50,6 +50,9 @@ FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 MAX_BYTES = 5 * 1024 * 1024
 REMOTE_SECONDS = 25
+BACKUP_SECONDS = 300
+BACKUP_MAX_BYTES = 4 * 1024**3
+BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/migration-backups"))
 
 
 def scope_for(target_id, scope_id, *, readback=False):
@@ -130,14 +133,59 @@ async def assert_scope(target, scope):
     return root
 
 
+async def save_database_backup(target, wp, scope_id):
+    directory = BACKUP_DIRECTORY
+    if (not directory.is_dir() or directory.is_symlink()
+            or directory.resolve() != directory.absolute()
+            or directory.stat().st_uid != os.geteuid()
+            or directory.stat().st_mode & 0o077):
+        raise ValueError("private_backup_directory_not_ready")
+    name = scope_id.replace(":", "-") + "-" + uuid.uuid4().hex + ".sql"
+    opts, destination = ssh_args(target)
+    cmd = wp + " db export - --quiet --single-transaction --skip-lock-tables"
+    digest = hashlib.sha256()
+    total = 0
+    proc = None
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".partial-", delete=False) as out:
+        temp_path = Path(out.name)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
+                *opts, destination, cmd,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            async with asyncio.timeout(BACKUP_SECONDS):
+                while chunk := await proc.stdout.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > BACKUP_MAX_BYTES:
+                        raise ValueError("database_backup_size_limit")
+                    digest.update(chunk)
+                    out.write(chunk)
+                if await proc.wait() != 0 or total == 0:
+                    raise ValueError("database_backup_failed")
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(temp_path, directory / name)
+            return {"backup_id": name, "sha256": digest.hexdigest(), "bytes": total}
+        except TimeoutError:
+            raise ValueError("database_backup_timeout") from None
+        finally:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            temp_path.unlink(missing_ok=True)
+
+
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
     """Run a predefined, site-scoped readback. No arbitrary shell arguments."""
     try:
         target, scope = scope_for(target_id, scope_id, readback=True)
-        if operation == "migration_preflight" and scope_id not in SCOPES:
+        migration_ops = ("migration_preflight", "database_backup")
+        if operation in migration_ops and scope_id not in SCOPES:
             raise ValueError("migration_staging_only")
+        if operation == "database_backup" and target.get("staging_backup_enabled") is not True:
+            raise ValueError("database_backup_not_enrolled")
         root = await assert_scope(target, scope)
-        if operation == "migration_preflight":
+        if operation in migration_ops:
             wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
             await ssh(target, wp + " core is-installed")
             production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
@@ -152,6 +200,16 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
             if staging_db == production_db:
                 raise ValueError("staging_database_name_matches_production")
             tools = await ssh(target, "if command -v mysqldump >/dev/null 2>&1 && command -v mysql >/dev/null 2>&1; then echo available; else echo unavailable; fi")
+            if operation == "database_backup":
+                if tools != "available":
+                    raise ValueError("mysql_client_tools_unavailable")
+                backup = await save_database_backup(target, wp, scope_id)
+                return {"contract": "mad4b.registry-remote-exec.v1",
+                        "state": "BACKUP_CREATED", "target": target_id,
+                        "scope": scope_id, "operation": operation, **backup,
+                        "database_mutation_performed": False,
+                        "local_artifact_created": True, "mutation_performed": True,
+                        "restore_verified": False, "migration_apply_authorized": False}
             return {"contract": "mad4b.registry-remote-exec.v1",
                     "state": "VERIFIED", "target": target_id, "scope": scope_id,
                     "operation": operation, "result": "staging_identity_and_database_read_verified",

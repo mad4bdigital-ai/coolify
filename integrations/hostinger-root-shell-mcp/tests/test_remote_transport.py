@@ -116,6 +116,32 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["mutation_performed"])
         self.assertEqual(ssh.await_count, 3)
 
+    async def test_database_backup_requires_operator_enrollment(self):
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": ROOT})), \
+             patch("remote_transport.ssh", new=AsyncMock()) as ssh:
+            result = await remote_exec(TARGET, SCOPE, "database_backup")
+        self.assertEqual(result["reason"], "database_backup_not_enrolled")
+        ssh.assert_not_awaited()
+
+    async def test_database_backup_returns_receipt_only(self):
+        fake_target = {"id": TARGET, "port": 65002, "staging_backup_enabled": True}
+        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        receipt = {"backup_id": "test.sql", "sha256": "a" * 64, "bytes": 123}
+        with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.ssh", new=AsyncMock(side_effect=[
+                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", "",
+                 ROOT.removesuffix("/staging") + "/wp-content/uploads",
+                 "https://www.allroyalegypt.com", "production", "staging_db", "production_db",
+                 "available"])), \
+             patch("remote_transport.save_database_backup", new=AsyncMock(return_value=receipt)) as save:
+            result = await remote_exec(TARGET, SCOPE, "database_backup")
+        self.assertEqual(result["state"], "BACKUP_CREATED")
+        self.assertEqual(result["sha256"], receipt["sha256"])
+        self.assertFalse(result["database_mutation_performed"])
+        self.assertFalse(result["migration_apply_authorized"])
+        self.assertTrue(result["local_artifact_created"])
+        save.assert_awaited_once()
+
     async def test_idempotent_existing_artifact(self):
         fake_target = {"id": TARGET, "port": 65002}
         fake_scope = {"root": ROOT}

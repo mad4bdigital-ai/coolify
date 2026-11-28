@@ -48,6 +48,13 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("do-not-return", rendered)
         self.assertNotIn("private", rendered)
 
+    def test_backup_capability_is_explicit_and_ssh_only(self):
+        self.write([self.entry(), self.entry(id="second", staging_backup_enabled=True),
+                    self.entry(id="third", staging_backup_enabled="true"),
+                    self.entry(id="fourth", kind="wordpress", staging_backup_enabled=True)])
+        self.assertEqual([t["staging_backup_enabled"] for t in registry.load_registry()["targets"]],
+                         [False, True, False, False])
+
     def test_duplicate_ids(self):
         self.write([self.entry(), self.entry()])
         with self.assertRaises(ValueError):

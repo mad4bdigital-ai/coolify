@@ -69,6 +69,7 @@ def load_registry() -> dict:
             "port": validate_port(item.get("port")),
             "username": validate_username(item.get("username")),
             "enabled": item.get("enabled", True) is True,
+            "staging_backup_enabled": kind == "ssh" and item.get("staging_backup_enabled") is True,
         })
     return {"targets": targets, "configured": True}
 
