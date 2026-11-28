@@ -31,14 +31,29 @@ SCOPES = {
         "site_uuid": "d745d81f-6fc4-5c6a-99dd-d953c92137bf",
     },
 }
+# Verified production origins for readback; artifact transfer uses SCOPES only.
+PRODUCTION_READ_SCOPES = {
+    "hosting-2:production": {
+        "target_id": "hosting-2",
+        "root": "/home/u948953904/domains/allroyalegypt.com/public_html",
+        "origin": "https://www.allroyalegypt.com",
+    },
+    "hosting-3:production": {
+        "target_id": "hosting-3",
+        "root": "/home/u783534439/domains/egypttourgates.com/public_html",
+        "origin": "https://egypttourgates.com",
+    },
+}
 FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 MAX_BYTES = 5 * 1024 * 1024
 REMOTE_SECONDS = 25
 
 
-def scope_for(target_id, scope_id):
+def scope_for(target_id, scope_id, *, readback=False):
     scope = SCOPES.get(scope_id)
+    if scope is None and readback:
+        scope = PRODUCTION_READ_SCOPES.get(scope_id)
     if not scope or scope["target_id"] != target_id:
         raise ValueError("scope_not_enrolled")
     target = registered_target(target_id)
@@ -101,13 +116,19 @@ async def assert_scope(target, scope):
     actual = await ssh(target, "realpath " + shlex.quote(root + "/wp-content/uploads"))
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
+    if "origin" in scope:
+        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        origin = await ssh(target, wp + " option get home")
+        environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
+        if origin != scope["origin"] or environment != "production":
+            raise ValueError("site_scope_mismatch")
     return root
 
 
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
-    """Run a predefined, Staging-scoped readback. No arbitrary shell arguments."""
+    """Run a predefined, site-scoped readback. No arbitrary shell arguments."""
     try:
-        target, scope = scope_for(target_id, scope_id)
+        target, scope = scope_for(target_id, scope_id, readback=True)
         root = await assert_scope(target, scope)
         if operation == "site_root":
             result = await ssh(target, "realpath " + shlex.quote(root))
