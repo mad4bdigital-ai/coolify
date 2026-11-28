@@ -87,28 +87,22 @@ async def dedicated_client(target, scope, root, expected_db):
     database = await ssh(target, wp + " config get DB_NAME --type=constant")
     if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", database) or hashlib.sha256(database.encode()).hexdigest() != db_hash:
         raise ValueError("database_identity_changed")
-    home = root.split("/domains/", 1)[0]
-    cnf = home + "/.mad4b/staging-db.cnf"
-    quoted = shlex.quote(cnf)
-    check = ("test -f " + quoted + " && test ! -L " + quoted
-             + " && test \"$(realpath " + quoted + ")\" = " + quoted
-             + " && test \"$(stat -c %a " + quoted + ")\" = 600"
-             + " && test \"$(stat -c %u " + quoted + ")\" = \"$(id -u)\" && echo ready")
-    if await ssh(target, check) != "ready":
-        raise ValueError("dedicated_database_credentials_not_ready")
-    client = ("mariadb --defaults-file=" + quoted + " --batch --skip-column-names"
-              + " --raw --binary-mode --local-infile=0 --database=" + shlex.quote(database))
+    # WP-CLI consumes the existing wp-config.php credentials on the remote
+    # host. They are never copied, returned or placed in tool arguments.
+    flags = " --batch --skip-column-names --raw --binary-mode --local-infile=0"
+    client = wp + " db query"
     identity_sql = "SELECT SHA2(CONCAT(@@hostname,':',@@port,'/',DATABASE()),256)"
     wp_identity = await ssh(target, wp + " eval " + shlex.quote(
         "global $wpdb; echo $wpdb->get_var(" + '"' + identity_sql + '"' + ");"))
-    probe = await ssh(target, client + " --execute=" + shlex.quote(
-        identity_sql + "; SHOW GRANTS; SELECT 'MAD4B_GRANTS_END';"))
+    probe = await ssh(target, client + " " + shlex.quote(
+        identity_sql + "; SHOW GRANTS; SELECT 'MAD4B_GRANTS_END';") + flags)
     lines = probe.splitlines()
     if (len(lines) < 3 or not re.fullmatch(r"[a-f0-9]{64}", wp_identity)
             or lines[0] != wp_identity or lines[-1] != "MAD4B_GRANTS_END"
             or not grants_are_scoped(lines[1:-1], database)):
         raise ValueError("dedicated_database_acl_unverified")
-    return client
+    # Use the native stdin import path for both approved SQL artifacts.
+    return wp + " db import - --binary-mode --local-infile=0 --skip-optimization"
 
 
 async def stream_script(target, command, reader, expected_bytes):
