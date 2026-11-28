@@ -77,6 +77,8 @@ async def authenticate_registered_ssh(target_id: str) -> dict:
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
     """Execute a bounded readback on an explicitly enrolled site scope.
 
+    Operations: site_root, wp_cli_version, file_sha256, migration_preflight
+    (Staging identity and database read only; does not authorize writes).
     No arbitrary shell commands, target paths or private keys are accepted.
     """
     return await scoped_remote_exec(target_id, scope_id, operation, filename)

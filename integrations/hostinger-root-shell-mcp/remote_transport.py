@@ -24,11 +24,13 @@ SCOPES = {
         "target_id": "hosting-2",
         "root": "/home/u948953904/domains/allroyalegypt.com/public_html/staging",
         "site_uuid": "49c562d1-8f2f-456f-b454-26816c6ba4cb",
+        "staging_origin": "https://staging.allroyalegypt.com",
     },
     "hosting-3:staging": {
         "target_id": "hosting-3",
         "root": "/home/u783534439/domains/egypttourgates.com/public_html/staging",
         "site_uuid": "d745d81f-6fc4-5c6a-99dd-d953c92137bf",
+        "staging_origin": "https://staging.egypttourgates.com",
     },
 }
 # Verified production origins for readback; artifact transfer uses SCOPES only.
@@ -129,7 +131,22 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
     """Run a predefined, site-scoped readback. No arbitrary shell arguments."""
     try:
         target, scope = scope_for(target_id, scope_id, readback=True)
+        if operation == "migration_preflight" and scope_id not in SCOPES:
+            raise ValueError("migration_staging_only")
         root = await assert_scope(target, scope)
+        if operation == "migration_preflight":
+            wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+            home = await ssh(target, wp + " option get home")
+            environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
+            if home.rstrip("/") != scope["staging_origin"] or environment != "staging":
+                raise ValueError("site_scope_mismatch")
+            await ssh(target, wp + " core is-installed")
+            return {"contract": "mad4b.registry-remote-exec.v1",
+                    "state": "VERIFIED", "target": target_id, "scope": scope_id,
+                    "operation": operation, "result": "staging_identity_and_database_read_verified",
+                    "origin": home, "environment": environment,
+                    "write_authority_evaluated": False, "migration_apply_authorized": False,
+                    "mutation_performed": False}
         if operation == "site_root":
             result = await ssh(target, "realpath " + shlex.quote(root))
         elif operation == "wp_cli_version":

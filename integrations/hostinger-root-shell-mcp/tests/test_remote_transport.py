@@ -49,6 +49,37 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "DENIED")
         self.assertEqual(result["reason"], "operation_not_allowed")
 
+    async def test_migration_preflight_is_read_only(self):
+        fake_target = {"id": TARGET, "port": 65002}
+        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=ROOT)), \
+             patch("remote_transport.ssh", new=AsyncMock(side_effect=[
+                 fake_scope["staging_origin"], "staging", ""])) as ssh:
+            result = await remote_exec(TARGET, SCOPE, "migration_preflight")
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertFalse(result["mutation_performed"])
+        self.assertFalse(result["migration_apply_authorized"])
+        self.assertEqual(ssh.await_count, 3)
+
+    async def test_migration_preflight_rejects_wrong_environment(self):
+        fake_target = {"id": TARGET, "port": 65002}
+        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=ROOT)), \
+             patch("remote_transport.ssh", new=AsyncMock(side_effect=[
+                 fake_scope["staging_origin"], "production"])):
+            result = await remote_exec(TARGET, SCOPE, "migration_preflight")
+        self.assertEqual(result["state"], "DENIED")
+        self.assertEqual(result["reason"], "site_scope_mismatch")
+
+    async def test_migration_preflight_rejects_production_scope(self):
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": ROOT})), \
+             patch("remote_transport.ssh", new=AsyncMock()) as ssh:
+            result = await remote_exec(TARGET, "hosting-2:production", "migration_preflight")
+        self.assertEqual(result["reason"], "migration_staging_only")
+        ssh.assert_not_awaited()
+
     async def test_idempotent_existing_artifact(self):
         fake_target = {"id": TARGET, "port": 65002}
         fake_scope = {"root": ROOT}
