@@ -97,7 +97,7 @@ async def dedicated_client(target, scope, root, expected_db):
     if await ssh(target, check) != "ready":
         raise ValueError("dedicated_database_credentials_not_ready")
     client = ("mariadb --defaults-file=" + quoted + " --batch --skip-column-names"
-              + " --binary-mode --local-infile=0 --database=" + shlex.quote(database))
+              + " --raw --binary-mode --local-infile=0 --database=" + shlex.quote(database))
     identity_sql = "SELECT SHA2(CONCAT(@@hostname,':',@@port,'/',DATABASE()),256)"
     wp_identity = await ssh(target, wp + " eval " + shlex.quote(
         "global $wpdb; echo $wpdb->get_var(" + '"' + identity_sql + '"' + ");"))

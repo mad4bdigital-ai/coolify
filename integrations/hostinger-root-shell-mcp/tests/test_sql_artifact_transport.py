@@ -28,6 +28,20 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
                       "GRANT ALL PRIVILEGES ON *.* TO 'staging'@'localhost'", "GRANT admin TO 'staging'@'localhost'"]:
             self.assertFalse(grants_are_scoped([grant], DB), grant)
 
+    async def test_grant_probe_uses_raw_client_output(self):
+        from sql_artifact_transport import dedicated_client
+        db_hash = hashlib.sha256(DB.encode()).hexdigest()
+        identity = "c" * 64
+        root = "/home/fixture/domains/example.test/public_html/staging"
+        with patch("sql_artifact_transport.database_identity", new=AsyncMock(side_effect=[("wp", db_hash), ("wp", "d"*64)])), \
+             patch("sql_artifact_transport.assert_scope", new=AsyncMock(return_value="/production")), \
+             patch("sql_artifact_transport.ssh", new=AsyncMock(side_effect=[DB, "ready", identity, identity + "\n" + GRANT + "\nMAD4B_GRANTS_END"])) as remote:
+            client = await dedicated_client({"id":"hosting-2"}, SITE, root, db_hash)
+        self.assertIn("--raw", client)
+        self.assertIn("--binary-mode", client)
+        self.assertIn("--local-infile=0", client)
+        self.assertIn("--raw", remote.await_args_list[-1].args[1])
+
     def test_private_gzip_digest_and_size(self):
         with tempfile.TemporaryDirectory() as tmp, patch("sql_artifact_transport.ARTIFACT_DIR", Path(tmp)):
             path = Path(tmp)/"fixture.sql.gz"
