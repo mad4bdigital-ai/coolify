@@ -25,6 +25,11 @@ SCOPES = {
         "root": "/home/u948953904/domains/allroyalegypt.com/public_html/staging",
         "site_uuid": "49c562d1-8f2f-456f-b454-26816c6ba4cb",
     },
+    "hosting-3:staging": {
+        "target_id": "hosting-3",
+        "root": "/home/u783534439/domains/egypttourgates.com/public_html/staging",
+        "site_uuid": "d745d81f-6fc4-5c6a-99dd-d953c92137bf",
+    },
 }
 FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
