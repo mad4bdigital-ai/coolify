@@ -102,3 +102,7 @@ Hostinger's server SSH key before provisioning an approved
 
 The original `shell_access` identity and `/run/secrets/ssh-keys` remain
 separate from external targets. No credentials or private keys are committed.
+
+## Persistent operator-managed inventory
+
+Before deploying the updated Compose, an authorized infrastructure operator must provision the `INFRA_REGISTRY_CONFIG_SOURCE` directory (default `/opt/hostinger-shell-mcp/registry-config`) and its `infrastructure-registry.json` file, initially copying the currently approved inventory without changes. Use owner-only directory and file permissions (0700/0600 for the current root service UID). Verify the original and copied SHA-256 match. The directory is mounted read-only and the service reads `/run/mad4b/registry/infrastructure-registry.json`. A missing file yields an unconfigured registry; the service does not fall back to the embedded example. The operator may publish independently approved inventory revisions using atomic file replacement within the directory; reads reload the file. Mounting an inventory, authenticating SSH, or staging a SQL artifact does not enroll a job or grant write authority. The runtime must not write this directory. Preserve independent owner approval and the existing exact-job and database ACL checks. To roll back the deployment, restore the previous approved Compose and image; retain the operator inventory separately.

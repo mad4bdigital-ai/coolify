@@ -55,6 +55,16 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([t["staging_backup_enabled"] for t in registry.load_registry()["targets"]],
                          [False, True, False, False])
 
+    def test_external_inventory_atomic_replacement_and_missing_no_fallback(self):
+        self.write([self.entry()])
+        self.assertEqual(registry.list_targets()["count"], 1)
+        replacement = self.path.with_suffix(".next")
+        replacement.write_text(json.dumps({"targets": [self.entry(enabled=False)]}), encoding="utf-8")
+        replacement.replace(self.path)
+        self.assertFalse(registry.list_targets()["targets"][0]["enabled"])
+        self.path.unlink()
+        self.assertFalse(registry.list_targets()["configured"])
+
     def test_duplicate_ids(self):
         self.write([self.entry(), self.entry()])
         with self.assertRaises(ValueError):

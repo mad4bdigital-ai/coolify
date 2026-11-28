@@ -9,6 +9,7 @@ services:
     environment:
       SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
+      INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
     volumes:
       # Long-form binds prevent Coolify from interpreting placeholder text as
       # Docker's short source:target:mode syntax. No auto-created key paths.
@@ -30,6 +31,14 @@ services:
       - type: bind
         source: "${INFRA_SSH_BINDINGS_SOURCE:-/opt/hostinger-shell-mcp/external-targets}"
         target: /run/secrets/external-targets
+        read_only: true
+        bind:
+          create_host_path: false
+      # Operator-owned inventory is separate from the image; directory mount
+      # preserves atomic file replacement. No enrollment is inferred.
+      - type: bind
+        source: "${INFRA_REGISTRY_CONFIG_SOURCE:-/opt/hostinger-shell-mcp/registry-config}"
+        target: /run/mad4b/registry
         read_only: true
         bind:
           create_host_path: false
