@@ -2,10 +2,13 @@
 import asyncio
 import base64
 import hashlib
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from remote_transport import remote_exec, remote_file_transfer
+from remote_transport import remote_exec, remote_file_transfer, save_database_backup
 
 TARGET = "hosting-2"
 SCOPE = "hosting-2:staging"
@@ -141,6 +144,45 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["migration_apply_authorized"])
         self.assertTrue(result["local_artifact_created"])
         save.assert_awaited_once()
+
+    async def test_database_backup_stream_is_private_and_exact(self):
+        payload = b"-- synthetic fixture\nSELECT 1;\n"
+        proc = SimpleNamespace(stdout=SimpleNamespace(read=AsyncMock(side_effect=[payload, b""])),
+                               wait=AsyncMock(return_value=0), returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch("remote_transport.BACKUP_DIRECTORY", directory), \
+                 patch("remote_transport.ssh_args", return_value=([], "fixture")), \
+                 patch("remote_transport.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)):
+                receipt = await save_database_backup({"port": 22}, "wp", SCOPE)
+            path = directory / receipt["backup_id"]
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(receipt["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(receipt["bytes"], len(payload))
+            self.assertEqual(list(directory.iterdir()), [path])
+
+    async def test_database_backup_failed_stream_removes_partial_artifact(self):
+        proc = SimpleNamespace(stdout=SimpleNamespace(read=AsyncMock(side_effect=[b"partial", b""])),
+                               wait=AsyncMock(return_value=1), returncode=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch("remote_transport.BACKUP_DIRECTORY", directory), \
+                 patch("remote_transport.ssh_args", return_value=([], "fixture")), \
+                 patch("remote_transport.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)):
+                with self.assertRaisesRegex(ValueError, "database_backup_failed"):
+                    await save_database_backup({"port": 22}, "wp", SCOPE)
+            self.assertEqual(list(directory.iterdir()), [])
+
+    async def test_database_backup_rejects_public_storage_before_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            directory.chmod(0o755)
+            with patch("remote_transport.BACKUP_DIRECTORY", directory), \
+                 patch("remote_transport.asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+                with self.assertRaisesRegex(ValueError, "private_backup_directory_not_ready"):
+                    await save_database_backup({"port": 22}, "wp", SCOPE)
+            spawn.assert_not_awaited()
 
     async def test_idempotent_existing_artifact(self):
         fake_target = {"id": TARGET, "port": 65002}
