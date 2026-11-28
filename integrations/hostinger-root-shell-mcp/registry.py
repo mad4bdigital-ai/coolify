@@ -43,6 +43,22 @@ def validate_port(value: object) -> int | None:
     return value
 
 
+def validate_sql_job(value):
+    if not isinstance(value, dict):
+        return None
+    fields = {"site_uuid", "post_id", "database_name_sha256", "expected_sha256", "replacement_sha256"}
+    if set(value) != fields:
+        return None
+    if not isinstance(value["site_uuid"], str) or not re.fullmatch(r"[a-f0-9-]{36}", value["site_uuid"]):
+        return None
+    if type(value["post_id"]) is not int or not 1 <= value["post_id"] <= 2147483647:
+        return None
+    if any(not isinstance(value[k], str) or not re.fullmatch(r"[a-f0-9]{64}", value[k])
+           for k in ("database_name_sha256", "expected_sha256", "replacement_sha256")):
+        return None
+    return dict(value)
+
+
 def load_registry() -> dict:
     if not REGISTRY_FILE.is_file():
         return {"targets": [], "configured": False}
@@ -70,6 +86,8 @@ def load_registry() -> dict:
             "username": validate_username(item.get("username")),
             "enabled": item.get("enabled", True) is True,
             "staging_backup_enabled": kind == "ssh" and item.get("staging_backup_enabled") is True,
+            # Owner-provisioned, exact single-resource SQL enrollment; default deny.
+            "staging_sql_job": validate_sql_job(item.get("staging_sql_job")) if kind == "ssh" else None,
         })
     return {"targets": targets, "configured": True}
 
@@ -82,10 +100,12 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
     ]
     # Annotate SSH inventory with non-secret live file-presence checks.
     # A prepared identity is never proof of remote acceptance.
-    presented = [
-        {**target, "ssh_binding": summarize_ssh_binding(target)}
-        if target["kind"] == "ssh" else target
-        for target in filtered
-    ]
+    presented = []
+    for target in filtered:
+        public = {k: v for k, v in target.items() if k != "staging_sql_job"}
+        public["staging_sql_job_enrolled"] = target.get("staging_sql_job") is not None
+        if target["kind"] == "ssh":
+            public["ssh_binding"] = summarize_ssh_binding(target)
+        presented.append(public)
     return {"configured": data["configured"], "count": len(presented),
             "targets": presented, "secrets_included": False}

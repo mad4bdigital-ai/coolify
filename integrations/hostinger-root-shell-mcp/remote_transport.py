@@ -8,6 +8,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -301,3 +302,141 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
     except (OSError, ValueError, IndexError) as exc:
         return {"contract": contract, "state": "DENIED", "reason": str(exc)[:120],
                 "mutation_performed": False}
+
+
+# Only the fixed Elementor postmeta operation is implemented. No caller SQL,
+# PHP, shell, target path, table name, or database name is accepted.
+TEMPLATE_READ_PHP = r"""
+global $wpdb;
+$id = (int) getenv('MAD4B_TEMPLATE_ID');
+if ($id < 1 || get_post_type($id) !== 'elementor_library') { echo 'NOT_TEMPLATE'; return; }
+$rows = $wpdb->get_col($wpdb->prepare("SELECT SHA2(meta_value,256) FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_elementor_data' LIMIT 2",$id));
+echo count($rows) === 1 ? $rows[0] : 'META_NOT_UNIQUE';
+"""
+TEMPLATE_WRITE_PHP = r"""
+global $wpdb;
+$p = json_decode(file_get_contents('php://stdin'), true);
+if (!is_array($p) || !isset($p['post_id'],$p['old'],$p['new'],$p['value'],$p['db'],$p['origin'])) { echo 'INVALID_INPUT'; return; }
+$id = (int)$p['post_id'];
+if (wp_get_environment_type() !== 'staging' || rtrim((string)get_option('home'),'/') !== $p['origin']
+ || !hash_equals($p['db'],hash('sha256',(string)$wpdb->get_var('SELECT DATABASE()')))
+ || get_post_type($id) !== 'elementor_library') { echo 'IDENTITY_MISMATCH'; return; }
+if (!is_string($p['value']) || !hash_equals($p['new'],hash('sha256',$p['value']))) { echo 'PAYLOAD_MISMATCH'; return; }
+$rows = $wpdb->get_results($wpdb->prepare("SELECT meta_id,SHA2(meta_value,256) AS digest FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_elementor_data' LIMIT 2",$id),ARRAY_A);
+if (count($rows) !== 1) { echo 'META_NOT_UNIQUE'; return; }
+if (hash_equals($p['new'],$rows[0]['digest'])) { echo 'ALREADY_APPLIED'; return; }
+if (!hash_equals($p['old'],$rows[0]['digest'])) { echo 'PRECONDITION_FAILED'; return; }
+$n = $wpdb->query($wpdb->prepare("UPDATE {$wpdb->postmeta} SET meta_value=%s WHERE meta_id=%d AND post_id=%d AND meta_key='_elementor_data' AND SHA2(meta_value,256)=%s",$p['value'],(int)$rows[0]['meta_id'],$id,$p['old']));
+if ($n !== 1) { echo 'CAS_NOT_APPLIED'; return; }
+wp_cache_delete($id,'post_meta');
+$rows = $wpdb->get_col($wpdb->prepare("SELECT SHA2(meta_value,256) FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_elementor_data' LIMIT 2",$id));
+echo count($rows) === 1 && hash_equals($p['new'],$rows[0]) ? 'APPLIED_VERIFIED' : 'READBACK_UNCERTAIN';
+"""
+
+
+async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
+    """Fixed read-only WP-CLI commands, including raw template meta digest."""
+    contract = "mad4b.registry-remote-wpcli.v1"
+    try:
+        if operation not in ("core_version", "template_meta_sha256"):
+            raise ValueError("operation_not_allowed")
+        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
+            raise ValueError("invalid_post_id")
+        target, scope = scope_for(target_id, scope_id)
+        root = await assert_scope(target, scope)
+        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        if operation == "core_version":
+            result = await ssh(target, wp + " core version")
+            if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
+                raise ValueError("unexpected_version")
+        else:
+            result = await ssh(target, "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP))
+            if not SHA256.fullmatch(result):
+                raise ValueError("template_digest_unavailable")
+        return {"contract": contract, "state": "VERIFIED", "scope": scope_id,
+                "operation": operation, "result": result, "mutation_performed": False}
+    except (OSError, ValueError) as exc:
+        return {"contract": contract, "state": "DENIED", "reason": str(exc)[:120],
+                "mutation_performed": False}
+
+
+async def database_identity(target, scope, root):
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    configured = await ssh(target, wp + " config get DB_NAME --type=constant")
+    actual_hash = await ssh(target, wp + " eval " + shlex.quote(
+        "global $wpdb; echo hash('sha256',(string)$wpdb->get_var('SELECT DATABASE()'));"))
+    if not configured or hashlib.sha256(configured.encode()).hexdigest() != actual_hash:
+        raise ValueError("database_identity_unverified")
+    return wp, actual_hash
+
+
+async def ssh_write_input(target, cmd, payload):
+    opts, destination = ssh_args(target)
+    proc = await asyncio.create_subprocess_exec(
+        "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22), *opts,
+        destination, cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(input=payload), timeout=REMOTE_SECONDS)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        return "OUTCOME_UNKNOWN"
+    if proc.returncode != 0 or len(out) > 128:
+        return "OUTCOME_UNKNOWN"
+    return out.decode("ascii", "replace").strip()
+
+
+async def remote_database_write(target_id: str, scope_id: str, post_id: int,
+                                expected_sha256: str, replacement_sha256: str,
+                                value_base64: str) -> dict:
+    """Owner-enrolled exact Elementor template CAS; no raw SQL or generic eval."""
+    contract = "mad4b.registry-remote-database-write.v1"
+    result = {"contract": contract, "scope": scope_id, "post_id": post_id}
+    dispatched = False
+    try:
+        target, scope = scope_for(target_id, scope_id)
+        job = target.get("staging_sql_job")
+        if not job:
+            raise ValueError("staging_sql_job_not_enrolled")
+        if (type(post_id) is not int or job["site_uuid"] != scope["site_uuid"]
+                or job["post_id"] != post_id or job["expected_sha256"] != expected_sha256
+                or job["replacement_sha256"] != replacement_sha256):
+            raise ValueError("exact_sql_job_mismatch")
+        if len(value_base64) > 4 * 1024 * 1024 // 3 + 8:
+            raise ValueError("payload_too_large")
+        try:
+            raw = base64.b64decode(value_base64, validate=True)
+            if not raw or len(raw) > 1024 * 1024:
+                raise ValueError("payload_size")
+            value = raw.decode("utf-8")
+            if not isinstance(json.loads(value), list):
+                raise ValueError("template_not_array")
+        except (ValueError, UnicodeError, binascii.Error):
+            raise ValueError("invalid_template_payload") from None
+        if hashlib.sha256(raw).hexdigest() != replacement_sha256:
+            raise ValueError("replacement_checksum_mismatch")
+        root = await assert_scope(target, scope)
+        wp, db = await database_identity(target, scope, root)
+        production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
+        if not production or production["target_id"] != target_id:
+            raise ValueError("production_comparison_scope_missing")
+        production_root = await assert_scope(target, production)
+        _, production_db = await database_identity(target, production, production_root)
+        if db == production_db or db != job["database_name_sha256"]:
+            raise ValueError("database_scope_mismatch")
+        payload = json.dumps({"post_id": post_id, "old": expected_sha256, "new": replacement_sha256,
+                              "value": value, "db": db, "origin": scope["staging_origin"]},
+                             ensure_ascii=False).encode("utf-8")
+        dispatched = True
+        state = await ssh_write_input(target, wp + " eval " + shlex.quote(TEMPLATE_WRITE_PHP), payload)
+        if state in ("APPLIED_VERIFIED", "ALREADY_APPLIED"):
+            return {**result, "state": state, "sha256": replacement_sha256,
+                    "mutation_performed": state == "APPLIED_VERIFIED", "readback_verified": True}
+        if state in ("IDENTITY_MISMATCH", "PAYLOAD_MISMATCH", "META_NOT_UNIQUE", "PRECONDITION_FAILED", "INVALID_INPUT"):
+            return {**result, "state": "DENIED", "reason": state, "mutation_performed": False}
+        return {**result, "state": "OUTCOME_UNKNOWN", "mutation_performed": None, "readback_verified": False}
+    except (OSError, ValueError, KeyError) as exc:
+        return {**result, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
+                "reason": "execution_unverified" if dispatched else str(exc)[:120],
+                "mutation_performed": None if dispatched else False}

@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from registry import list_targets
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
+from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
 from hostinger_gateway import list_hostinger_accounts, plan_import
 from hostinger_api import binding_status, list_websites, diagnose_read_only_endpoints
@@ -83,6 +84,23 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
     No arbitrary shell commands, target paths or private keys are accepted.
     """
     return await scoped_remote_exec(target_id, scope_id, operation, filename)
+
+@server.tool()
+async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
+    """Read Staging core version or exact Elementor template meta SHA-256. No arbitrary CLI arguments."""
+    return await scoped_wpcli(target_id, scope_id, operation, post_id)
+
+
+@server.tool()
+async def remote_database_write(target_id: str, scope_id: str, post_id: int,
+                                expected_sha256: str, replacement_sha256: str,
+                                value_base64: str) -> dict:
+    """Apply only an independently owner-enrolled exact Staging Elementor template CAS.
+    No raw SQL. Never retry an unknown outcome before readback. Does not enable authority.
+    """
+    return await scoped_database_write(target_id, scope_id, post_id, expected_sha256,
+                                       replacement_sha256, value_base64)
+
 
 @server.tool()
 async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
