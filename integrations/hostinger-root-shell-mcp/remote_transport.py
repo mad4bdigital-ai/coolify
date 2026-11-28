@@ -140,10 +140,25 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
         if operation == "migration_preflight":
             wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
             await ssh(target, wp + " core is-installed")
+            production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
+            if not production or production["target_id"] != target_id:
+                raise ValueError("production_comparison_scope_missing")
+            production_root = await assert_scope(target, production)
+            production_wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(production_root)
+            staging_db = await ssh(target, wp + " config get DB_NAME --type=constant")
+            production_db = await ssh(target, production_wp + " config get DB_NAME --type=constant")
+            if not staging_db or not production_db:
+                raise ValueError("database_name_unverified")
+            if staging_db == production_db:
+                raise ValueError("staging_database_name_matches_production")
+            tools = await ssh(target, "if command -v mysqldump >/dev/null 2>&1 && command -v mysql >/dev/null 2>&1; then echo available; else echo unavailable; fi")
             return {"contract": "mad4b.registry-remote-exec.v1",
                     "state": "VERIFIED", "target": target_id, "scope": scope_id,
                     "operation": operation, "result": "staging_identity_and_database_read_verified",
                     "origin": scope["staging_origin"], "environment": "staging",
+                    "production_database_name_distinct": True,
+                    "mysql_client_tools_available": tools == "available",
+                    "full_database_isolation_verified": False,
                     "write_authority_evaluated": False, "migration_apply_authorized": False,
                     "mutation_performed": False}
         if operation == "site_root":

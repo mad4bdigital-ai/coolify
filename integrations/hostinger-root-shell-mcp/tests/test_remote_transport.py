@@ -54,12 +54,35 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
         with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
              patch("remote_transport.ssh", new=AsyncMock(side_effect=[
-                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", ""])) as ssh:
+                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", "",
+                 ROOT.removesuffix("/staging") + "/wp-content/uploads",
+                 "https://www.allroyalegypt.com", "production", "staging_db", "production_db",
+                 "available"])) as ssh:
             result = await remote_exec(TARGET, SCOPE, "migration_preflight")
         self.assertEqual(result["state"], "VERIFIED")
         self.assertFalse(result["mutation_performed"])
         self.assertFalse(result["migration_apply_authorized"])
-        self.assertEqual(ssh.await_count, 4)
+        self.assertTrue(result["production_database_name_distinct"])
+        self.assertTrue(result["mysql_client_tools_available"])
+        self.assertFalse(result["full_database_isolation_verified"])
+        self.assertNotIn("staging_db", str(result))
+        self.assertNotIn("production_db", str(result))
+        self.assertEqual(ssh.await_count, 10)
+
+    async def test_migration_preflight_rejects_shared_database_name(self):
+        fake_target = {"id": TARGET, "port": 65002}
+        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.ssh", new=AsyncMock(side_effect=[
+                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", "",
+                 ROOT.removesuffix("/staging") + "/wp-content/uploads",
+                 "https://www.allroyalegypt.com", "production", "shared_db", "shared_db"])) as ssh:
+            result = await remote_exec(TARGET, SCOPE, "migration_preflight")
+        self.assertEqual(result["state"], "DENIED")
+        self.assertEqual(result["reason"], "staging_database_name_matches_production")
+        self.assertFalse(result["mutation_performed"])
+        self.assertNotIn("shared_db", str(result))
+        self.assertEqual(ssh.await_count, 9)
 
     async def test_migration_preflight_rejects_wrong_environment(self):
         fake_target = {"id": TARGET, "port": 65002}
