@@ -118,12 +118,15 @@ async def assert_scope(target, scope):
     actual = await ssh(target, "realpath " + shlex.quote(root + "/wp-content/uploads"))
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
-    if "origin" in scope:
-        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-        origin = await ssh(target, wp + " option get home")
-        environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
-        if origin != scope["origin"] or environment != "production":
-            raise ValueError("site_scope_mismatch")
+    expected_origin = scope.get("staging_origin") or scope.get("origin")
+    expected_environment = "staging" if "staging_origin" in scope else "production"
+    if not expected_origin:
+        raise ValueError("site_identity_not_enrolled")
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    origin = await ssh(target, wp + " option get home")
+    environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
+    if origin.rstrip("/") != expected_origin or environment != expected_environment:
+        raise ValueError("site_scope_mismatch")
     return root
 
 
@@ -136,15 +139,11 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
         root = await assert_scope(target, scope)
         if operation == "migration_preflight":
             wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-            home = await ssh(target, wp + " option get home")
-            environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
-            if home.rstrip("/") != scope["staging_origin"] or environment != "staging":
-                raise ValueError("site_scope_mismatch")
             await ssh(target, wp + " core is-installed")
             return {"contract": "mad4b.registry-remote-exec.v1",
                     "state": "VERIFIED", "target": target_id, "scope": scope_id,
                     "operation": operation, "result": "staging_identity_and_database_read_verified",
-                    "origin": home, "environment": environment,
+                    "origin": scope["staging_origin"], "environment": "staging",
                     "write_authority_evaluated": False, "migration_apply_authorized": False,
                     "mutation_performed": False}
         if operation == "site_root":
