@@ -33,6 +33,13 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Private SQL artifacts; no write enrollment is created by mounting them.
+      - type: bind
+        source: "${MIGRATION_SQL_ARTIFACTS_SOURCE:-/opt/hostinger-shell-mcp/staging-sql-artifacts}"
+        target: /run/mad4b/sql-artifacts
+        read_only: true
+        bind:
+          create_host_path: false
     expose:
       - "8000"
     networks: [shell-private, default]
