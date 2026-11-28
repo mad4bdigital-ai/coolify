@@ -13,6 +13,7 @@ from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
+from sql_artifact_transport import execute_sql_artifact
 from hostinger_gateway import list_hostinger_accounts, plan_import
 from hostinger_api import binding_status, list_websites, diagnose_read_only_endpoints
 from browser_bridge import query_hpanel_worker
@@ -100,6 +101,22 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
     """
     return await scoped_database_write(target_id, scope_id, post_id, expected_sha256,
                                        replacement_sha256, value_base64)
+
+
+@server.tool()
+async def remote_database_import(target_id: str, scope_id: str, filename: str, expected_sha256: str) -> dict:
+    """Import an independently enrolled SQL or SQL.GZ artifact to a dedicated Staging database.
+    An unknown or failed outcome may be partial: verify before any retry.
+    """
+    return await execute_sql_artifact(target_id, scope_id, "database_import", filename, expected_sha256)
+
+
+@server.tool()
+async def remote_sql_execute(target_id: str, scope_id: str, filename: str, expected_sha256: str) -> dict:
+    """Execute an enrolled general SQL script using a Staging-only database account.
+    No arbitrary shell commands, caller-supplied paths or unrestricted credentials.
+    """
+    return await execute_sql_artifact(target_id, scope_id, "sql_execute", filename, expected_sha256)
 
 
 @server.tool()
