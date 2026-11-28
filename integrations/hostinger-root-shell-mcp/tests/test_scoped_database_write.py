@@ -32,6 +32,33 @@ class ScopedWrites(unittest.IsolatedAsyncioTestCase):
             result = await remote_database_write(TARGET, SCOPE, 25188, old, NEW, base64.b64encode(RAW).decode())
             return result, send.await_count
 
+    async def test_nested_staging_config_must_not_fall_back_to_parent(self):
+        from remote_transport import database_identity
+        root = "/home/fixture/public_html/staging"
+        scope = {"root": root}
+        with patch("remote_transport.ssh", new=AsyncMock(side_effect=[root + "/wp-config.php", "/home/fixture/public_html/wp-config.php"])) as ssh:
+            with self.assertRaisesRegex(ValueError, "wpcli_config_scope_mismatch"):
+                await database_identity({}, scope, root)
+            self.assertEqual(ssh.await_count, 2)
+
+    async def test_exact_config_and_database_verified(self):
+        from remote_transport import database_identity
+        root = "/home/fixture/public_html/staging"
+        config = root + "/wp-config.php"
+        digest = hashlib.sha256(b"fixture_db").hexdigest()
+        with patch("remote_transport.ssh", new=AsyncMock(side_effect=[config, config, "fixture_db", digest])):
+            wp, actual = await database_identity({}, {"root": root}, root)
+        self.assertIn("--path=" + root, wp)
+        self.assertEqual(actual, digest)
+
+    async def test_symlink_or_missing_config_denied(self):
+        from remote_transport import database_identity
+        root = "/home/fixture/public_html/staging"
+        with patch("remote_transport.ssh", new=AsyncMock(return_value="/home/fixture/public_html/wp-config.php")) as ssh:
+            with self.assertRaisesRegex(ValueError, "database_config_scope_mismatch"):
+                await database_identity({}, {"root": root}, root)
+            self.assertEqual(ssh.await_count, 1)
+
     async def test_disabled_by_default(self):
         result, sent = await self.invoke({})
         self.assertEqual(result["reason"], "staging_sql_job_not_enrolled")

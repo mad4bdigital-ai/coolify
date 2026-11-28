@@ -362,6 +362,16 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
 
 async def database_identity(target, scope, root):
     wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    # Never permit WP-CLI's parent-directory wp-config.php fallback when
+    # staging is nested within the production document root.
+    if root != scope.get("root"):
+        raise ValueError("database_root_scope_mismatch")
+    config = root + "/wp-config.php"
+    observed = await ssh(target, "test -f " + shlex.quote(config) + " && realpath " + shlex.quote(config))
+    if observed != config:
+        raise ValueError("database_config_scope_mismatch")
+    if await ssh(target, wp + " config path") != config:
+        raise ValueError("wpcli_config_scope_mismatch")
     configured = await ssh(target, wp + " config get DB_NAME --type=constant")
     actual_hash = await ssh(target, wp + " eval " + shlex.quote(
         "global $wpdb; echo hash('sha256',(string)$wpdb->get_var('SELECT DATABASE()'));"))
