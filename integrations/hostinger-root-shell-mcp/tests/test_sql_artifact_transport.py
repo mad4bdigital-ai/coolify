@@ -73,6 +73,11 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
                       "GRANT ALL PRIVILEGES ON *.* TO 'staging'@'localhost'", "GRANT admin TO 'staging'@'localhost'"]:
             self.assertFalse(grants_are_scoped([grant], DB), grant)
 
+    def test_grant_formatting_preserves_database_case(self):
+        formatted = GRANT.replace("GRANT ", "grant  ").replace(" ON ", "\ton\t")
+        self.assertTrue(grants_are_scoped([formatted], DB))
+        self.assertFalse(grants_are_scoped([formatted.replace("staging", "STAGING")], DB))
+
     async def test_grant_probe_uses_raw_client_output(self):
         from sql_artifact_transport import dedicated_client
         db_hash = hashlib.sha256(DB.encode()).hexdigest()
