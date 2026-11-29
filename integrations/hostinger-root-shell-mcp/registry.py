@@ -98,7 +98,7 @@ def readback_sites(target_id, entries):
         raise ValueError("invalid_readback_sites")
     sites = {}
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {"id", "environment", "root", "origin"}:
+        if not isinstance(entry, dict) or set(entry) - {"management"} != {"id", "environment", "root", "origin"}:
             raise ValueError("invalid_readback_site")
         site, environment, root, origin = (entry[k] for k in ("id", "environment", "root", "origin"))
         if (not isinstance(site, str) or not VALID_ID.fullmatch(site)
@@ -111,6 +111,13 @@ def readback_sites(target_id, entries):
         if scope_id in sites:
             raise ValueError("duplicate_readback_site")
         sites[scope_id] = {"target_id": target_id, "environment": environment, "root": root, "origin": origin}
+        if "management" in entry:
+            management = entry["management"]
+            if (not isinstance(management, dict) or set(management) != {"database_name_sha256"}
+                    or not isinstance(management["database_name_sha256"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", management["database_name_sha256"])):
+                raise ValueError("invalid_site_management")
+            sites[scope_id]["management"] = dict(management)
     return sites
 
 
@@ -170,3 +177,4 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
         presented.append(public)
     return {"configured": data["configured"], "count": len(presented),
             "targets": presented, "secrets_included": False}
+

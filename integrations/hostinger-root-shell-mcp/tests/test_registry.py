@@ -44,6 +44,28 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
             scope_for(target_id, scope_id, readback=True)
 
+    def test_management_is_site_specific_and_revocable(self):
+        from remote_transport import scope_for
+        site = {"id": "shop", "environment": "production", "root": "/srv/shop",
+                "origin": "https://shop.example"}
+        target = "hostinger_primary"
+        scope_id = target + ":production:shop"
+        with patch("remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
+            for enabled in (False, True, False):
+                if enabled:
+                    site["management"] = {"database_name_sha256": "a" * 64}
+                else:
+                    site.pop("management", None)
+                self.write([self.entry(username="operator", readback_sites=[site])])
+                if enabled:
+                    _, scope = scope_for(target, scope_id, managed=True)
+                    self.assertEqual(scope["management"], site["management"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                        scope_for(target, scope_id, managed=True)
+                with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                    scope_for(target, target + ":staging:shop", managed=True)
+
     def test_unconfigured(self):
         self.assertEqual(registry.list_targets(), {
             "configured": False, "count": 0, "targets": [],
@@ -117,3 +139,4 @@ class RegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -118,3 +118,9 @@ An SSH target can declare `readback_sites` in the mounted inventory. Each entry 
 ```
 
 List the target's `readback_scope_ids` through MCP. Use the returned ID (for example `hosting-2:production:shop`) with `remote_exec` for `site_root`, `wp_cli_version`, `file_sha256`, or `database_identity`. The last operation verifies the local wp-config path and returns the database name hash. Inventory changes take effect on the next request. Staging and production use the same readback handler. Site discovery grants no migration, export, or write operations.
+
+### Enable site management over SSH
+
+Edit the existing site's entry in the owner-managed inventory on the Registry host. Add `"management": {"database_name_sha256": "<64 lowercase hex digits>"}` using the verified database_identity result for that site. Publish the inventory by atomic replacement with its original owner and permissions. Remove the management field to revoke on subsequent requests.
+
+For that site ID, MCP remote_file_transfer accepts checksum-pinned ZIPs, remote_wpcli supports its documented read operations and remote_database_write accepts Elementor template updates with prior-value and replacement digests. Both environments use the same handlers. Artifact SQL import enrollment is separate.

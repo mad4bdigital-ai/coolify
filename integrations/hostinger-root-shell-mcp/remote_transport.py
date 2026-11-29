@@ -56,11 +56,11 @@ BACKUP_MAX_BYTES = 4 * 1024**3
 BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/migration-backups"))
 
 
-def scope_for(target_id, scope_id, *, readback=False):
+def scope_for(target_id, scope_id, *, readback=False, managed=False):
     scope = SCOPES.get(scope_id)
     if scope is None and readback:
         scope = PRODUCTION_READ_SCOPES.get(scope_id)
-    inventory_scope = readback and scope_id.startswith(target_id + ":") and scope_id.count(":") == 2
+    inventory_scope = (readback or managed) and scope_id.startswith(target_id + ":") and scope_id.count(":") == 2
     if scope is None and not inventory_scope:
         raise ValueError("scope_not_enrolled")
     if scope and scope["target_id"] != target_id:
@@ -68,7 +68,7 @@ def scope_for(target_id, scope_id, *, readback=False):
     target = registered_target(target_id)
     if scope is None:
         scope = target.get("readback_sites", {}).get(scope_id)
-        if not scope:
+        if not scope or (managed and not scope.get("management")):
             raise ValueError("scope_not_enrolled")
     if target.get("kind") != "ssh" or not target.get("enabled", False):
         raise ValueError("target_not_enabled")
@@ -256,7 +256,7 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
     """
     contract = "mad4b.registry-remote-file-transfer.v1"
     try:
-        target, scope = scope_for(target_id, scope_id)
+        target, scope = scope_for(target_id, scope_id, managed=True)
         if not FILENAME.fullmatch(filename) or not SHA256.fullmatch(expected_sha256):
             raise ValueError("invalid_filename_or_digest")
         if len(content_base64) > (MAX_BYTES * 4 // 3 + 8):
@@ -327,7 +327,7 @@ global $wpdb;
 $p = json_decode(file_get_contents('php://stdin'), true);
 if (!is_array($p) || !isset($p['post_id'],$p['old'],$p['new'],$p['value'],$p['db'],$p['origin'])) { echo 'INVALID_INPUT'; return; }
 $id = (int)$p['post_id'];
-if (wp_get_environment_type() !== 'staging' || rtrim((string)get_option('home'),'/') !== $p['origin']
+if (wp_get_environment_type() !== $p['environment'] || rtrim((string)get_option('home'),'/') !== $p['origin']
  || !hash_equals($p['db'],hash('sha256',(string)$wpdb->get_var('SELECT DATABASE()')))
  || get_post_type($id) !== 'elementor_library') { echo 'IDENTITY_MISMATCH'; return; }
 if (!is_string($p['value']) || !hash_equals($p['new'],hash('sha256',$p['value']))) { echo 'PAYLOAD_MISMATCH'; return; }
@@ -351,7 +351,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             raise ValueError("operation_not_allowed")
         if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
             raise ValueError("invalid_post_id")
-        target, scope = scope_for(target_id, scope_id)
+        target, scope = scope_for(target_id, scope_id, managed=True)
         root = await assert_scope(target, scope)
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         if operation == "core_version":
@@ -414,14 +414,22 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
     result = {"contract": contract, "scope": scope_id, "post_id": post_id}
     dispatched = False
     try:
-        target, scope = scope_for(target_id, scope_id)
-        job = target.get("staging_sql_job")
-        if not job:
-            raise ValueError("staging_sql_job_not_enrolled")
-        if (type(post_id) is not int or job["site_uuid"] != scope["site_uuid"]
-                or job["post_id"] != post_id or job["expected_sha256"] != expected_sha256
-                or job["replacement_sha256"] != replacement_sha256):
-            raise ValueError("exact_sql_job_mismatch")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        management = scope.get("management")
+        if management:
+            if (type(post_id) is not int or not 1 <= post_id <= 2147483647
+                    or not SHA256.fullmatch(expected_sha256) or not SHA256.fullmatch(replacement_sha256)):
+                raise ValueError("invalid_template_request")
+            expected_database = management["database_name_sha256"]
+        else:
+            job = target.get("staging_sql_job")
+            if not job:
+                raise ValueError("staging_sql_job_not_enrolled")
+            if (type(post_id) is not int or job["site_uuid"] != scope["site_uuid"]
+                    or job["post_id"] != post_id or job["expected_sha256"] != expected_sha256
+                    or job["replacement_sha256"] != replacement_sha256):
+                raise ValueError("exact_sql_job_mismatch")
+            expected_database = job["database_name_sha256"]
         if len(value_base64) > 4 * 1024 * 1024 // 3 + 8:
             raise ValueError("payload_too_large")
         try:
@@ -437,15 +445,19 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
             raise ValueError("replacement_checksum_mismatch")
         root = await assert_scope(target, scope)
         wp, db = await database_identity(target, scope, root)
-        production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
-        if not production or production["target_id"] != target_id:
-            raise ValueError("production_comparison_scope_missing")
-        production_root = await assert_scope(target, production)
-        _, production_db = await database_identity(target, production, production_root)
-        if db == production_db or db != job["database_name_sha256"]:
+        if not management:
+            production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
+            if not production or production["target_id"] != target_id:
+                raise ValueError("production_comparison_scope_missing")
+            production_root = await assert_scope(target, production)
+            _, production_db = await database_identity(target, production, production_root)
+            if db == production_db:
+                raise ValueError("database_scope_mismatch")
+        if db != expected_database:
             raise ValueError("database_scope_mismatch")
         payload = json.dumps({"post_id": post_id, "old": expected_sha256, "new": replacement_sha256,
-                              "value": value, "db": db, "origin": scope["staging_origin"]},
+                              "value": value, "db": db, "origin": scope.get("origin") or scope["staging_origin"],
+                              "environment": scope.get("environment", "staging")},
                              ensure_ascii=False).encode("utf-8")
         dispatched = True
         state = await ssh_write_input(target, wp + " eval " + shlex.quote(TEMPLATE_WRITE_PHP), payload)
@@ -459,3 +471,4 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
         return {**result, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
                 "reason": "execution_unverified" if dispatched else str(exc)[:120],
                 "mutation_performed": None if dispatched else False}
+
