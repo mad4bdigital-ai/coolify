@@ -60,9 +60,16 @@ def scope_for(target_id, scope_id, *, readback=False):
     scope = SCOPES.get(scope_id)
     if scope is None and readback:
         scope = PRODUCTION_READ_SCOPES.get(scope_id)
-    if not scope or scope["target_id"] != target_id:
+    inventory_scope = readback and scope_id.startswith(target_id + ":") and scope_id.count(":") == 2
+    if scope is None and not inventory_scope:
+        raise ValueError("scope_not_enrolled")
+    if scope and scope["target_id"] != target_id:
         raise ValueError("scope_not_enrolled")
     target = registered_target(target_id)
+    if scope is None:
+        scope = target.get("readback_sites", {}).get(scope_id)
+        if not scope:
+            raise ValueError("scope_not_enrolled")
     if target.get("kind") != "ssh" or not target.get("enabled", False):
         raise ValueError("target_not_enabled")
     if summarize_ssh_binding(target).get("status") != "identity_prepared_host_key_file_present":
@@ -123,7 +130,7 @@ async def assert_scope(target, scope):
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
     expected_origin = scope.get("staging_origin") or scope.get("origin")
-    expected_environment = "staging" if "staging_origin" in scope else "production"
+    expected_environment = scope.get("environment") or ("staging" if "staging_origin" in scope else "production")
     if not expected_origin:
         raise ValueError("site_identity_not_enrolled")
     wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
@@ -222,6 +229,8 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
                     "mutation_performed": False}
         if operation == "site_root":
             result = await ssh(target, "realpath " + shlex.quote(root))
+        elif operation == "database_identity":
+            _, result = await database_identity(target, scope, root)
         elif operation == "wp_cli_version":
             result = await ssh(target, "wp --version")
         elif operation == "file_sha256":

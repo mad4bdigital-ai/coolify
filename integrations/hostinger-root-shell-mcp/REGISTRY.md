@@ -108,3 +108,13 @@ separate from external targets. No credentials or private keys are committed.
 Before deploying the updated Compose, an authorized infrastructure operator must provision the `INFRA_REGISTRY_CONFIG_SOURCE` directory (default `/opt/hostinger-shell-mcp/registry-config`) and its `infrastructure-registry.json` file, initially copying the currently approved inventory without changes. Use owner-only directory and file permissions (0700/0600 for the current root service UID). Verify the original and copied SHA-256 match. The directory is mounted read-only and the service reads `/run/mad4b/registry/infrastructure-registry.json`. A missing file yields an unconfigured registry; the service does not fall back to the embedded example. The operator may publish independently approved inventory revisions using atomic file replacement within the directory; reads reload the file. Mounting an inventory, authenticating SSH, or staging a SQL artifact does not enroll a job or grant write authority. The runtime must not write this directory. Preserve independent owner approval and the existing exact-job and database ACL checks. To roll back the deployment, restore the previous approved Compose and image; retain the operator inventory separately.
 
 A standing SQL artifact scope is optional and owner-provisioned in the existing persistent inventory. It is mutually exclusive with an exact artifact job; the public inventory exposes only an enrolled/not-enrolled status. This is not a new management API and does not automatically authorize any existing target. See SQL-ARTIFACT-TRANSPORT.md.
+
+### Discovering enrolled WordPress sites
+
+An SSH target can declare `readback_sites` in the mounted inventory. Each entry has exactly four fields, for example:
+
+```json
+{"id":"shop","environment":"production","root":"/srv/shop","origin":"https://shop.example.com"}
+```
+
+List the target's `readback_scope_ids` through MCP. Use the returned ID (for example `hosting-2:production:shop`) with `remote_exec` for `site_root`, `wp_cli_version`, `file_sha256`, or `database_identity`. The last operation verifies the local wp-config path and returns the database name hash. Inventory changes take effect on the next request. Staging and production use the same readback handler. Site discovery grants no migration, export, or write operations.

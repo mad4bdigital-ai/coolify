@@ -93,6 +93,27 @@ def validate_sql_artifact_scope(value):
     return {**value, "operations": list(operations)}
 
 
+def readback_sites(target_id, entries):
+    if not isinstance(entries, list):
+        raise ValueError("invalid_readback_sites")
+    sites = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"id", "environment", "root", "origin"}:
+            raise ValueError("invalid_readback_site")
+        site, environment, root, origin = (entry[k] for k in ("id", "environment", "root", "origin"))
+        if (not isinstance(site, str) or not VALID_ID.fullmatch(site)
+                or environment not in ("staging", "production")
+                or not isinstance(root, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+", root)
+                or not isinstance(origin, str) or not origin.startswith("https://")):
+            raise ValueError("invalid_readback_site")
+        validate_host(origin[len("https://"):])
+        scope_id = f"{target_id}:{environment}:{site}"
+        if scope_id in sites:
+            raise ValueError("duplicate_readback_site")
+        sites[scope_id] = {"target_id": target_id, "environment": environment, "root": root, "origin": origin}
+    return sites
+
+
 def load_registry() -> dict:
     if not REGISTRY_FILE.is_file():
         return {"targets": [], "configured": False}
@@ -113,6 +134,7 @@ def load_registry() -> dict:
         # An explicit projection prevents future secret fields from leaking.
         targets.append({
             "id": name, "kind": kind,
+            "readback_sites": readback_sites(name, item.get("readback_sites", [])) if kind == "ssh" else {},
             "label": str(item.get("label", name))[:120],
             "environment": str(item.get("environment", "unknown"))[:60],
             "host": validate_host(item.get("host")),
@@ -138,11 +160,12 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
     # A prepared identity is never proof of remote acceptance.
     presented = []
     for target in filtered:
-        public = {k: v for k, v in target.items() if k not in ("staging_sql_job", "staging_sql_artifact_job", "staging_sql_artifact_scope")}
+        public = {k: v for k, v in target.items() if k not in ("readback_sites", "staging_sql_job", "staging_sql_artifact_job", "staging_sql_artifact_scope")}
         public["staging_sql_job_enrolled"] = target.get("staging_sql_job") is not None
         public["staging_sql_artifact_job_enrolled"] = target.get("staging_sql_artifact_job") is not None
         public["staging_sql_artifact_scope_enrolled"] = target.get("staging_sql_artifact_scope") is not None
         if target["kind"] == "ssh":
+            public["readback_scope_ids"] = sorted(target["readback_sites"])
             public["ssh_binding"] = summarize_ssh_binding(target)
         presented.append(public)
     return {"configured": data["configured"], "count": len(presented),

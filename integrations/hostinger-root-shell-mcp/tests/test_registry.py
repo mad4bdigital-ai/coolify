@@ -27,6 +27,23 @@ class RegistryTests(unittest.TestCase):
         data.update(changes)
         return data
 
+    def test_readback_sites_reload_and_share_transport(self):
+        from remote_transport import scope_for
+        target_id = "hostinger_primary"
+        for env in ("staging", "production"):
+            site = {"id": "shop", "environment": env, "root": "/srv/shop", "origin": "https://shop.example"}
+            self.write([self.entry(username="operator", readback_sites=[site])])
+            scope_id = f"{target_id}:{env}:shop"
+            self.assertEqual(registry.list_targets()["targets"][0]["readback_scope_ids"], [scope_id])
+            with patch("remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
+                _, scope = scope_for(target_id, scope_id, readback=True)
+                self.assertEqual(scope["environment"], env)
+                with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                    scope_for(target_id, scope_id)
+        self.write([self.entry()])
+        with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+            scope_for(target_id, scope_id, readback=True)
+
     def test_unconfigured(self):
         self.assertEqual(registry.list_targets(), {
             "configured": False, "count": 0, "targets": [],
