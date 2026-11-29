@@ -374,16 +374,29 @@ $types = array(
 );
 if (!isset($types[$kind]) || $cursor < 0) { echo 'INVALID_REQUEST'; return; }
 $items = array();
+// Derive the batch size from live inventory cardinality. Aim for roughly
+// twelve pages, with a conservative ceiling for DB and metadata reads.
+if ($kind === 'queries') {
+    $inventory_total = (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM `{$wpdb->prefix}jet_post_types` WHERE status=%s", 'query'
+    ));
+} else {
+    $inventory_total = (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type=%s", $types[$kind]['post_type']
+    ));
+}
+$page_size = min(200, max(5, (int) ceil($inventory_total / 12)));
+$fetch_size = $page_size + 1;
 if ($kind === 'queries') {
     $table = $types[$kind]['table'];
     if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) { echo 'INVALID_TABLE'; return; }
     $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT 6",
-        'query', $cursor
+        "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT %d",
+        'query', $cursor, $fetch_size
     ), ARRAY_A);
     if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
-    $more = count($rows) > 5;
-    $rows = array_slice($rows, 0, 5);
+    $more = count($rows) > $page_size;
+    $rows = array_slice($rows, 0, $page_size);
     foreach ($rows as $row) {
         $args = maybe_unserialize($row['args']);
         $labels = maybe_unserialize($row['labels']);
@@ -399,12 +412,12 @@ if ($kind === 'queries') {
 } else {
     $post_type = $types[$kind]['post_type'];
     $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT ID, post_title, post_status, post_name FROM {$wpdb->posts} WHERE post_type=%s AND ID>%d ORDER BY ID LIMIT 6",
-        $post_type, $cursor
+        "SELECT ID, post_title, post_status, post_name FROM {$wpdb->posts} WHERE post_type=%s AND ID>%d ORDER BY ID LIMIT %d",
+        $post_type, $cursor, $fetch_size
     ), ARRAY_A);
     if (!is_array($rows)) { echo 'POST_READ_FAILED'; return; }
-    $more = count($rows) > 5;
-    $rows = array_slice($rows, 0, 5);
+    $more = count($rows) > $page_size;
+    $rows = array_slice($rows, 0, $page_size);
     foreach ($rows as $row) {
         $id = (int) $row['ID'];
         $meta = $wpdb->get_results($wpdb->prepare(
@@ -502,7 +515,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             result = json.loads(payload)
             if (not isinstance(result, dict) or set(result) != {"kind", "items", "next_cursor"}
                     or result["kind"] != kinds[operation]
-                    or not isinstance(result["items"], list) or len(result["items"]) > 5
+                    or not isinstance(result["items"], list) or len(result["items"]) > 200
                     or (result["next_cursor"] is not None and
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
                 raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
