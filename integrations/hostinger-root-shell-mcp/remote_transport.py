@@ -823,6 +823,32 @@ async def read_row_page(target_id, scope_id, table, after, limit, include_values
 
 
 
+async def remote_wordpress_maintenance(target_id: str, scope_id: str,
+                                       operation: str) -> dict:
+    """Execute an enrolled site's native WordPress maintenance operation."""
+    dispatched = False
+    contract = "mad4b.registry-wordpress-maintenance.v1"
+    try:
+        if operation not in ("cache_flush", "rewrite_flush", "core_version"):
+            raise ValueError("operation_not_allowed")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        root = await assert_scope(target, scope)
+        wp = "wp --path=" + shlex.quote(root) + " --skip-themes"
+        commands = {"cache_flush": " cache flush",
+                    "rewrite_flush": " rewrite flush --hard=false",
+                    "core_version": " core version"}
+        dispatched = operation != "core_version"
+        output = await ssh(target, wp + commands[operation])
+        return {"contract": contract, "state": "VERIFIED",
+                "target": target_id, "scope": scope_id,
+                "operation": operation, "result": output[:4096],
+                "mutation_performed": dispatched}
+    except (OSError, ValueError, KeyError) as exc:
+        return {"contract": contract,
+                "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
+                "reason": str(exc)[:120]}
+
+
 async def transfer_verified_local_artifact(target_id: str, scope_id: str,
                                            local_path: str, filename: str,
                                            expected_sha256: str) -> dict:
