@@ -18,7 +18,7 @@ from remote_transport import remote_exec as scoped_remote_exec, remote_file_tran
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
 from chunk_transport import put_chunk, assemble
-from remote_transport import transfer_verified_local_artifact
+from remote_transport import transfer_verified_local_artifact, remote_wordpress_maintenance
 from media_reconciliation import gallery_plan
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
@@ -122,6 +122,13 @@ async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: d
 
 
 _CHUNK_WORKSPACE = Path(os.environ.get("MIGRATION_CHUNK_WORKSPACE", "/var/lib/mad4b/migration-chunks"))
+
+
+@server.tool()
+async def remote_wordpress_operation(target_id: str, scope_id: str,
+                                     operation: str) -> dict:
+    """Execute native maintenance operations via the site's enrolled SSH identity."""
+    return await remote_wordpress_maintenance(target_id, scope_id, operation)
 
 
 @server.tool()
