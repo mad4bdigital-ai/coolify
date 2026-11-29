@@ -12,6 +12,7 @@ from registry import list_targets
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
+from batch_reconciliation import reconcile_batch
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
 from sql_artifact_transport import execute_sql_artifact
@@ -111,6 +112,16 @@ async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: d
                                operation: str, expected: str, values: dict[str, str | None]) -> dict:
     """Inspect, insert, update or delete one row of an enrolled InnoDB table by its full primary key."""
     return await reconcile_row(target_id, scope_id, table, key, operation, expected, values)
+
+
+@server.tool()
+async def remote_reconcile_batch(target_id: str, scope_id: str, table: str,
+                                 rows: list[dict]) -> dict:
+    """Process all supplied row changes with independent CAS; no fixed row-count limit.
+
+    Stops on unknown outcomes. Existing scope, exclusions and row validation apply.
+    """
+    return await reconcile_batch(target_id, scope_id, table, rows)
 
 
 @server.tool()
