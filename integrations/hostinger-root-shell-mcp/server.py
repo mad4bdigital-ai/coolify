@@ -13,6 +13,7 @@ from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
+from media_reconciliation import gallery_plan
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
 from sql_artifact_transport import execute_sql_artifact
@@ -112,6 +113,13 @@ async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: d
                                operation: str, expected: str, values: dict[str, str | None]) -> dict:
     """Inspect, insert, update or delete one row of an enrolled InnoDB table by its full primary key."""
     return await reconcile_row(target_id, scope_id, table, key, operation, expected, values)
+
+
+@server.tool()
+def plan_media_reconciliation(galleries: dict[str, list[str]],
+                              existing_origins: dict[str, str] | None = None) -> dict:
+    """Plan deduplicated destination media migration without remote mutation."""
+    return gallery_plan(galleries, existing_origins)
 
 
 @server.tool()
