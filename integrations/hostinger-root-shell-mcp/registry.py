@@ -113,12 +113,24 @@ def readback_sites(target_id, entries):
         sites[scope_id] = {"target_id": target_id, "environment": environment, "root": root, "origin": origin}
         if "management" in entry:
             management = entry["management"]
-            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database"} != {"database_name_sha256"}
+            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database", "reconcile_exclusions"} != {"database_name_sha256"}
                     or not isinstance(management["database_name_sha256"], str)
                     or not re.fullmatch(r"[a-f0-9]{64}", management["database_name_sha256"])):
                 raise ValueError("invalid_site_management")
             if type(management.get("reconcile_database", False)) is not bool:
                 raise ValueError("invalid_reconcile_database")
+            exclusions = management.get("reconcile_exclusions", {})
+            ident = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+            if not isinstance(exclusions, dict):
+                raise ValueError("invalid_reconcile_exclusions")
+            for table, columns in exclusions.items():
+                if not ident.fullmatch(table) or not isinstance(columns, dict):
+                    raise ValueError("invalid_reconcile_exclusions")
+                if any(not ident.fullmatch(col) or not isinstance(vals, list) or not vals
+                       or any(not isinstance(v, str) for v in vals) for col, vals in columns.items()):
+                    raise ValueError("invalid_reconcile_exclusions")
+            if len({k.lower() for k in exclusions}) != len(exclusions):
+                raise ValueError("ambiguous_exclusion_table")
             tables = management.get("row_tables", [])
             if not isinstance(tables, list) or any(
                     not isinstance(t, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", t)

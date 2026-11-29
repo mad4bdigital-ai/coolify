@@ -532,6 +532,7 @@ try {
         $page = array_slice(array_column($names, 0), 0, 100);
         $tables = [];
         foreach ($page as $name) {
+            if (in_array(strtolower($name), $p['excluded_tables'] ?? [], true)) continue;
             if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $name)) continue;
             $index = row_query($c, "SELECT COLUMN_NAME FROM information_schema.STATISTICS
                 WHERE TABLE_SCHEMA=DATABASE() AND BINARY TABLE_NAME=BINARY ? AND INDEX_NAME='PRIMARY'
@@ -554,6 +555,15 @@ try {
     $engine = row_query($c, 'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [$p['table']])->get_result()->fetch_row();
     $pk = $c->query("SHOW INDEX FROM $table WHERE Key_name='PRIMARY'")->fetch_all(MYSQLI_ASSOC);
     $names = array_column($pk, 'Column_name');
+    $conditions = [];
+    $protectedArgs = [];
+    foreach (($p['excluded'] ?? []) as $field => $blocked) {
+        $col = row_identifier($field);
+        $marks = implode(',', array_fill(0,count($blocked),'?'));
+        $conditions[] = "($col IS NOT NULL AND $col IN ($marks))";
+        $protectedArgs = array_merge($protectedArgs, $blocked);
+    }
+    $protected = implode(' OR ', $conditions);
     if ($p['operation'] === 'page') {
         if (($engine[0] ?? '') !== 'InnoDB' || !$pk) { $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return; }
         usort($pk, static function ($a,$b) { return (int)$a['Seq_in_index'] <=> (int)$b['Seq_in_index']; });
@@ -568,6 +578,10 @@ try {
             foreach ($names as $name) $args[] = $key[$name];
             $marks = implode(',', array_fill(0, count($names), '?'));
             $filter = " WHERE ($cols) > ($marks)";
+        }
+        if ($protected !== '') {
+            $filter .= ($filter === '' ? ' WHERE ' : ' AND ')."NOT ($protected)";
+            $args = array_merge($args, $protectedArgs);
         }
         $limit = (int)$p['limit'];
         $rows = row_query($c, "SELECT * FROM $table$filter ORDER BY $cols LIMIT ".($limit+1), $args)->get_result();
@@ -599,7 +613,13 @@ try {
     $read = static function () use ($c, $table, $where, $key) {
         return row_query($c, "SELECT * FROM $table WHERE $where FOR UPDATE", array_values($key))->get_result()->fetch_assoc();
     };
+    $isProtected = static function () use ($c, $table, $where, $key, $protected, $protectedArgs) {
+        if ($protected === '') return false;
+        return (bool)row_query($c, "SELECT 1 FROM $table WHERE $where AND ($protected) FOR UPDATE",
+            array_merge(array_values($key), $protectedArgs))->get_result()->fetch_row();
+    };
     $row = $read();
+    if ($row !== null && $isProtected()) { $c->rollback(); echo 'ROW_EXCLUDED'; return; }
     if ($row !== null) foreach ($key as $name => $wanted) {
         if ((string)$row[$name] !== $wanted) { $c->rollback(); echo 'PRECONDITION_FAILED'; return; }
     }
@@ -610,6 +630,12 @@ try {
         $c->rollback(); echo 'PRECONDITION_FAILED'; return;
     }
     $values = $p['values'];
+    foreach (array_change_key_case($key + $values, CASE_LOWER) as $field => $value) {
+        $rules = array_change_key_case($p['excluded'] ?? [], CASE_LOWER);
+        if ($value !== null && in_array($value, $rules[$field] ?? [], true)) {
+            $c->rollback(); echo 'ROW_EXCLUDED'; return;
+        }
+    }
     if ($op === 'delete') {
         row_query($c, "DELETE FROM $table WHERE $where", array_values($key));
     } elseif ($op === 'insert') {
@@ -622,6 +648,7 @@ try {
         row_query($c, "UPDATE $table SET $set WHERE $where", array_merge(array_values($values), array_values($key)));
     }
     $after = $read();
+    if ($after !== null && $isProtected()) { $c->rollback(); echo 'ROW_EXCLUDED'; return; }
     if (($op === 'delete') !== ($after === null)) throw new RuntimeException();
     if ($after !== null) foreach ($values as $k => $v) {
         if (!array_key_exists($k, $after) || ($after[$k] === null ? null : (string)$after[$k]) !== $v) throw new RuntimeException();
@@ -637,8 +664,17 @@ try {
 """
 
 
+def row_exclusions(policy, table):
+    for name, rules in policy.get("reconcile_exclusions", {}).items():
+        if name.lower() == table.lower():
+            return rules
+    return None
+
+
 def row_table_allowed(policy, table, include_values=False):
     if not isinstance(table, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", table):
+        return False
+    if row_exclusions(policy, table) == {}:
         return False
     if include_values:
         return table in policy.get("source_tables", [])
@@ -657,7 +693,8 @@ async def discover_row_tables(target_id, scope_id, after):
         wp, db = await database_identity(target, scope, root)
         if db != policy["database_name_sha256"]:
             raise ValueError("database_scope_mismatch")
-        payload = json.dumps({"operation": "tables", "after": after, "db": db,
+        payload = json.dumps({"excluded_tables": [k.lower() for k, v in policy.get("reconcile_exclusions", {}).items() if not v],
+                              "operation": "tables", "after": after, "db": db,
                               "environment": scope["environment"], "origin": scope["origin"]}).encode()
         output = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP),
                                        payload, max_output=1024 * 1024)
@@ -691,7 +728,8 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
                 or (operation in ("update", "delete") and not SHA256.fullmatch(expected))
                 or (operation == "update" and not values) or (operation in ("inspect", "delete") and values)):
             raise ValueError("invalid_precondition")
-        payload = json.dumps({"table": table, "key": key, "operation": operation, "expected": expected,
+        payload = json.dumps({"table": table, "excluded": row_exclusions(management, table) or {},
+                              "key": key, "operation": operation, "expected": expected,
                               "values": values, "origin": scope["origin"], "environment": scope["environment"],
                               "db": management["database_name_sha256"]}).encode()
         if len(payload) > 1024 * 1024:
@@ -702,7 +740,7 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
             raise ValueError("database_scope_mismatch")
         dispatched = operation != "inspect"
         state = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP), payload)
-        if state in ("PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH"):
+        if state in ("ROW_EXCLUDED", "PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH"):
             return {**result, "state": "DENIED", "reason": state}
         if state == "absent" or SHA256.fullmatch(state):
             return {**result, "state": "VERIFIED", "row_digest": state}
@@ -720,7 +758,8 @@ async def read_row_page(target_id, scope_id, table, after, limit, include_values
                 or len(after) > 16 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k)
                                          or not isinstance(v, str) for k, v in after.items())):
             raise ValueError("invalid_page_request")
-        payload = json.dumps({"operation": "page", "key": after, "table": table, "limit": limit,
+        payload = json.dumps({"excluded": row_exclusions(policy, table) or {},
+                              "operation": "page", "key": after, "table": table, "limit": limit,
                               "include_values": include_values, "environment": scope["environment"],
                               "origin": scope["origin"], "db": policy["database_name_sha256"]}).encode()
         if len(payload) > 1024 * 1024:
