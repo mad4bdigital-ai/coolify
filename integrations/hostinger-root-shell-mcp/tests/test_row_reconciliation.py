@@ -40,3 +40,29 @@ class RowTests(unittest.IsolatedAsyncioTestCase):
             self.send.return_value = reply
             result = await reconcile_row("host", "site", "inventory", {"id": "1"}, "delete", "c"*64, {})
             self.assertEqual(result["state"], state)
+
+    async def test_page_values_require_separate_source_enrollment(self):
+        from remote_transport import read_row_page
+        args = ("host", "site", "inventory", {}, 10)
+        result = await read_row_page(*args, True)
+        self.assertEqual(result["reason"], "table_not_enrolled")
+        self.send.assert_not_awaited()
+        self.scope["management"]["source_tables"] = ["inventory"]
+        cursor = {"id": "12"}
+        self.send.return_value = json.dumps({"rows": [{"key": cursor, "digest": "b"*64,
+                                                       "values": {"label": None}}], "next_key": cursor})
+        result = await read_row_page(*args, True)
+        self.assertEqual(result["next_key"], cursor)
+        self.assertIsNone(result["rows"][0]["values"]["label"])
+        self.send.return_value = '{"rows":[],"next_key":null}'
+        self.assertIsNone((await read_row_page("host", "site", "inventory", cursor, 10, False))["next_key"])
+        self.assertEqual(json.loads(self.send.await_args.args[2])["key"], cursor)
+
+    async def test_page_size_and_core_table_denial(self):
+        from remote_transport import read_row_page
+        result = await read_row_page("host", "site", "inventory", {}, 101, False)
+        self.assertEqual(result["reason"], "invalid_page_request")
+        self.send.assert_not_awaited()
+        self.send.return_value = "WORDPRESS_API_REQUIRED"
+        result = await reconcile_row("host", "site", "inventory", {"id":"1"}, "delete", "c"*64, {})
+        self.assertEqual(result["reason"], "WORDPRESS_API_REQUIRED")

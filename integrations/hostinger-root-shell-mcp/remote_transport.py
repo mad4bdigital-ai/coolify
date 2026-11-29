@@ -408,7 +408,7 @@ async def database_identity(target, scope, root):
     return wp, actual_hash
 
 
-async def ssh_write_input(target, cmd, payload):
+async def ssh_write_input(target, cmd, payload, max_output=128):
     opts, destination = ssh_args(target)
     proc = await asyncio.create_subprocess_exec(
         "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22), *opts,
@@ -420,7 +420,7 @@ async def ssh_write_input(target, cmd, payload):
         proc.kill()
         await proc.communicate()
         return "OUTCOME_UNKNOWN"
-    if proc.returncode != 0 or len(out) > 128:
+    if proc.returncode != 0 or len(out) > max_output:
         return "OUTCOME_UNKNOWN"
     return out.decode("ascii", "replace").strip()
 
@@ -534,6 +534,42 @@ try {
     $engine = row_query($c, 'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [$p['table']])->get_result()->fetch_row();
     $pk = $c->query("SHOW INDEX FROM $table WHERE Key_name='PRIMARY'")->fetch_all(MYSQLI_ASSOC);
     $names = array_column($pk, 'Column_name');
+    if ($p['operation'] === 'page') {
+        if (($engine[0] ?? '') !== 'InnoDB' || !$pk) { $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return; }
+        usort($pk, static function ($a,$b) { return (int)$a['Seq_in_index'] <=> (int)$b['Seq_in_index']; });
+        $names = array_column($pk, 'Column_name');
+        $args = [];
+        $cols = implode(',', array_map('row_identifier', $names));
+        $filter = '';
+        if ($key) {
+            if (count($key) !== count($names) || array_diff($names, array_keys($key))) {
+                $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return;
+            }
+            foreach ($names as $name) $args[] = $key[$name];
+            $marks = implode(',', array_fill(0, count($names), '?'));
+            $filter = " WHERE ($cols) > ($marks)";
+        }
+        $limit = (int)$p['limit'];
+        $rows = row_query($c, "SELECT * FROM $table$filter ORDER BY $cols LIMIT ".($limit+1), $args)->get_result();
+        $page = []; $last = null; $more = false;
+        while ($row = $rows->fetch_assoc()) {
+            if (count($page) === $limit) { $more = true; break; }
+            $row = array_map(static function ($v) { return $v === null ? null : (string)$v; }, $row);
+            $cursor = array_intersect_key($row, array_flip($names));
+            $item = ['key'=>$cursor, 'digest'=>row_digest($row)];
+            if ($p['include_values']) $item['values'] = array_diff_key($row, $cursor);
+            $page[] = $item;
+            if (strlen(json_encode($page, JSON_THROW_ON_ERROR)) > 900000) {
+                array_pop($page);
+                if (!$page) { $c->rollback(); echo 'ROW_TOO_LARGE'; return; }
+                $more = true; break;
+            }
+            $last = $cursor;
+        }
+        $c->rollback();
+        echo json_encode(['rows'=>$page, 'next_key'=>$more ? $last : null], JSON_THROW_ON_ERROR);
+        return;
+    }
     $provided = array_keys($key);
     sort($names, SORT_STRING);
     sort($provided, SORT_STRING);
@@ -550,6 +586,9 @@ try {
     $before = row_digest($row);
     $op = $p['operation'];
     if ($op === 'inspect') { $c->rollback(); echo $before; return; }
+    if (in_array(strtolower($p['table']), array_map('strtolower', $wpdb->tables('all')), true)) {
+        $c->rollback(); echo 'WORDPRESS_API_REQUIRED'; return;
+    }
     if ($before !== $p['expected'] || (($op === 'insert') !== ($row === null))) {
         $c->rollback(); echo 'PRECONDITION_FAILED'; return;
     }
@@ -614,10 +653,41 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
             raise ValueError("database_scope_mismatch")
         dispatched = operation != "inspect"
         state = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP), payload)
-        if state in ("PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH"):
+        if state in ("PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH", "WORDPRESS_API_REQUIRED"):
             return {**result, "state": "DENIED", "reason": state}
         if state == "absent" or SHA256.fullmatch(state):
             return {**result, "state": "VERIFIED", "row_digest": state}
         return {**result, "state": "OUTCOME_UNKNOWN"}
     except (OSError, ValueError, KeyError) as exc:
         return {**result, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED", "reason": str(exc)[:120]}
+
+async def read_row_page(target_id, scope_id, table, after, limit, include_values):
+    try:
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        policy = scope.get("management", {})
+        required = "source_tables" if include_values else "row_tables"
+        if table not in policy.get(required, []):
+            raise ValueError("table_not_enrolled")
+        if (type(limit) is not int or not 1 <= limit <= 100 or not isinstance(after, dict)
+                or len(after) > 16 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k)
+                                         or not isinstance(v, str) for k, v in after.items())):
+            raise ValueError("invalid_page_request")
+        payload = json.dumps({"operation": "page", "key": after, "table": table, "limit": limit,
+                              "include_values": include_values, "environment": scope["environment"],
+                              "origin": scope["origin"], "db": policy["database_name_sha256"]}).encode()
+        if len(payload) > 1024 * 1024:
+            raise ValueError("cursor_too_large")
+        root = await assert_scope(target, scope)
+        wp, db = await database_identity(target, scope, root)
+        if db != policy["database_name_sha256"]:
+            raise ValueError("database_scope_mismatch")
+        output = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP),
+                                       payload, max_output=1024 * 1024)
+        if output in ("TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH", "ROW_TOO_LARGE"):
+            raise ValueError(output)
+        page = json.loads(output)
+        if not isinstance(page, dict) or set(page) != {"rows", "next_key"}:
+            raise ValueError("invalid_page_response")
+        return {"state": "VERIFIED", "table": table, **page}
+    except (OSError, KeyError, ValueError) as exc:
+        return {"state": "DENIED", "reason": str(exc)[:120]}
