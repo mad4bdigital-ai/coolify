@@ -116,12 +116,12 @@ async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: d
 
 @server.tool()
 async def remote_reconcile_batch(target_id: str, scope_id: str, table: str,
-                                 rows: list[dict]) -> dict:
+                                 rows: list[dict], start_index: int = 0) -> dict:
     """Process all supplied row changes with independent CAS; no fixed row-count limit.
 
     Stops on unknown outcomes. Existing scope, exclusions and row validation apply.
     """
-    return await reconcile_batch(target_id, scope_id, table, rows)
+    return await reconcile_batch(target_id, scope_id, table, rows, start_index=start_index)
 
 
 @server.tool()
