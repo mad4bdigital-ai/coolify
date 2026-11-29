@@ -58,14 +58,33 @@ BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/m
 
 def scope_for(target_id, scope_id, *, readback=False, managed=False):
     scope = SCOPES.get(scope_id)
-    if scope is None and readback:
+    if scope is None and (readback or managed):
         scope = PRODUCTION_READ_SCOPES.get(scope_id)
     inventory_scope = (readback or managed) and scope_id.startswith(target_id + ":") and scope_id.count(":") == 2
     if scope is None and not inventory_scope:
         raise ValueError("scope_not_enrolled")
     if scope and scope["target_id"] != target_id:
         raise ValueError("scope_not_enrolled")
-    target = registered_target(target_id)
+    production_alias = managed and scope_id in PRODUCTION_READ_SCOPES
+    try:
+        target = registered_target(target_id)
+    except ValueError as exc:
+        if production_alias and str(exc) == "target not enrolled":
+            raise ValueError("scope_not_enrolled") from exc
+        raise
+    if scope and managed:
+        environment = "production" if production_alias else "staging"
+        origin = scope.get("origin") or scope.get("staging_origin")
+        matches = [site for site in target.get("readback_sites", {}).values()
+                   if site.get("management") and site["target_id"] == target_id
+                   and site["environment"] == environment and site["root"] == scope["root"]
+                   and site["origin"] == origin]
+        if len(matches) > 1:
+            raise ValueError("ambiguous_site_management")
+        if matches:
+            scope = matches[0]
+        elif production_alias:
+            raise ValueError("scope_not_enrolled")
     if scope is None:
         scope = target.get("readback_sites", {}).get(scope_id)
         if not scope or (managed and not scope.get("management")):

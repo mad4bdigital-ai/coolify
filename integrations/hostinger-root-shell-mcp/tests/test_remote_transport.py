@@ -15,6 +15,26 @@ SCOPE = "hosting-2:staging"
 ROOT = "/home/u948953904/domains/allroyalegypt.com/public_html/staging"
 
 class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_legacy_alias_uses_matching_managed_site(self):
+        from remote_transport import SCOPES, PRODUCTION_READ_SCOPES, scope_for
+        for env, aliases in (("staging", SCOPES), ("production", PRODUCTION_READ_SCOPES)):
+            alias = TARGET + ":" + env
+            legacy = aliases[alias]
+            site = {"target_id": TARGET, "environment": env, "root": legacy["root"],
+                    "origin": legacy.get("origin") or legacy["staging_origin"],
+                    "management": {"database_name_sha256": "a" * 64}}
+            target = {"kind": "ssh", "enabled": True, "username": "operator",
+                      "readback_sites": {alias + ":shop": site}}
+            with patch("remote_transport.registered_target", return_value=target), patch(
+                    "remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
+                self.assertEqual(scope_for(TARGET, alias, managed=True)[1], site)
+                site["origin"] = "https://different.example"
+                if env == "production":
+                    with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                        scope_for(TARGET, alias, managed=True)
+                else:
+                    self.assertNotIn("management", scope_for(TARGET, alias, managed=True)[1])
+
     async def test_other_target_cannot_use_staging_scope(self):
         result = await remote_exec("hosting-1", SCOPE, "site_root")
         self.assertEqual(result["state"], "DENIED")
@@ -199,3 +219,4 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
