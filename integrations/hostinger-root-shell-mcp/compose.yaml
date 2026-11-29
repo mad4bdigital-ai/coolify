@@ -10,6 +10,7 @@ services:
       SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
       INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
+      MIGRATION_CHUNK_WORKSPACE: "/run/mad4b/migration-chunks"
     volumes:
       # Long-form binds prevent Coolify from interpreting placeholder text as
       # Docker's short source:target:mode syntax. No auto-created key paths.
@@ -42,6 +43,10 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Persistent private chunk staging for resumable artifact transport.
+      - type: volume
+        source: migration-chunks
+        target: /run/mad4b/migration-chunks
       # Private SQL artifacts; no write enrollment is created by mounting them.
       - type: bind
         source: "${MIGRATION_SQL_ARTIFACTS_SOURCE:-/opt/hostinger-shell-mcp/staging-sql-artifacts}"
@@ -95,6 +100,9 @@ services:
       retries: 5
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
+
+volumes:
+  migration-chunks:
 
 networks:
   shell-private:
