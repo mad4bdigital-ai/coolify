@@ -835,7 +835,7 @@ async def transfer_verified_local_artifact(target_id: str, scope_id: str,
     dispatched = False
     try:
         target, scope = scope_for(target_id, scope_id, managed=True)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.(?:zip|json|sql|gz|jpg|jpeg|png|webp|avif|php)", filename):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:zip|json|sql|gz|jpg|jpeg|png|webp|avif|php)", filename):
             raise ValueError("invalid_artifact_filename")
         if not SHA256.fullmatch(expected_sha256):
             raise ValueError("invalid_artifact_digest")
