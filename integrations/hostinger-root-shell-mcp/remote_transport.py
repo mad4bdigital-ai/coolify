@@ -378,11 +378,11 @@ if ($kind === 'queries') {
     $table = $types[$kind]['table'];
     if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) { echo 'INVALID_TABLE'; return; }
     $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT 21",
+        "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT 6",
         'query', $cursor
     ), ARRAY_A);
     if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
-    $more = count($rows) > 20;
+    $more = count($rows) > 5;
     $rows = array_slice($rows, 0, 20);
     foreach ($rows as $row) {
         $args = maybe_unserialize($row['args']);
@@ -393,17 +393,17 @@ if ($kind === 'queries') {
             'query_type' => is_array($args) ? (string) ($args['query_type'] ?? '') : '',
             'query_id' => is_array($args) ? (string) ($args['query_id'] ?? '') : '',
             'args_sha256' => hash('sha256', (string) $row['args']),
-            'args' => is_array($args) ? $args : array(),
+            'arg_keys' => is_array($args) ? array_keys($args) : array(),
         );
     }
 } else {
     $post_type = $types[$kind]['post_type'];
     $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT ID, post_title, post_status, post_name FROM {$wpdb->posts} WHERE post_type=%s AND ID>%d ORDER BY ID LIMIT 21",
+        "SELECT ID, post_title, post_status, post_name FROM {$wpdb->posts} WHERE post_type=%s AND ID>%d ORDER BY ID LIMIT 6",
         $post_type, $cursor
     ), ARRAY_A);
     if (!is_array($rows)) { echo 'POST_READ_FAILED'; return; }
-    $more = count($rows) > 20;
+    $more = count($rows) > 5;
     $rows = array_slice($rows, 0, 20);
     foreach ($rows as $row) {
         $id = (int) $row['ID'];
@@ -455,7 +455,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             result = json.loads(await ssh(target, command))
             if (not isinstance(result, dict) or set(result) != {"kind", "items", "next_cursor"}
                     or result["kind"] != kinds[operation]
-                    or not isinstance(result["items"], list) or len(result["items"]) > 20
+                    or not isinstance(result["items"], list) or len(result["items"]) > 5
                     or (result["next_cursor"] is not None and
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
                 raise ValueError("invalid_inventory_response")
