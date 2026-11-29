@@ -458,7 +458,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     or not isinstance(result["items"], list) or len(result["items"]) > 5
                     or (result["next_cursor"] is not None and
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
-                raise ValueError("invalid_inventory_response")
+                raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
         else:
             result = await ssh(target, "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP))
             if not SHA256.fullmatch(result):
