@@ -118,7 +118,7 @@ def ssh_args(target):
     return opts, destination
 
 
-async def call(argv):
+async def call(argv, *, max_output=8192):
     proc = await asyncio.create_subprocess_exec(
         *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -130,13 +130,15 @@ async def call(argv):
         raise ValueError("remote_timeout")
     if proc.returncode != 0:
         raise ValueError("remote_execution_failed")
-    return out[:8192].decode("utf-8", "replace").strip()
+    if len(out) > max_output:
+        raise ValueError("remote_output_limit_exceeded")
+    return out.decode("utf-8", "replace").strip()
 
 
-async def ssh(target, cmd):
+async def ssh(target, cmd, *, max_output=8192):
     opts, destination = ssh_args(target)
     return await call(["ssh", "-F", "/dev/null", "-T", "-p",
-                       str(target["port"] or 22), *opts, destination, cmd])
+                       str(target["port"] or 22), *opts, destination, cmd], max_output=max_output)
 
 
 def upload_dir(scope):
@@ -443,7 +445,7 @@ if (!is_string($payload)) { echo 'ENCODE_FAILED'; return; }
 $offset = (int) getenv('MAD4B_INVENTORY_OFFSET');
 $length = strlen($payload);
 if ($offset < 0 || $offset >= max(1, $length)) { echo 'INVALID_OFFSET'; return; }
-$fragment = substr($payload, $offset, 3072);
+$fragment = substr($payload, $offset, 49152);
 echo wp_json_encode(array(
     'offset' => $offset, 'total' => $length, 'sha256' => hash('sha256', $payload),
     'data' => base64_encode($fragment),
@@ -485,7 +487,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                 while True:
                     command = (prefix + " MAD4B_INVENTORY_OFFSET=" + str(offset)
                                + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
-                    fragment = json.loads(await ssh(target, command))
+                    fragment = json.loads(await ssh(target, command, max_output=131072))
                     if (not isinstance(fragment, dict)
                             or set(fragment) != {"offset", "total", "sha256", "data"}
                             or type(fragment["offset"]) is not int or fragment["offset"] != offset
@@ -501,7 +503,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     if fragment["total"] != expected_total or fragment["sha256"] != expected_hash:
                         raise ValueError("inventory_changed_during_read")
                     chunk = base64.b64decode(fragment["data"], validate=True)
-                    if not chunk or len(chunk) > 3072 or offset + len(chunk) > expected_total:
+                    if not chunk or len(chunk) > 49152 or offset + len(chunk) > expected_total:
                         raise ValueError("invalid_inventory_chunk")
                     spool.write(chunk)
                     digest.update(chunk)
