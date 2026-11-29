@@ -26,11 +26,11 @@ def grants_are_scoped(lines, database):
     scope_name = chr(96) + exact_pattern + chr(96) + ".*"
     found = set()
     for line in lines:
-        m = re.fullmatch(r"GRANT (.+?) ON (.+?) TO (.+)", line)
+        m = re.fullmatch(r"GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+(.+)", line.strip(), re.I | re.ASCII)
         if not m or re.search(r"\bWITH\s+GRANT\s+OPTION\b", line, re.I):
             return False
         privileges, scope, _ = m.groups()
-        if scope == "*.*" and privileges == "USAGE":
+        if scope == "*.*" and privileges.upper() == "USAGE":
             continue
         if scope != scope_name:
             return False
