@@ -490,15 +490,15 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     chunk = base64.b64decode(fragment["data"], validate=True)
                     if not chunk or len(chunk) > 3072 or offset + len(chunk) > expected_total:
                         raise ValueError("invalid_inventory_chunk")
-                    fragments.append(chunk)
+                    spool.write(chunk)
+                    digest.update(chunk)
                     offset += len(chunk)
                     if offset == expected_total:
                         break
-                else:
-                    raise ValueError("inventory_fragment_limit")
-                payload = b"".join(fragments)
-                if hashlib.sha256(payload).hexdigest() != expected_hash:
+                if digest.hexdigest() != expected_hash:
                     raise ValueError("inventory_checksum_mismatch")
+                spool.seek(0)
+                payload = spool.read()
             result = json.loads(payload)
             if (not isinstance(result, dict) or set(result) != {"kind", "items", "next_cursor"}
                     or result["kind"] != kinds[operation]
