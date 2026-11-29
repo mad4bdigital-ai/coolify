@@ -30,7 +30,7 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         return result, ssh
 
     async def test_large_record_reassembled_without_loss(self):
-        payload = {"kind": "queries", "items": [{"id": 5, "name": "X" * 15000}], "next_cursor": 5}
+        payload = {"kind": "queries", "inventory_total": 3, "items": [{"id": 5, "name": "X" * 15000}], "next_cursor": 5}
         result, ssh = await self.invoke("query_inventory", fragments(payload))
         self.assertEqual(result["state"], "VERIFIED")
         self.assertEqual(result["result"], payload)
@@ -41,12 +41,12 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         for operation, kind in (("listing_inventory", "listings"),
                                 ("filter_inventory", "filters"),
                                 ("elementor_inventory", "elementor")):
-            payload = {"kind": kind, "items": [], "next_cursor": None}
+            payload = {"kind": kind, "inventory_total": 0, "items": [], "next_cursor": None}
             result, _ = await self.invoke(operation, fragments(payload))
             self.assertEqual(result["state"], "VERIFIED", operation)
 
     async def test_changed_snapshot_rejected(self):
-        payload = {"kind": "queries", "items": [{"id": 1, "name": "Y" * 5000}], "next_cursor": 1}
+        payload = {"kind": "queries", "inventory_total": 3, "items": [{"id": 1, "name": "Y" * 5000}], "next_cursor": 1}
         responder = fragments(payload)
         calls = 0
         async def changed(target, command):
@@ -71,7 +71,7 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("MAD4B_INVENTORY_OFFSET", __import__("inspect").getsource(remote_wpcli))
         self.assertIn("base64_encode($fragment)", CONTENT_INVENTORY_PHP)
         self.assertIn("hash('sha256', $payload)", CONTENT_INVENTORY_PHP)
-        self.assertNotIn("INVENTORY_ROW_TOO_LARGE", CONTENT_INVENTORY_PHP)\n        self.assertIn("COUNT(*)", CONTENT_INVENTORY_PHP)\n        self.assertIn("ceil($inventory_total / 12)", CONTENT_INVENTORY_PHP)\n        self.assertIn("array_slice($rows, 0, $page_size)", CONTENT_INVENTORY_PHP)
+        self.assertNotIn("INVENTORY_ROW_TOO_LARGE", CONTENT_INVENTORY_PHP)\n        self.assertIn("COUNT(*)", CONTENT_INVENTORY_PHP)\n        self.assertIn("ceil($inventory_total / 3)", CONTENT_INVENTORY_PHP)\n        self.assertIn("array_slice($rows, 0, $page_size)", CONTENT_INVENTORY_PHP)
 
 
 if __name__ == "__main__":
