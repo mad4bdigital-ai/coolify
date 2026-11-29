@@ -586,9 +586,6 @@ try {
     $before = row_digest($row);
     $op = $p['operation'];
     if ($op === 'inspect') { $c->rollback(); echo $before; return; }
-    if (in_array(strtolower($p['table']), array_map('strtolower', $wpdb->tables('all')), true)) {
-        $c->rollback(); echo 'WORDPRESS_API_REQUIRED'; return;
-    }
     if ($before !== $p['expected'] || (($op === 'insert') !== ($row === null))) {
         $c->rollback(); echo 'PRECONDITION_FAILED'; return;
     }
@@ -653,7 +650,7 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
             raise ValueError("database_scope_mismatch")
         dispatched = operation != "inspect"
         state = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP), payload)
-        if state in ("PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH", "WORDPRESS_API_REQUIRED"):
+        if state in ("PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH"):
             return {**result, "state": "DENIED", "reason": state}
         if state == "absent" or SHA256.fullmatch(state):
             return {**result, "state": "VERIFIED", "row_digest": state}

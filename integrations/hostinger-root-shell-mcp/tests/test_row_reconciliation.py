@@ -58,11 +58,15 @@ class RowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await read_row_page("host", "site", "inventory", cursor, 10, False))["next_key"])
         self.assertEqual(json.loads(self.send.await_args.args[2])["key"], cursor)
 
-    async def test_page_size_and_core_table_denial(self):
+    async def test_page_size_limit(self):
         from remote_transport import read_row_page
         result = await read_row_page("host", "site", "inventory", {}, 101, False)
         self.assertEqual(result["reason"], "invalid_page_request")
         self.send.assert_not_awaited()
-        self.send.return_value = "WORDPRESS_API_REQUIRED"
-        result = await reconcile_row("host", "site", "inventory", {"id":"1"}, "delete", "c"*64, {})
-        self.assertEqual(result["reason"], "WORDPRESS_API_REQUIRED")
+
+    async def test_enrolled_wordpress_posts_use_same_update_path(self):
+        self.scope["management"]["row_tables"] = ["wp_posts"]
+        result = await reconcile_row("host", "site", "wp_posts", {"ID": "1"}, "update",
+                                     "c"*64, {"post_title": "Updated"})
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(json.loads(self.send.await_args.args[2])["table"], "wp_posts")
