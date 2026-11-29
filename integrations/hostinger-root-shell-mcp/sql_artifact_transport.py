@@ -158,7 +158,10 @@ def resolve_artifact_policy(target, scope, operation, filename, expected_sha256)
 
 
 async def execute_sql_artifact(target_id, scope_id, operation, filename, expected_sha256):
-    result = {"contract": "mad4b.registry-sql-artifact.v1", "scope": scope_id, "operation": operation}
+    # All outcomes are request-local. Policy is read afresh for every call;
+    # execution never consumes, disables, or rewrites the standing scope.
+    result = {"contract": "mad4b.registry-sql-artifact.v1", "scope": scope_id,
+              "operation": operation, "registry_mutation_performed": False}
     source = reader = None
     dispatched = False
     try:
@@ -177,7 +180,8 @@ async def execute_sql_artifact(target_id, scope_id, operation, filename, expecte
         return {**result, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
                 "reason": "execution_unverified" if dispatched else
                           (str(exc) if isinstance(exc, ValueError) else "artifact_or_transport_unavailable"),
-                "mutation_performed": None if dispatched else False}
+                "mutation_performed": None if dispatched else False,
+                "retry_requires_verification": dispatched}
     finally:
         if reader is not None and reader is not source:
             reader.close()

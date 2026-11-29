@@ -120,6 +120,74 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["reason"],"exact_sql_artifact_job_mismatch")
         remote.assert_not_awaited()
 
+    async def test_pre_dispatch_failure_is_request_local(self):
+        import registry
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "hosting-2"
+            inbox.mkdir(mode=0o700)
+            artifact = inbox / "fixture.sql"
+            raw = b"CREATE TABLE fixture (id INT);"
+            artifact.write_bytes(raw)
+            artifact.chmod(0o600)
+            sha = hashlib.sha256(raw).hexdigest()
+            inventory = root / "inventory.json"
+            entry = {"id":"hosting-2", "kind":"ssh", "host":"fixture.example.test",
+                     "port":22, "username":"fixture", "enabled":True,
+                     "staging_sql_artifact_scope":STANDING}
+            inventory.write_text(json.dumps({"targets":[entry]}))
+            original = inventory.read_bytes()
+            def current_target(*args):
+                return registry.load_registry()["targets"][0], SITE
+            with patch.object(registry, "REGISTRY_FILE", inventory), \
+                 patch("sql_artifact_transport.ARTIFACT_DIR", root), \
+                 patch("sql_artifact_transport.scope_for", side_effect=current_target), \
+                 patch("sql_artifact_transport.assert_scope", new=AsyncMock(return_value="/staging")), \
+                 patch("sql_artifact_transport.dedicated_client", new=AsyncMock(side_effect=[
+                     ValueError("dedicated_database_acl_unverified"), "fixture-client"])), \
+                 patch("sql_artifact_transport.stream_script", new=AsyncMock(return_value=(True,len(raw)))) as stream:
+                args = ("hosting-2","hosting-2:staging","sql_execute",artifact.name,sha)
+                first = await execute_sql_artifact(*args)
+                self.assertEqual(first["reason"], "dedicated_database_acl_unverified")
+                self.assertFalse(first["registry_mutation_performed"])
+                self.assertFalse(first["retry_requires_verification"])
+                stream.assert_not_awaited()
+                self.assertEqual(inventory.read_bytes(), original)
+                second = await execute_sql_artifact(*args)
+                self.assertEqual(second["state"], "EXECUTED_REQUIRES_READBACK")
+                self.assertFalse(second["registry_mutation_performed"])
+                stream.assert_awaited_once()
+                self.assertEqual(inventory.read_bytes(), original)
+                # Explicit operator removal remains authoritative on subsequent calls.
+                inventory.write_text(json.dumps({"targets":[{k:v for k,v in entry.items()
+                                                             if k != "staging_sql_artifact_scope"}]}))
+                third = await execute_sql_artifact(*args)
+                self.assertEqual(third["state"], "DENIED")
+                stream.assert_awaited_once()
+
+    async def test_dispatched_exception_requires_readback_without_policy_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("sql_artifact_transport.ARTIFACT_DIR", Path(tmp)):
+            inbox = Path(tmp) / "hosting-2"
+            inbox.mkdir(mode=0o700)
+            artifact = inbox / "fixture.sql"
+            raw = b"CREATE TABLE fixture (id INT);"
+            artifact.write_bytes(raw)
+            artifact.chmod(0o600)
+            sha = hashlib.sha256(raw).hexdigest()
+            target = {"id":"hosting-2", "staging_sql_artifact_scope":STANDING}
+            with patch("sql_artifact_transport.scope_for", return_value=(target,SITE)), \
+                 patch("sql_artifact_transport.assert_scope", new=AsyncMock(return_value="/staging")), \
+                 patch("sql_artifact_transport.dedicated_client", new=AsyncMock(return_value="fixture-client")), \
+                 patch("sql_artifact_transport.stream_script", new=AsyncMock(side_effect=OSError("fixture transport failure"))) as stream:
+                result = await execute_sql_artifact("hosting-2","hosting-2:staging","sql_execute",artifact.name,sha)
+                self.assertEqual(result["state"], "OUTCOME_UNKNOWN")
+                self.assertTrue(result["retry_requires_verification"])
+                self.assertFalse(result["registry_mutation_performed"])
+                self.assertIsNone(result["mutation_performed"])
+                stream.assert_awaited_once()
+                self.assertEqual(target["staging_sql_artifact_scope"], STANDING)
+
     async def test_production_denied(self):
         r = await execute_sql_artifact("hosting-2","hosting-2:production",JOB["operation"],JOB["filename"],JOB["sha256"])
         self.assertEqual(r["state"],"DENIED")
