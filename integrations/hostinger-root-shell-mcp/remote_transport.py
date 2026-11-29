@@ -383,7 +383,7 @@ if ($kind === 'queries') {
     ), ARRAY_A);
     if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
     $more = count($rows) > 5;
-    $rows = array_slice($rows, 0, 20);
+    $rows = array_slice($rows, 0, 5);
     foreach ($rows as $row) {
         $args = maybe_unserialize($row['args']);
         $labels = maybe_unserialize($row['labels']);
@@ -404,7 +404,7 @@ if ($kind === 'queries') {
     ), ARRAY_A);
     if (!is_array($rows)) { echo 'POST_READ_FAILED'; return; }
     $more = count($rows) > 5;
-    $rows = array_slice($rows, 0, 20);
+    $rows = array_slice($rows, 0, 5);
     foreach ($rows as $row) {
         $id = (int) $row['ID'];
         $meta = $wpdb->get_results($wpdb->prepare(
