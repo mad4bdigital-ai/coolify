@@ -362,13 +362,48 @@ echo count($rows) === 1 && hash_equals($p['new'],$rows[0]) ? 'APPLIED_VERIFIED' 
 """
 
 
+QUERY_INVENTORY_PHP = r"""
+global $wpdb;
+$cursor = (int) getenv('MAD4B_QUERY_CURSOR');
+if ($cursor < 0) { echo 'INVALID_CURSOR'; return; }
+$table = $wpdb->prefix . 'jet_post_types';
+if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) { echo 'INVALID_TABLE'; return; }
+$rows = $wpdb->get_results($wpdb->prepare(
+    "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT 21",
+    'query', $cursor
+), ARRAY_A);
+if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
+$more = count($rows) > 20;
+$rows = array_slice($rows, 0, 20);
+$items = array();
+foreach ($rows as $row) {
+    $args = maybe_unserialize($row['args']);
+    $labels = maybe_unserialize($row['labels']);
+    if (!is_array($args)) { $args = array(); }
+    if (!is_array($labels)) { $labels = array(); }
+    $items[] = array(
+        'id' => (int) $row['id'],
+        'name' => (string) ($labels['name'] ?? ''),
+        'query_type' => (string) ($args['query_type'] ?? ''),
+        'query_id' => (string) ($args['query_id'] ?? ''),
+        'args_sha256' => hash('sha256', $row['args']),
+        'args' => $args,
+    );
+}
+echo wp_json_encode(array(
+    'items' => $items,
+    'next_cursor' => $more ? (int) end($rows)['id'] : null,
+), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+"""
+
+
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
     """Fixed read-only WP-CLI commands, including raw template meta digest."""
     contract = "mad4b.registry-remote-wpcli.v1"
     try:
-        if operation not in ("core_version", "template_meta_sha256"):
+        if operation not in ("core_version", "template_meta_sha256", "query_inventory"):
             raise ValueError("operation_not_allowed")
-        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
+        if operation == "query_inventory" and (type(post_id) is not int or not 0 <= post_id <= 2147483647):\n            raise ValueError("invalid_cursor")\n        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
             raise ValueError("invalid_post_id")
         target, scope = scope_for(target_id, scope_id, managed=True)
         root = await assert_scope(target, scope)
