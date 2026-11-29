@@ -75,6 +75,24 @@ def validate_sql_artifact_job(value):
     return dict(value)
 
 
+def validate_sql_artifact_scope(value):
+    """Standing policy provisioned independently by the infrastructure owner."""
+    fields = {"site_uuid", "database_name_sha256", "operations"}
+    if not isinstance(value, dict) or set(value) != fields:
+        return None
+    if not isinstance(value["site_uuid"], str) or not re.fullmatch(r"[a-f0-9-]{36}", value["site_uuid"]):
+        return None
+    digest = value["database_name_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        return None
+    operations = value["operations"]
+    if (not isinstance(operations, list) or not operations or len(operations) > 2
+            or any(not isinstance(op, str) or op not in ("database_import", "sql_execute") for op in operations)
+            or len(set(operations)) != len(operations)):
+        return None
+    return {**value, "operations": list(operations)}
+
+
 def load_registry() -> dict:
     if not REGISTRY_FILE.is_file():
         return {"targets": [], "configured": False}
@@ -105,6 +123,7 @@ def load_registry() -> dict:
             # Owner-provisioned, exact single-resource SQL enrollment; default deny.
             "staging_sql_job": validate_sql_job(item.get("staging_sql_job")) if kind == "ssh" else None,
             "staging_sql_artifact_job": validate_sql_artifact_job(item.get("staging_sql_artifact_job")) if kind == "ssh" else None,
+            "staging_sql_artifact_scope": validate_sql_artifact_scope(item.get("staging_sql_artifact_scope")) if kind == "ssh" else None,
         })
     return {"targets": targets, "configured": True}
 
@@ -119,9 +138,10 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
     # A prepared identity is never proof of remote acceptance.
     presented = []
     for target in filtered:
-        public = {k: v for k, v in target.items() if k not in ("staging_sql_job", "staging_sql_artifact_job")}
+        public = {k: v for k, v in target.items() if k not in ("staging_sql_job", "staging_sql_artifact_job", "staging_sql_artifact_scope")}
         public["staging_sql_job_enrolled"] = target.get("staging_sql_job") is not None
         public["staging_sql_artifact_job_enrolled"] = target.get("staging_sql_artifact_job") is not None
+        public["staging_sql_artifact_scope_enrolled"] = target.get("staging_sql_artifact_scope") is not None
         if target["kind"] == "ssh":
             public["ssh_binding"] = summarize_ssh_binding(target)
         presented.append(public)

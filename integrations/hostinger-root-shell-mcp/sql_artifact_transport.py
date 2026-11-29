@@ -10,7 +10,7 @@ import shlex
 import stat
 
 from remote_transport import scope_for, assert_scope, database_identity, ssh, ssh_args, PRODUCTION_READ_SCOPES
-from registry import validate_sql_artifact_job
+from registry import validate_sql_artifact_job, validate_sql_artifact_scope
 
 ARTIFACT_DIR = Path(os.environ.get("MIGRATION_SQL_DIR", "/run/mad4b/sql-artifacts"))
 MAX_BYTES = 4 * 1024**3
@@ -41,11 +41,19 @@ def grants_are_scoped(lines, database):
     return {"SELECT", "INSERT", "UPDATE", "DELETE"} <= found
 
 
-def open_artifact(filename, expected):
-    directory = ARTIFACT_DIR
+def require_private_directory(directory):
     if (not directory.is_dir() or directory.is_symlink() or directory.resolve() != directory.absolute()
             or directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077):
         raise ValueError("private_sql_directory_not_ready")
+
+
+def open_artifact(filename, expected, directory=None):
+    if (not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.sql(?:\.gz)?", filename)
+            or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)):
+        raise ValueError("invalid_sql_artifact_request")
+    require_private_directory(ARTIFACT_DIR)
+    directory = ARTIFACT_DIR if directory is None else directory
+    require_private_directory(directory)
     fd = os.open(directory / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     source = os.fdopen(fd, "rb")
     try:
@@ -129,21 +137,36 @@ async def stream_script(target, command, reader, expected_bytes):
             await proc.wait()
 
 
+def resolve_artifact_policy(target, scope, operation, filename, expected_sha256):
+    """Resolve either legacy exact-job or independently provisioned standing scope."""
+    job = validate_sql_artifact_job(target.get("staging_sql_artifact_job"))
+    standing = validate_sql_artifact_scope(target.get("staging_sql_artifact_scope"))
+    if job and standing:
+        raise ValueError("conflicting_sql_artifact_policies")
+    if job:
+        if (job["site_uuid"] != scope["site_uuid"] or job["operation"] != operation
+                or job["filename"] != filename or job["sha256"] != expected_sha256):
+            raise ValueError("exact_sql_artifact_job_mismatch")
+        return job["database_name_sha256"], None
+    if standing:
+        if (standing["site_uuid"] != scope["site_uuid"]
+                or operation not in standing["operations"]):
+            raise ValueError("standing_sql_artifact_scope_mismatch")
+        # Separate operator-owned artifact inbox per enrolled SSH target.
+        return standing["database_name_sha256"], ARTIFACT_DIR / target["id"]
+    raise ValueError("staging_sql_artifact_job_not_enrolled")
+
+
 async def execute_sql_artifact(target_id, scope_id, operation, filename, expected_sha256):
     result = {"contract": "mad4b.registry-sql-artifact.v1", "scope": scope_id, "operation": operation}
     source = reader = None
     dispatched = False
     try:
         target, scope = scope_for(target_id, scope_id)
-        job = validate_sql_artifact_job(target.get("staging_sql_artifact_job"))
-        if not job:
-            raise ValueError("staging_sql_artifact_job_not_enrolled")
-        if (job["site_uuid"] != scope["site_uuid"] or job["operation"] != operation
-                or job["filename"] != filename or job["sha256"] != expected_sha256):
-            raise ValueError("exact_sql_artifact_job_mismatch")
-        source, reader, size = open_artifact(filename, expected_sha256)
+        expected_db, directory = resolve_artifact_policy(target, scope, operation, filename, expected_sha256)
+        source, reader, size = open_artifact(filename, expected_sha256, directory)
         root = await assert_scope(target, scope)
-        command = await dedicated_client(target, scope, root, job["database_name_sha256"])
+        command = await dedicated_client(target, scope, root, expected_db)
         dispatched = True
         ok, sent = await stream_script(target, command, reader, size)
         return {**result, "state": "EXECUTED_REQUIRES_READBACK" if ok else "OUTCOME_UNKNOWN",

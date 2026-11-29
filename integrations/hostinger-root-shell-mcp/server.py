@@ -105,7 +105,7 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
 
 @server.tool()
 async def remote_database_import(target_id: str, scope_id: str, filename: str, expected_sha256: str) -> dict:
-    """Import an independently enrolled SQL or SQL.GZ artifact to a dedicated Staging database.
+    """Import a SQL or SQL.GZ artifact under an independently enrolled exact job or standing Staging scope.
     An unknown or failed outcome may be partial: verify before any retry.
     """
     return await execute_sql_artifact(target_id, scope_id, "database_import", filename, expected_sha256)
@@ -113,7 +113,7 @@ async def remote_database_import(target_id: str, scope_id: str, filename: str, e
 
 @server.tool()
 async def remote_sql_execute(target_id: str, scope_id: str, filename: str, expected_sha256: str) -> dict:
-    """Execute an enrolled general SQL script using a Staging-only database account.
+    """Execute a SQL script under an independently enrolled exact job or standing Staging scope.
     No arbitrary shell commands, caller-supplied paths or unrestricted credentials.
     """
     return await execute_sql_artifact(target_id, scope_id, "sql_execute", filename, expected_sha256)
