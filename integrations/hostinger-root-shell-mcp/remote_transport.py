@@ -421,11 +421,28 @@ if ($kind === 'queries') {
         );
     }
 }
-echo wp_json_encode(array(
-    'kind' => $kind,
-    'items' => $items,
-    'next_cursor' => $more && $rows ? (int) ($kind === 'queries' ? end($rows)['id'] : end($rows)['ID']) : null,
-), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+// Bound the encoded response, not just the record count. The SSH readback
+// transport has a fixed output ceiling; retain a cursor for every omitted row.
+$max_bytes = 6144;
+$selected = array();
+$total = count($items);
+foreach ($items as $index => $item) {
+    $candidate = $selected;
+    $candidate[] = $item;
+    $has_more = $more || ($index + 1 < $total);
+    $next = $has_more ? (int) $item['id'] : null;
+    $json = wp_json_encode(array('kind' => $kind, 'items' => $candidate,
+        'next_cursor' => $next), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if (!is_string($json) || strlen($json) > $max_bytes) {
+        if (!$selected) { echo 'INVENTORY_ROW_TOO_LARGE'; return; }
+        break;
+    }
+    $selected = $candidate;
+}
+$has_more = $more || count($selected) < $total;
+$next = $has_more && $selected ? (int) end($selected)['id'] : null;
+echo wp_json_encode(array('kind' => $kind, 'items' => $selected,
+    'next_cursor' => $next), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 """
 
 
