@@ -524,6 +524,26 @@ try {
         || hash('sha256', $c->query('SELECT DATABASE()')->fetch_row()[0]) !== $p['db']) {
         echo 'IDENTITY_MISMATCH'; return;
     }
+    if ($p['operation'] === 'tables') {
+        $names = row_query($c, "SELECT TABLE_NAME FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'
+            AND BINARY TABLE_NAME > BINARY ? ORDER BY BINARY TABLE_NAME LIMIT 101",
+            [$p['after']])->get_result()->fetch_all(MYSQLI_NUM);
+        $page = array_slice(array_column($names, 0), 0, 100);
+        $tables = [];
+        foreach ($page as $name) {
+            if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $name)) continue;
+            $index = row_query($c, "SELECT COLUMN_NAME FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA=DATABASE() AND BINARY TABLE_NAME=BINARY ? AND INDEX_NAME='PRIMARY'
+                ORDER BY SEQ_IN_INDEX", [$name])->get_result()->fetch_all(MYSQLI_NUM);
+            $keys = array_column($index, 0);
+            if ($keys && count(array_filter($keys, static function ($k) {
+                return preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $k);
+            })) === count($keys)) $tables[] = ['table'=>$name, 'primary_key'=>$keys];
+        }
+        echo json_encode(['tables'=>$tables, 'next_table'=>count($names)>100 ? end($page) : null], JSON_THROW_ON_ERROR);
+        return;
+    }
     $table = row_identifier($p['table']);
     $key = $p['key'];
     $columns = array_map('row_identifier', array_keys($key));
@@ -617,13 +637,45 @@ try {
 """
 
 
+def row_table_allowed(policy, table, include_values=False):
+    if not isinstance(table, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", table):
+        return False
+    if include_values:
+        return table in policy.get("source_tables", [])
+    return policy.get("reconcile_database") is True or table in policy.get("row_tables", [])
+
+
+async def discover_row_tables(target_id, scope_id, after):
+    try:
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        policy = scope.get("management", {})
+        if policy.get("reconcile_database") is not True:
+            raise ValueError("database_reconciliation_not_enrolled")
+        if not isinstance(after, str) or len(after) > 64:
+            raise ValueError("invalid_table_cursor")
+        root = await assert_scope(target, scope)
+        wp, db = await database_identity(target, scope, root)
+        if db != policy["database_name_sha256"]:
+            raise ValueError("database_scope_mismatch")
+        payload = json.dumps({"operation": "tables", "after": after, "db": db,
+                              "environment": scope["environment"], "origin": scope["origin"]}).encode()
+        output = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP),
+                                       payload, max_output=1024 * 1024)
+        page = json.loads(output)
+        if not isinstance(page, dict) or set(page) != {"tables", "next_table"}:
+            raise ValueError("invalid_discovery_response")
+        return {"state": "VERIFIED", **page}
+    except (OSError, KeyError, ValueError) as exc:
+        return {"state": "DENIED", "reason": str(exc)[:120]}
+
+
 async def reconcile_row(target_id, scope_id, table, key, operation, expected, values):
     result = {"scope": scope_id, "target": target_id, "table": table, "operation": operation}
     dispatched = False
     try:
         target, scope = scope_for(target_id, scope_id, managed=True)
         management = scope.get("management", {})
-        if table not in management.get("row_tables", []):
+        if not row_table_allowed(management, table):
             raise ValueError("table_not_enrolled")
         if operation not in ("inspect", "insert", "update", "delete"):
             raise ValueError("operation_not_allowed")
@@ -662,8 +714,7 @@ async def read_row_page(target_id, scope_id, table, after, limit, include_values
     try:
         target, scope = scope_for(target_id, scope_id, managed=True)
         policy = scope.get("management", {})
-        required = "source_tables" if include_values else "row_tables"
-        if table not in policy.get(required, []):
+        if not row_table_allowed(policy, table, include_values):
             raise ValueError("table_not_enrolled")
         if (type(limit) is not int or not 1 <= limit <= 100 or not isinstance(after, dict)
                 or len(after) > 16 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k)
@@ -688,3 +739,4 @@ async def read_row_page(target_id, scope_id, table, after, limit, include_values
         return {"state": "VERIFIED", "table": table, **page}
     except (OSError, KeyError, ValueError) as exc:
         return {"state": "DENIED", "reason": str(exc)[:120]}
+

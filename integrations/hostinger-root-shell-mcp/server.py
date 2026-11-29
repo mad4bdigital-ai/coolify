@@ -11,7 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from registry import list_targets
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
-from remote_transport import reconcile_row, read_row_page
+from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
 from sql_artifact_transport import execute_sql_artifact
@@ -91,6 +91,12 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
     """Read Staging core version or exact Elementor template meta SHA-256. No arbitrary CLI arguments."""
     return await scoped_wpcli(target_id, scope_id, operation, post_id)
+
+
+@server.tool()
+async def remote_discover_row_tables(target_id: str, scope_id: str, after: str = "") -> dict:
+    """List eligible InnoDB tables and primary keys in an enrolled database. Resume with next_table."""
+    return await discover_row_tables(target_id, scope_id, after)
 
 
 @server.tool()

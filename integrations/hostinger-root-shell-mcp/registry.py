@@ -113,17 +113,19 @@ def readback_sites(target_id, entries):
         sites[scope_id] = {"target_id": target_id, "environment": environment, "root": root, "origin": origin}
         if "management" in entry:
             management = entry["management"]
-            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables"} != {"database_name_sha256"}
+            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database"} != {"database_name_sha256"}
                     or not isinstance(management["database_name_sha256"], str)
                     or not re.fullmatch(r"[a-f0-9]{64}", management["database_name_sha256"])):
                 raise ValueError("invalid_site_management")
+            if type(management.get("reconcile_database", False)) is not bool:
+                raise ValueError("invalid_reconcile_database")
             tables = management.get("row_tables", [])
             if not isinstance(tables, list) or any(
                     not isinstance(t, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", t)
                     for t in tables):
                 raise ValueError("invalid_row_tables")
             source = management.get("source_tables", [])
-            if not isinstance(source, list) or any(not isinstance(t, str) or t not in tables for t in source):
+            if not isinstance(source, list) or any(not isinstance(t, str) or (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", t) or (not management.get("reconcile_database") and t not in tables)) for t in source):
                 raise ValueError("invalid_source_tables")
             sites[scope_id]["management"] = dict(management)
     return sites

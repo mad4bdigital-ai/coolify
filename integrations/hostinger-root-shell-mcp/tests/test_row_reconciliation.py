@@ -70,3 +70,15 @@ class RowTests(unittest.IsolatedAsyncioTestCase):
                                      "c"*64, {"post_title": "Updated"})
         self.assertEqual(result["state"], "VERIFIED")
         self.assertEqual(json.loads(self.send.await_args.args[2])["table"], "wp_posts")
+
+
+    async def test_database_scope_discovers_and_accepts_new_tables(self):
+        from remote_transport import discover_row_tables, row_table_allowed
+        policy = self.scope["management"]
+        self.assertEqual((await discover_row_tables("host", "site", ""))["state"], "DENIED")
+        policy["reconcile_database"] = True
+        self.send.return_value = '{"tables":[{"table":"new_table","primary_key":["id"]}],"next_table":null}'
+        self.assertEqual((await discover_row_tables("host", "site", ""))["tables"][0]["primary_key"], ["id"])
+        self.assertTrue(row_table_allowed(policy, "new_table"))
+        self.assertFalse(row_table_allowed(policy, "other_db.new_table"))
+        self.assertFalse(row_table_allowed(policy, "new_table", include_values=True))
