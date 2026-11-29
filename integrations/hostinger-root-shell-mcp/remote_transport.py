@@ -421,28 +421,21 @@ if ($kind === 'queries') {
         );
     }
 }
-// Bound the encoded response, not just the record count. The SSH readback
-// transport has a fixed output ceiling; retain a cursor for every omitted row.
-$max_bytes = 6144;
-$selected = array();
-$total = count($items);
-foreach ($items as $index => $item) {
-    $candidate = $selected;
-    $candidate[] = $item;
-    $has_more = $more || ($index + 1 < $total);
-    $next = $has_more ? (int) $item['id'] : null;
-    $json = wp_json_encode(array('kind' => $kind, 'items' => $candidate,
-        'next_cursor' => $next), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-    if (!is_string($json) || strlen($json) > $max_bytes) {
-        if (!$selected) { echo 'INVENTORY_ROW_TOO_LARGE'; return; }
-        break;
-    }
-    $selected = $candidate;
-}
-$has_more = $more || count($selected) < $total;
-$next = $has_more && $selected ? (int) end($selected)['id'] : null;
-echo wp_json_encode(array('kind' => $kind, 'items' => $selected,
-    'next_cursor' => $next), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+// Transport the complete page in bounded fragments; never discard a large row.
+$payload = wp_json_encode(array(
+    'kind' => $kind, 'items' => $items,
+    'next_cursor' => $more && $rows ? (int) ($kind === 'queries' ? end($rows)['id'] : end($rows)['ID']) : null,
+), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+if (!is_string($payload)) { echo 'ENCODE_FAILED'; return; }
+$offset = (int) getenv('MAD4B_INVENTORY_OFFSET');
+$length = strlen($payload);
+if ($offset < 0 || $offset >= max(1, $length)) { echo 'INVALID_OFFSET'; return; }
+$fragment = substr($payload, $offset, 3072);
+echo wp_json_encode(array(
+    'offset' => $offset, 'total' => $length, 'sha256' => hash('sha256', $payload),
+    'data' => base64_encode($fragment),
+), JSON_UNESCAPED_UNICODE);
+
 """
 
 
@@ -466,10 +459,43 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
                 raise ValueError("unexpected_version")
         elif operation in kinds:
-            command = ("MAD4B_INVENTORY_KIND=" + shlex.quote(kinds[operation])
-                       + " MAD4B_INVENTORY_CURSOR=" + str(post_id)
-                       + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
-            result = json.loads(await ssh(target, command))
+            prefix = ("MAD4B_INVENTORY_KIND=" + shlex.quote(kinds[operation])
+                      + " MAD4B_INVENTORY_CURSOR=" + str(post_id))
+            fragments = []
+            offset = 0
+            expected_total = None
+            expected_hash = None
+            for _ in range(256):
+                command = (prefix + " MAD4B_INVENTORY_OFFSET=" + str(offset)
+                           + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
+                fragment = json.loads(await ssh(target, command))
+                if (not isinstance(fragment, dict)
+                        or set(fragment) != {"offset", "total", "sha256", "data"}
+                        or type(fragment["offset"]) is not int or fragment["offset"] != offset
+                        or type(fragment["total"]) is not int
+                        or not 0 < fragment["total"] <= 786432
+                        or not isinstance(fragment["sha256"], str)
+                        or not SHA256.fullmatch(fragment["sha256"])
+                        or not isinstance(fragment["data"], str)):
+                    raise ValueError("invalid_inventory_fragment")
+                if expected_total is None:
+                    expected_total = fragment["total"]
+                    expected_hash = fragment["sha256"]
+                if fragment["total"] != expected_total or fragment["sha256"] != expected_hash:
+                    raise ValueError("inventory_changed_during_read")
+                chunk = base64.b64decode(fragment["data"], validate=True)
+                if not chunk or len(chunk) > 3072 or offset + len(chunk) > expected_total:
+                    raise ValueError("invalid_inventory_chunk")
+                fragments.append(chunk)
+                offset += len(chunk)
+                if offset == expected_total:
+                    break
+            else:
+                raise ValueError("inventory_fragment_limit")
+            payload = b"".join(fragments)
+            if hashlib.sha256(payload).hexdigest() != expected_hash:
+                raise ValueError("inventory_checksum_mismatch")
+            result = json.loads(payload)
             if (not isinstance(result, dict) or set(result) != {"kind", "items", "next_cursor"}
                     or result["kind"] != kinds[operation]
                     or not isinstance(result["items"], list) or len(result["items"]) > 5
