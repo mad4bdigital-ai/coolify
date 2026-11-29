@@ -46,10 +46,10 @@ class QueryInventoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["state"], "VERIFIED", operation)
 
     def test_php_limits_rows_and_filters_query_status(self):
-        self.assertIn("LIMIT 21", CONTENT_INVENTORY_PHP)
+        self.assertIn("LIMIT 6", CONTENT_INVENTORY_PHP)
         self.assertIn("'query', $cursor", CONTENT_INVENTORY_PHP)
         self.assertNotIn("UPDATE ", CONTENT_INVENTORY_PHP)
-        self.assertNotIn("DELETE ", CONTENT_INVENTORY_PHP)
+        self.assertNotIn("DELETE ", CONTENT_INVENTORY_PHP)\n        self.assertIn("strlen($json) > $max_bytes", CONTENT_INVENTORY_PHP)\n        self.assertIn("count($selected) < $total", CONTENT_INVENTORY_PHP)\n        self.assertIn("INVENTORY_ROW_TOO_LARGE", CONTENT_INVENTORY_PHP)
 
 
 if __name__ == "__main__":
