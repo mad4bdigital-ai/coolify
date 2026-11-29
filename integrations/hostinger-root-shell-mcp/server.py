@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from registry import list_targets
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
+from remote_transport import reconcile_row
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
 from sql_artifact_transport import execute_sql_artifact
@@ -90,6 +91,13 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
     """Read Staging core version or exact Elementor template meta SHA-256. No arbitrary CLI arguments."""
     return await scoped_wpcli(target_id, scope_id, operation, post_id)
+
+
+@server.tool()
+async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: dict[str, str],
+                               operation: str, expected: str, values: dict[str, str | None]) -> dict:
+    """Inspect, insert, update or delete one row of an enrolled InnoDB table by its full primary key."""
+    return await reconcile_row(target_id, scope_id, table, key, operation, expected, values)
 
 
 @server.tool()

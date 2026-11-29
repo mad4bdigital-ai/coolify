@@ -491,3 +491,133 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
                 "reason": "execution_unverified" if dispatched else str(exc)[:120],
                 "mutation_performed": None if dispatched else False}
 
+
+ROW_RECONCILE_PHP = r"""
+global $wpdb;
+$p = json_decode(file_get_contents('php://stdin'), true);
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+$c = $wpdb->dbh;
+function row_identifier($name) {
+    if (!is_string($name) || !preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $name)) {
+        throw new RuntimeException('INVALID_IDENTIFIER');
+    }
+    return chr(96).$name.chr(96);
+}
+function row_query($c, $sql, $args) {
+    $stmt = $c->prepare($sql);
+    if ($args) {
+        $stmt->bind_param(str_repeat('s', count($args)), ...$args);
+    }
+    $stmt->execute();
+    return $stmt;
+}
+function row_digest($row) {
+    if ($row === null) return 'absent';
+    ksort($row, SORT_STRING);
+    return hash('sha256', serialize(array_map(static function ($v) {
+        return $v === null ? null : (string)$v;
+    }, $row)));
+}
+try {
+    if (wp_get_environment_type() !== $p['environment']
+        || rtrim((string)get_option('home'), '/') !== $p['origin']
+        || hash('sha256', $c->query('SELECT DATABASE()')->fetch_row()[0]) !== $p['db']) {
+        echo 'IDENTITY_MISMATCH'; return;
+    }
+    $table = row_identifier($p['table']);
+    $key = $p['key'];
+    $columns = array_map('row_identifier', array_keys($key));
+    $where = implode(' AND ', array_map(static function ($col) { return $col.'=?'; }, $columns));
+    $c->begin_transaction();
+    // Acquire a metadata lock before checking the engine and index definition.
+    $c->query("SELECT 1 FROM $table LIMIT 0");
+    $engine = row_query($c, 'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [$p['table']])->get_result()->fetch_row();
+    $pk = $c->query("SHOW INDEX FROM $table WHERE Key_name='PRIMARY'")->fetch_all(MYSQLI_ASSOC);
+    $names = array_column($pk, 'Column_name');
+    $provided = array_keys($key);
+    sort($names, SORT_STRING);
+    sort($provided, SORT_STRING);
+    if (($engine[0] ?? '') !== 'InnoDB' || $names !== $provided) {
+        $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return;
+    }
+    $read = static function () use ($c, $table, $where, $key) {
+        return row_query($c, "SELECT * FROM $table WHERE $where FOR UPDATE", array_values($key))->get_result()->fetch_assoc();
+    };
+    $row = $read();
+    if ($row !== null) foreach ($key as $name => $wanted) {
+        if ((string)$row[$name] !== $wanted) { $c->rollback(); echo 'PRECONDITION_FAILED'; return; }
+    }
+    $before = row_digest($row);
+    $op = $p['operation'];
+    if ($op === 'inspect') { $c->rollback(); echo $before; return; }
+    if ($before !== $p['expected'] || (($op === 'insert') !== ($row === null))) {
+        $c->rollback(); echo 'PRECONDITION_FAILED'; return;
+    }
+    $values = $p['values'];
+    if ($op === 'delete') {
+        row_query($c, "DELETE FROM $table WHERE $where", array_values($key));
+    } elseif ($op === 'insert') {
+        $values = $key + $values;
+        $cols = implode(',', array_map('row_identifier', array_keys($values)));
+        $marks = implode(',', array_fill(0, count($values), '?'));
+        row_query($c, "INSERT INTO $table ($cols) VALUES ($marks)", array_values($values));
+    } else {
+        $set = implode(',', array_map(static function ($k) { return row_identifier($k).'=?'; }, array_keys($values)));
+        row_query($c, "UPDATE $table SET $set WHERE $where", array_merge(array_values($values), array_values($key)));
+    }
+    $after = $read();
+    if (($op === 'delete') !== ($after === null)) throw new RuntimeException();
+    if ($after !== null) foreach ($values as $k => $v) {
+        if (!array_key_exists($k, $after) || ($after[$k] === null ? null : (string)$after[$k]) !== $v) throw new RuntimeException();
+    }
+    $digest = row_digest($after);
+    $c->commit();
+    echo $digest;
+} catch (Throwable $e) {
+    // Disconnect also rolls back any transaction still open.
+    try { $c->rollback(); } catch (Throwable $ignored) {}
+    echo 'OUTCOME_UNKNOWN';
+}
+"""
+
+
+async def reconcile_row(target_id, scope_id, table, key, operation, expected, values):
+    result = {"scope": scope_id, "target": target_id, "table": table, "operation": operation}
+    dispatched = False
+    try:
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        management = scope.get("management", {})
+        if table not in management.get("row_tables", []):
+            raise ValueError("table_not_enrolled")
+        if operation not in ("inspect", "insert", "update", "delete"):
+            raise ValueError("operation_not_allowed")
+        if not isinstance(key, dict) or not key or not isinstance(values, dict):
+            raise ValueError("invalid_row")
+        if (set(key) & set(values) or len(key) > 16 or len(values) > 256
+                or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k) for k in (*key, *values))
+                or len({k.lower() for k in (*key, *values)}) != len(key) + len(values)
+                or any(not isinstance(v, str) for v in key.values())
+                or any(v is not None and not isinstance(v, str) for v in values.values())):
+            raise ValueError("invalid_row")
+        if ((operation == "inspect" and expected != "") or (operation == "insert" and expected != "absent")
+                or (operation in ("update", "delete") and not SHA256.fullmatch(expected))
+                or (operation == "update" and not values) or (operation in ("inspect", "delete") and values)):
+            raise ValueError("invalid_precondition")
+        payload = json.dumps({"table": table, "key": key, "operation": operation, "expected": expected,
+                              "values": values, "origin": scope["origin"], "environment": scope["environment"],
+                              "db": management["database_name_sha256"]}).encode()
+        if len(payload) > 1024 * 1024:
+            raise ValueError("payload_too_large")
+        root = await assert_scope(target, scope)
+        wp, db = await database_identity(target, scope, root)
+        if db != management["database_name_sha256"]:
+            raise ValueError("database_scope_mismatch")
+        dispatched = operation != "inspect"
+        state = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP), payload)
+        if state in ("PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH"):
+            return {**result, "state": "DENIED", "reason": state}
+        if state == "absent" or SHA256.fullmatch(state):
+            return {**result, "state": "VERIFIED", "row_digest": state}
+        return {**result, "state": "OUTCOME_UNKNOWN"}
+    except (OSError, ValueError, KeyError) as exc:
+        return {**result, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED", "reason": str(exc)[:120]}
