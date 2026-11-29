@@ -821,3 +821,77 @@ async def read_row_page(target_id, scope_id, table, after, limit, include_values
     except (OSError, KeyError, ValueError) as exc:
         return {"state": "DENIED", "reason": str(exc)[:120]}
 
+
+
+async def transfer_verified_local_artifact(target_id: str, scope_id: str,
+                                           local_path: str, filename: str,
+                                           expected_sha256: str) -> dict:
+    """Deliver a locally assembled artifact over enrolled SSH/SCP.
+
+    Stream from disk rather than loading the complete artifact into memory.
+    The destination remains the site's isolated transport directory.
+    """
+    contract = "mad4b.registry-streamed-file-transfer.v1"
+    dispatched = False
+    try:
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.(?:zip|json|sql|gz|jpg|jpeg|png|webp|avif|php)", filename):
+            raise ValueError("invalid_artifact_filename")
+        if not SHA256.fullmatch(expected_sha256):
+            raise ValueError("invalid_artifact_digest")
+        source = Path(local_path)
+        if not source.is_file() or source.is_symlink():
+            raise ValueError("local_artifact_not_found")
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            while block := stream.read(1024 * 1024):
+                digest.update(block)
+        if digest.hexdigest() != expected_sha256:
+            raise ValueError("local_artifact_checksum_mismatch")
+        await assert_scope(target, scope)
+        parent = upload_dir(scope)
+        await ssh(target, "mkdir -p " + shlex.quote(parent))
+        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+            raise ValueError("destination_scope_mismatch")
+        destination = parent + "/" + filename
+        present = await ssh(target, "test -f " + shlex.quote(destination) + " && echo exists || echo absent")
+        if present == "exists":
+            actual = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
+            if actual != expected_sha256:
+                raise ValueError("conflicting_artifact_exists")
+            return {"contract": contract, "state": "READBACK_VERIFIED",
+                    "idempotent": True, "sha256": actual, "remote_path": destination}
+        temp_remote = destination + ".upload-" + uuid.uuid4().hex
+        opts, dest = ssh_args(target)
+        dispatched = True
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "scp", "-B", "-P", str(target["port"] or 22),
+                *opts, str(source), dest + ":" + temp_remote,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=BACKUP_SECONDS)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise ValueError("streamed_transfer_timeout")
+            if proc.returncode != 0:
+                raise ValueError("streamed_transfer_failed")
+            actual = (await ssh(target, "sha256sum " + shlex.quote(temp_remote))).split()[0]
+            if actual != expected_sha256:
+                raise ValueError("remote_artifact_checksum_mismatch")
+            await ssh(target, "mv " + shlex.quote(temp_remote) + " " + shlex.quote(destination))
+            final = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
+            if final != expected_sha256:
+                raise ValueError("remote_readback_mismatch")
+            return {"contract": contract, "state": "READBACK_VERIFIED",
+                    "idempotent": False, "sha256": final, "remote_path": destination}
+        finally:
+            # A failed cleanup must not conceal the original transport result.
+            try:
+                await ssh(target, "rm -f " + shlex.quote(temp_remote))
+            except (OSError, ValueError):
+                pass
+    except (OSError, ValueError, KeyError) as exc:
+        return {"contract": contract, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
+                "reason": str(exc)[:120]}
