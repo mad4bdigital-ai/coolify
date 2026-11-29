@@ -564,6 +564,38 @@ try {
         $protectedArgs = array_merge($protectedArgs, $blocked);
     }
     $protected = implode(' OR ', $conditions);
+    if ($p['operation'] === 'insert_missing') {
+        if (($engine[0] ?? '') !== 'InnoDB' || count($key) !== 1) {
+            $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return;
+        }
+        $indexRows = $c->query("SHOW INDEX FROM $table")->fetch_all(MYSQLI_ASSOC);
+        $unique = [];
+        foreach ($indexRows as $idx) {
+            if (!(int)$idx['Non_unique']) $unique[$idx['Key_name']][] = $idx;
+        }
+        $valid = false;
+        foreach ($unique as $parts) {
+            if (count($parts) === 1 && $parts[0]['Column_name'] === array_key_first($key)
+                && $parts[0]['Sub_part'] === null) $valid = true;
+        }
+        if (!$valid) { $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return; }
+        $present = static function () use ($c, $table, $where, $key) {
+            return (bool)row_query($c, "SELECT 1 FROM $table WHERE $where", array_values($key))->get_result()->fetch_row();
+        };
+        if ($present()) { $c->rollback(); echo 'ALREADY_PRESENT'; return; }
+        $fields = $key + $p['values'];
+        $cols = implode(',', array_map('row_identifier', array_keys($fields)));
+        $marks = implode(',', array_fill(0,count($fields),'?'));
+        try {
+            row_query($c, "INSERT INTO $table ($cols) VALUES ($marks)", array_values($fields));
+        } catch (mysqli_sql_exception $err) {
+            $c->rollback();
+            if ((int)$err->getCode() === 1062 && $present()) { echo 'ALREADY_PRESENT'; return; }
+            throw $err;
+        }
+        if (!$present()) throw new RuntimeException();
+        $c->commit(); echo 'INSERTED'; return;
+    }
     if ($p['operation'] === 'page') {
         if (($engine[0] ?? '') !== 'InnoDB' || !$pk) { $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return; }
         usort($pk, static function ($a,$b) { return (int)$a['Seq_in_index'] <=> (int)$b['Seq_in_index']; });
@@ -712,9 +744,17 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
     try:
         target, scope = scope_for(target_id, scope_id, managed=True)
         management = scope.get("management", {})
+        insert_only = {t.lower(): col for t, col in management.get("insert_missing_tables", {}).items()}
+        column = insert_only.get(table.lower())
+        if column and operation != "inspect":
+            if (operation != "insert_missing" or table not in management.get("insert_missing_tables", {})
+                    or not isinstance(key, dict) or list(key) != [column] or row_exclusions(management, table) is not None):
+                raise ValueError("insert_missing_only")
+        elif operation == "insert_missing":
+            raise ValueError("insert_missing_not_enrolled")
         if not row_table_allowed(management, table):
             raise ValueError("table_not_enrolled")
-        if operation not in ("inspect", "insert", "update", "delete"):
+        if operation not in ("inspect", "insert", "insert_missing", "update", "delete"):
             raise ValueError("operation_not_allowed")
         if not isinstance(key, dict) or not key or not isinstance(values, dict):
             raise ValueError("invalid_row")
@@ -724,7 +764,7 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
                 or any(not isinstance(v, str) for v in key.values())
                 or any(v is not None and not isinstance(v, str) for v in values.values())):
             raise ValueError("invalid_row")
-        if ((operation == "inspect" and expected != "") or (operation == "insert" and expected != "absent")
+        if ((operation == "inspect" and expected != "") or (operation in ("insert", "insert_missing") and expected != "absent")
                 or (operation in ("update", "delete") and not SHA256.fullmatch(expected))
                 or (operation == "update" and not values) or (operation in ("inspect", "delete") and values)):
             raise ValueError("invalid_precondition")
@@ -740,6 +780,8 @@ async def reconcile_row(target_id, scope_id, table, key, operation, expected, va
             raise ValueError("database_scope_mismatch")
         dispatched = operation != "inspect"
         state = await ssh_write_input(target, wp + " eval " + shlex.quote(ROW_RECONCILE_PHP), payload)
+        if operation == "insert_missing" and state in ("INSERTED", "ALREADY_PRESENT"):
+            return {**result, "state": state, "mutation_performed": state == "INSERTED"}
         if state in ("ROW_EXCLUDED", "PRECONDITION_FAILED", "TABLE_KEY_MISMATCH", "IDENTITY_MISMATCH"):
             return {**result, "state": "DENIED", "reason": state}
         if state == "absent" or SHA256.fullmatch(state):

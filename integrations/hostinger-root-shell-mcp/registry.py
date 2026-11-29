@@ -113,7 +113,7 @@ def readback_sites(target_id, entries):
         sites[scope_id] = {"target_id": target_id, "environment": environment, "root": root, "origin": origin}
         if "management" in entry:
             management = entry["management"]
-            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database", "reconcile_exclusions"} != {"database_name_sha256"}
+            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database", "reconcile_exclusions", "insert_missing_tables"} != {"database_name_sha256"}
                     or not isinstance(management["database_name_sha256"], str)
                     or not re.fullmatch(r"[a-f0-9]{64}", management["database_name_sha256"])):
                 raise ValueError("invalid_site_management")
@@ -123,6 +123,13 @@ def readback_sites(target_id, entries):
             ident = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
             if not isinstance(exclusions, dict):
                 raise ValueError("invalid_reconcile_exclusions")
+            insert_only = management.get("insert_missing_tables", {})
+            if not isinstance(insert_only, dict) or any(
+                    not ident.fullmatch(t) or not isinstance(k, str) or not ident.fullmatch(k)
+                    for t, k in insert_only.items()):
+                raise ValueError("invalid_insert_missing_tables")
+            if len({t.lower() for t in insert_only}) != len(insert_only):
+                raise ValueError("ambiguous_insert_missing_table")
             for table, columns in exclusions.items():
                 if not ident.fullmatch(table) or not isinstance(columns, dict):
                     raise ValueError("invalid_reconcile_exclusions")
