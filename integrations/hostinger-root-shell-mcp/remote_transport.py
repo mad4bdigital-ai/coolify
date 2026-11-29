@@ -515,7 +515,9 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             result = json.loads(payload)
             if (not isinstance(result, dict) or set(result) != {"kind", "inventory_total", "items", "next_cursor"}
                     or result["kind"] != kinds[operation]
-                    or type(result["inventory_total"]) is not int or result["inventory_total"] < 0\n                    or not isinstance(result["items"], list)\n                    or len(result["items"]) > max(100, (result["inventory_total"] + 2) // 3)
+                    or type(result["inventory_total"]) is not int or result["inventory_total"] < 0
+                    or not isinstance(result["items"], list)
+                    or len(result["items"]) > max(100, (result["inventory_total"] + 2) // 3)
                     or (result["next_cursor"] is not None and
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
                 raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
