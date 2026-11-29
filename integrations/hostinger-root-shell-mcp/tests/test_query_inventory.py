@@ -2,13 +2,13 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from remote_transport import QUERY_INVENTORY_PHP, remote_wpcli
+from remote_transport import CONTENT_INVENTORY_PHP, remote_wpcli
 
 
 class QueryInventoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_inventory_pagination_and_scope(self):
         scope = {"root": "/srv/wordpress"}
-        page = '{"items":[{"id":5,"name":"Tours","query_type":"posts","query_id":"tours_query_archive","args_sha256":"abc","args":{}}],"next_cursor":5}'
+        page = '{"kind":"queries","items":[{"id":5,"name":"Tours","query_type":"posts","query_id":"tours_query_archive","args_sha256":"abc","args":{}}],"next_cursor":5}'
         with patch("remote_transport.scope_for", return_value=({"id": "site"}, scope)), \
              patch("remote_transport.assert_scope", new=AsyncMock(return_value=scope["root"])), \
              patch("remote_transport.ssh", new=AsyncMock(return_value=page)) as ssh:
@@ -16,7 +16,7 @@ class QueryInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "VERIFIED")
         self.assertEqual(result["result"]["next_cursor"], 5)
         self.assertFalse(result["mutation_performed"])
-        self.assertIn("MAD4B_QUERY_CURSOR=0", ssh.call_args.args[1])
+        self.assertIn("MAD4B_INVENTORY_CURSOR=0", ssh.call_args.args[1])
 
     async def test_invalid_cursor_rejected_without_ssh(self):
         with patch("remote_transport.ssh", new=AsyncMock()) as ssh:
@@ -36,11 +36,20 @@ class QueryInventoryTests(unittest.IsolatedAsyncioTestCase):
             result = await remote_wpcli("site", "site:staging:example", "query_inventory", 0)
         self.assertEqual(result["state"], "DENIED")
 
+    async def test_other_content_inventories(self):
+        for operation, kind in (("listing_inventory", "listings"), ("filter_inventory", "filters"), ("elementor_inventory", "elementor")):
+            page = '{"kind":"' + kind + '","items":[],"next_cursor":null}'
+            with patch("remote_transport.scope_for", return_value=({}, {"root": "/srv/wp"})), \\
+                 patch("remote_transport.assert_scope", new=AsyncMock(return_value="/srv/wp")), \\
+                 patch("remote_transport.ssh", new=AsyncMock(return_value=page)):
+                result = await remote_wpcli("site", "site:staging:example", operation, 0)
+            self.assertEqual(result["state"], "VERIFIED", operation)
+
     def test_php_limits_rows_and_filters_query_status(self):
-        self.assertIn("LIMIT 21", QUERY_INVENTORY_PHP)
-        self.assertIn("'query', $cursor", QUERY_INVENTORY_PHP)
-        self.assertNotIn("UPDATE ", QUERY_INVENTORY_PHP)
-        self.assertNotIn("DELETE ", QUERY_INVENTORY_PHP)
+        self.assertIn("LIMIT 21", CONTENT_INVENTORY_PHP)
+        self.assertIn("'query', $cursor", CONTENT_INVENTORY_PHP)
+        self.assertNotIn("UPDATE ", CONTENT_INVENTORY_PHP)
+        self.assertNotIn("DELETE ", CONTENT_INVENTORY_PHP)
 
 
 if __name__ == "__main__":
