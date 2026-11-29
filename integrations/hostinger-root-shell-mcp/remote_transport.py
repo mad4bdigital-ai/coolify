@@ -362,48 +362,84 @@ echo count($rows) === 1 && hash_equals($p['new'],$rows[0]) ? 'APPLIED_VERIFIED' 
 """
 
 
-QUERY_INVENTORY_PHP = r"""
+CONTENT_INVENTORY_PHP = r"""
 global $wpdb;
-$cursor = (int) getenv('MAD4B_QUERY_CURSOR');
-if ($cursor < 0) { echo 'INVALID_CURSOR'; return; }
-$table = $wpdb->prefix . 'jet_post_types';
-if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) { echo 'INVALID_TABLE'; return; }
-$rows = $wpdb->get_results($wpdb->prepare(
-    "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT 21",
-    'query', $cursor
-), ARRAY_A);
-if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
-$more = count($rows) > 20;
-$rows = array_slice($rows, 0, 20);
+$kind = getenv('MAD4B_INVENTORY_KIND');
+$cursor = (int) getenv('MAD4B_INVENTORY_CURSOR');
+$types = array(
+    'queries' => array('table' => $wpdb->prefix . 'jet_post_types', 'status' => 'query'),
+    'listings' => array('post_type' => 'jet-engine'),
+    'filters' => array('post_type' => 'jet-smart-filters'),
+    'elementor' => array('post_type' => 'elementor_library'),
+);
+if (!isset($types[$kind]) || $cursor < 0) { echo 'INVALID_REQUEST'; return; }
 $items = array();
-foreach ($rows as $row) {
-    $args = maybe_unserialize($row['args']);
-    $labels = maybe_unserialize($row['labels']);
-    if (!is_array($args)) { $args = array(); }
-    if (!is_array($labels)) { $labels = array(); }
-    $items[] = array(
-        'id' => (int) $row['id'],
-        'name' => (string) ($labels['name'] ?? ''),
-        'query_type' => (string) ($args['query_type'] ?? ''),
-        'query_id' => (string) ($args['query_id'] ?? ''),
-        'args_sha256' => hash('sha256', $row['args']),
-        'args' => $args,
-    );
+if ($kind === 'queries') {
+    $table = $types[$kind]['table'];
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) { echo 'INVALID_TABLE'; return; }
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT 21",
+        'query', $cursor
+    ), ARRAY_A);
+    if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
+    $more = count($rows) > 20;
+    $rows = array_slice($rows, 0, 20);
+    foreach ($rows as $row) {
+        $args = maybe_unserialize($row['args']);
+        $labels = maybe_unserialize($row['labels']);
+        $items[] = array(
+            'id' => (int) $row['id'],
+            'name' => is_array($labels) ? (string) ($labels['name'] ?? '') : '',
+            'query_type' => is_array($args) ? (string) ($args['query_type'] ?? '') : '',
+            'query_id' => is_array($args) ? (string) ($args['query_id'] ?? '') : '',
+            'args_sha256' => hash('sha256', (string) $row['args']),
+            'args' => is_array($args) ? $args : array(),
+        );
+    }
+} else {
+    $post_type = $types[$kind]['post_type'];
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT ID, post_title, post_status, post_name FROM {$wpdb->posts} WHERE post_type=%s AND ID>%d ORDER BY ID LIMIT 21",
+        $post_type, $cursor
+    ), ARRAY_A);
+    if (!is_array($rows)) { echo 'POST_READ_FAILED'; return; }
+    $more = count($rows) > 20;
+    $rows = array_slice($rows, 0, 20);
+    foreach ($rows as $row) {
+        $id = (int) $row['ID'];
+        $meta = $wpdb->get_results($wpdb->prepare(
+            "SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id=%d AND (meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s) ORDER BY meta_id",
+            $id, '\\_elementor\\_%', '\\_jet\\_%', '\\_smart\\_%'
+        ), ARRAY_A);
+        $digests = array();
+        foreach ($meta as $m) {
+            $digests[$m['meta_key']] = hash('sha256', (string) $m['meta_value']);
+        }
+        $items[] = array(
+            'id' => $id, 'name' => $row['post_title'], 'slug' => $row['post_name'],
+            'status' => $row['post_status'], 'meta_sha256' => $digests,
+        );
+    }
 }
 echo wp_json_encode(array(
+    'kind' => $kind,
     'items' => $items,
-    'next_cursor' => $more ? (int) end($rows)['id'] : null,
+    'next_cursor' => $more && $rows ? (int) ($kind === 'queries' ? end($rows)['id'] : end($rows)['ID']) : null,
 ), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 """
 
 
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
-    """Fixed read-only WP-CLI commands, including raw template meta digest."""
+    """Read-only, site-scoped WordPress content inventory with cursor pagination."""
     contract = "mad4b.registry-remote-wpcli.v1"
+    kinds = {"query_inventory": "queries", "listing_inventory": "listings",
+             "filter_inventory": "filters", "elementor_inventory": "elementor"}
     try:
-        if operation not in ("core_version", "template_meta_sha256", "query_inventory"):
+        if operation not in ("core_version", "template_meta_sha256", *kinds):
             raise ValueError("operation_not_allowed")
-        if operation == "query_inventory" and (type(post_id) is not int or not 0 <= post_id <= 2147483647):\n            raise ValueError("invalid_cursor")\n        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
+        if operation in kinds and (type(post_id) is not int or not 0 <= post_id <= 2147483647):
+            raise ValueError("invalid_cursor")
+        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
             raise ValueError("invalid_post_id")
         target, scope = scope_for(target_id, scope_id, managed=True)
         root = await assert_scope(target, scope)
@@ -412,6 +448,17 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             result = await ssh(target, wp + " core version")
             if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
                 raise ValueError("unexpected_version")
+        elif operation in kinds:
+            command = ("MAD4B_INVENTORY_KIND=" + shlex.quote(kinds[operation])
+                       + " MAD4B_INVENTORY_CURSOR=" + str(post_id)
+                       + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
+            result = json.loads(await ssh(target, command))
+            if (not isinstance(result, dict) or set(result) != {"kind", "items", "next_cursor"}
+                    or result["kind"] != kinds[operation]
+                    or not isinstance(result["items"], list) or len(result["items"]) > 20
+                    or (result["next_cursor"] is not None and
+                        (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
+                raise ValueError("invalid_inventory_response")
         else:
             result = await ssh(target, "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP))
             if not SHA256.fullmatch(result):
