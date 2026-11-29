@@ -4,6 +4,10 @@ Do not expose this MCP server directly; place it behind the OAuth proxy.
 Each invocation is a fresh remote bash process (not a persistent terminal).
 """
 import asyncio
+import base64
+import binascii
+import hashlib
+import re
 import os
 import shlex
 from pathlib import Path
@@ -13,6 +17,8 @@ from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
+from chunk_transport import put_chunk, assemble
+from remote_transport import transfer_verified_local_artifact
 from media_reconciliation import gallery_plan
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
@@ -113,6 +119,46 @@ async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: d
                                operation: str, expected: str, values: dict[str, str | None]) -> dict:
     """Inspect, insert, update or delete one row of an enrolled InnoDB table by its full primary key."""
     return await reconcile_row(target_id, scope_id, table, key, operation, expected, values)
+
+
+_CHUNK_WORKSPACE = Path(os.environ.get("MIGRATION_CHUNK_WORKSPACE", "/var/lib/mad4b/migration-chunks"))
+
+
+@server.tool()
+def migration_put_chunk(artifact_sha256: str, index: int, content_base64: str,
+                        chunk_sha256: str) -> dict:
+    """Stage one digest-pinned chunk. Repeat uploads are idempotent."""
+    try:
+        if not isinstance(content_base64, str) or len(content_base64) > 12 * 1024 * 1024:
+            raise ValueError("chunk_request_too_large")
+        payload = base64.b64decode(content_base64, validate=True)
+        return put_chunk(_CHUNK_WORKSPACE, artifact_sha256, index, payload, chunk_sha256)
+    except (ValueError, OSError, binascii.Error) as exc:
+        return {"state": "DENIED", "reason": str(exc)[:120]}
+
+
+@server.tool()
+async def migration_deliver_artifact(target_id: str, scope_id: str,
+                                     artifact_sha256: str, chunk_count: int,
+                                     filename: str) -> dict:
+    """Assemble verified chunks, then deliver by enrolled SSH with remote readback."""
+    if not re.fullmatch(r"[a-f0-9]{64}", artifact_sha256):
+        return {"state": "DENIED", "reason": "invalid_artifact_digest"}
+    destination = _CHUNK_WORKSPACE / "assembled" / (artifact_sha256 + ".artifact")
+    try:
+        if destination.exists():
+            digest = hashlib.sha256()
+            with destination.open("rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    digest.update(block)
+            if digest.hexdigest() != artifact_sha256:
+                raise ValueError("existing_artifact_checksum_mismatch")
+        else:
+            assemble(_CHUNK_WORKSPACE, artifact_sha256, chunk_count, destination)
+        return await transfer_verified_local_artifact(
+            target_id, scope_id, str(destination), filename, artifact_sha256)
+    except (ValueError, OSError) as exc:
+        return {"state": "DENIED", "reason": str(exc)[:120]}
 
 
 @server.tool()
