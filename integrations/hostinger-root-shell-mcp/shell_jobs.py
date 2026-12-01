@@ -33,7 +33,7 @@ def start(argv, timeout_seconds, key_name):
     worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True,
-                              close_fds=True)
+                              close_fds=True, env={**os.environ, "SHELL_JOB_DIRECTORY": str(ROOT)})
     (directory / "worker.pid").write_text(str(worker.pid))
     return {"job_id": job_id, "state": "queued"}
 
