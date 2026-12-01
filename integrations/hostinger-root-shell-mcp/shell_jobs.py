@@ -97,6 +97,11 @@ def status(job_id):
             pid = int(pidfile.read_text())
             try:
                 os.kill(pid, 0)
+                # A killed worker can remain a zombie until PID 1 reaps it.
+                # kill(pid, 0) succeeds for zombies, so inspect /proc state.
+                stat = Path("/proc") / str(pid) / "stat"
+                if stat.exists() and stat.read_text().rsplit(") ", 1)[1].split()[0] in ("Z", "X"):
+                    data["state"] = "interrupted"
             except ProcessLookupError:
                 data["state"] = "interrupted"
     for stream in ("stdout", "stderr"):
@@ -112,7 +117,7 @@ def status(job_id):
 def cancel(job_id):
     directory = _path(job_id)
     state = status(job_id)
-    if state["state"] in ("completed", "failed", "timed_out", "cancelled", "interrupted"):
+    if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
         return state
     payload = json.loads((directory / "input.json").read_text())
     remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
