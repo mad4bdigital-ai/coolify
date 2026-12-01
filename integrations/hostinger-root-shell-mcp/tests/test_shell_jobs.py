@@ -16,7 +16,7 @@ class DurableJobTests(unittest.TestCase):
             shell_jobs.status("../../etc/passwd")
 
     def test_async_completion_and_readback(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
             started = shell_jobs.start([sys.executable, "-c", "print('job-ready')"], 10, "test-key")
             self.assertEqual(started["state"], "queued")
             deadline = time.monotonic() + 8
