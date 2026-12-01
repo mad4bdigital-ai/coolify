@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import selectors
 import shlex
 import subprocess
 import sys
@@ -135,35 +136,50 @@ def run_worker(job_id):
     _write(directory / "status.json", {"job_id": job_id, "state": "running",
                                         "started_at": datetime.now(timezone.utc).isoformat()})
     try:
-        with (directory / "stdout.log").open("wb") as out, (directory / "stderr.log").open("wb") as err:
-            proc = subprocess.Popen(payload["argv"], stdout=out, stderr=err, start_new_session=True)
-            (directory / "child.pid").write_text(str(proc.pid))
-            try:
-                deadline = time.monotonic() + payload["timeout"] + 20
-                while proc.poll() is None:
-                    if time.monotonic() >= deadline:
-                        raise subprocess.TimeoutExpired(payload["argv"], payload["timeout"])
-                    for stream in ("stdout", "stderr"):
-                        logfile = directory / (stream + ".log")
-                        if logfile.exists() and logfile.stat().st_size > MAX_LOG_BYTES:
-                            with logfile.open("rb") as handle:
-                                handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
-                                tail = handle.read()
-                            logfile.write_bytes(tail)
-                    time.sleep(.25)
-                code = proc.returncode
-                result = {"state": "completed" if code == 0 else "failed", "exit_code": code}
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-                result = {"state": "timed_out", "exit_code": proc.returncode}
-        for stream in ("stdout", "stderr"):
-            logfile = directory / (stream + ".log")
-            if logfile.exists() and logfile.stat().st_size > MAX_LOG_BYTES:
-                with logfile.open("rb") as handle:
-                    handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
-                    tail = handle.read()
-                logfile.write_bytes(tail)
+        # Drain both pipes continuously; only the bounded tail is retained.
+        # Atomic replacement prevents truncating an inode held open by the child.
+        proc = subprocess.Popen(payload["argv"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+        (directory / "child.pid").write_text(str(proc.pid))
+        buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        selector = selectors.DefaultSelector()
+        selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        deadline = time.monotonic() + payload["timeout"] + 20
+        timed_out = False
+        last_flush = 0.0
+
+        def flush():
+            for name, data in buffers.items():
+                destination = directory / (name + ".log")
+                temporary = directory / (name + ".next")
+                temporary.write_bytes(data)
+                os.replace(temporary, destination)
+
+        try:
+            while selector.get_map() or proc.poll() is None:
+                if time.monotonic() >= deadline and proc.poll() is None:
+                    timed_out = True
+                    os.killpg(proc.pid, signal.SIGKILL)
+                for key, _ in selector.select(timeout=.1):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    tail = buffers[key.data]
+                    tail.extend(chunk)
+                    if len(tail) > MAX_LOG_BYTES:
+                        del tail[:-MAX_LOG_BYTES]
+                if time.monotonic() - last_flush >= .25:
+                    flush()
+                    last_flush = time.monotonic()
+            proc.wait()
+            flush()
+        finally:
+            selector.close()
+        result = {"state": "timed_out" if timed_out else ("completed" if proc.returncode == 0 else "failed"),
+                  "exit_code": proc.returncode}
         if not (directory / "result.json").exists():
             result["finished_at"] = datetime.now(timezone.utc).isoformat()
             _write(directory / "result.json", result)
