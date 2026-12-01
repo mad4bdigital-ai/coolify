@@ -69,3 +69,28 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "completed")
             self.assertIn("END_MARKER", result["stdout"])
             self.assertLessEqual((Path(tmp) / job["job_id"] / "stdout.log").stat().st_size, shell_jobs.MAX_LOG_BYTES)
+
+    def test_startup_recovery_marks_remote_gone(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 6})()):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            result = shell_jobs.recover_active_jobs()
+            state = json.loads((job / "result.json").read_text())
+            self.assertEqual(result["recovered"], 1)
+            self.assertEqual(state["state"], "interrupted")
+            self.assertTrue(state["remote_process_gone"])
+
+    def test_startup_recovery_keeps_uncertain_state_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 9})()):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            result = shell_jobs.recover_active_jobs()
+            state = json.loads((job / "result.json").read_text())
+            self.assertEqual(result["uncertain"], 1)
+            self.assertEqual(state["state"], "recovery_required")
