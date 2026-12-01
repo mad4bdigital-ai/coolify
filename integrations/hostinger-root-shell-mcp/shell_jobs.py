@@ -199,5 +199,47 @@ def run_worker(job_id):
         if not (directory / "result.json").exists():
             _write(directory / "result.json", {"state": "failed", "error": type(exc).__name__})
 
+def recover_active_jobs():
+    """Fail closed after MCP restart: terminate orphaned remote jobs and persist outcome."""
+    if not ROOT.is_dir():
+        return {"scanned": 0, "recovered": 0, "uncertain": 0}
+    scanned = recovered = uncertain = 0
+    for directory in ROOT.iterdir():
+        if not directory.is_dir() or len(directory.name) != 32:
+            continue
+        status_file = directory / "status.json"
+        input_file = directory / "input.json"
+        if not status_file.exists() or not input_file.exists():
+            continue
+        try:
+            current = json.loads(status_file.read_text())
+            if current.get("state") not in ("queued", "running"):
+                continue
+            scanned += 1
+            payload = json.loads(input_file.read_text())
+            remote = subprocess.run(_remote_cancel(payload["argv"], directory.name),
+                                    capture_output=True, timeout=20)
+            if remote.returncode == 0:
+                outcome = {"state": "interrupted", "remote_process_terminated": True}
+                recovered += 1
+            elif remote.returncode == 6:
+                outcome = {"state": "interrupted", "remote_process_gone": True}
+                recovered += 1
+            else:
+                outcome = {"state": "recovery_required",
+                           "recovery_error": "remote_state_unconfirmed",
+                           "remote_exit_code": remote.returncode}
+                uncertain += 1
+            outcome["finished_at"] = datetime.now(timezone.utc).isoformat()
+            _write(directory / "result.json", outcome)
+        except Exception as exc:
+            uncertain += 1
+            _write(directory / "result.json", {
+                "state": "recovery_required", "recovery_error": type(exc).__name__,
+                "finished_at": datetime.now(timezone.utc).isoformat()
+            })
+    return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
+
+
 if __name__ == "__main__":
     run_worker(sys.argv[1])
