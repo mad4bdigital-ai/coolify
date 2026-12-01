@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shlex
 import subprocess
 import sys
 import uuid
@@ -10,6 +11,8 @@ from datetime import datetime, timezone
 
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
 MAX_BYTES = 262144
+MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_JOBS = 500
 
 def _path(job_id):
     if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
@@ -21,12 +24,55 @@ def _write(path, data):
     temp.write_text(json.dumps(data))
     os.replace(temp, path)
 
+def _prune():
+    entries = sorted((p for p in ROOT.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
+    for directory in entries[:-MAX_JOBS]:
+        if not (directory / "result.json").exists():
+            continue
+        for child in directory.iterdir():
+            if child.is_file():
+                child.unlink()
+        directory.rmdir()
+
+
+def _remote_wrapper(command, job_id, timeout):
+    root = "/tmp/mad4b-shell-jobs/" + job_id
+    script = (
+        "set -eu; umask 077; mkdir -p /tmp/mad4b-shell-jobs; "
+        "chmod 700 /tmp/mad4b-shell-jobs; "
+        "mkdir -m 700 " + shlex.quote(root) + "; "
+        "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
+        "pid=$!; start=$(awk '{print $22}' /proc/$pid/stat); "
+        "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; "
+        "wait \"$pid\""
+    )
+    return "bash -lc " + shlex.quote(script)
+
+
+def _remote_cancel(argv, job_id):
+    marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
+    script = (
+        "set -eu; f=" + shlex.quote(marker) + "; "
+        "test -f \"$f\" || exit 4; read pid expected < \"$f\"; "
+        "case \"$pid:$expected\" in *[!0-9:]*|'') exit 5;; esac; "
+        "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
+        "test \"$actual\" = \"$expected\" || exit 6; "
+        "kill -TERM -- -\"$pid\"; sleep 2; "
+        "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
+        "if test \"$actual\" = \"$expected\"; then kill -KILL -- -\"$pid\"; fi"
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
 def start(argv, timeout_seconds, key_name):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _prune()
     job_id = uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
-    payload = {"argv": argv, "timeout": min(max(int(timeout_seconds), 1), 86400)}
+    timeout = min(max(int(timeout_seconds), 1), 86400)
+    argv = argv[:-1] + [_remote_wrapper(argv[-1], job_id, timeout)]
+    payload = {"argv": argv, "timeout": timeout}
     (directory / "input.json").write_text(json.dumps(payload))
     _write(directory / "status.json", {"job_id": job_id, "state": "queued", "key_name": key_name,
                                        "created_at": datetime.now(timezone.utc).isoformat()})
@@ -61,6 +107,10 @@ def cancel(job_id):
     state = status(job_id)
     if state["state"] in ("completed", "failed", "timed_out", "cancelled", "interrupted"):
         return state
+    payload = json.loads((directory / "input.json").read_text())
+    remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
+    if remote.returncode != 0:
+        return {**state, "cancel_error": "remote_process_not_confirmed", "remote_exit_code": remote.returncode}
     pid = int((directory / "worker.pid").read_text())
     child = directory / "child.pid"
     if child.exists():
@@ -70,7 +120,7 @@ def cancel(job_id):
             pass
     else:
         os.killpg(pid, signal.SIGTERM)
-    _write(directory / "result.json", {"state": "cancelled"})
+    _write(directory / "result.json", {"state": "cancelled", "remote_cancel_confirmed": True})
     return status(job_id)
 
 def run_worker(job_id):
@@ -83,12 +133,19 @@ def run_worker(job_id):
             proc = subprocess.Popen(payload["argv"], stdout=out, stderr=err, start_new_session=True)
             (directory / "child.pid").write_text(str(proc.pid))
             try:
-                code = proc.wait(timeout=payload["timeout"])
+                code = proc.wait(timeout=payload["timeout"] + 20)
                 result = {"state": "completed" if code == 0 else "failed", "exit_code": code}
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 result = {"state": "timed_out", "exit_code": proc.returncode}
+        for stream in ("stdout", "stderr"):
+            logfile = directory / (stream + ".log")
+            if logfile.exists() and logfile.stat().st_size > MAX_LOG_BYTES:
+                with logfile.open("rb") as handle:
+                    handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
+                    tail = handle.read()
+                logfile.write_bytes(tail)
         if not (directory / "result.json").exists():
             result["finished_at"] = datetime.now(timezone.utc).isoformat()
             _write(directory / "result.json", result)
