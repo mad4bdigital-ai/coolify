@@ -28,3 +28,25 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "completed")
             self.assertEqual(result["exit_code"], 0)
             self.assertIn("job-ready", result["stdout"])
+
+    def test_remote_cancel_uses_identity_marker(self):
+        argv = ["ssh", "root@example.invalid", "bash -lc true"]
+        command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]
+        self.assertIn("/proc/$pid/stat", command)
+        self.assertIn("kill -TERM", command)
+        self.assertIn("kill -KILL", command)
+
+    def test_remote_wrapper_sets_timeout_and_process_group(self):
+        command = shell_jobs._remote_wrapper("sleep 10", "a" * 32, 12)
+        self.assertIn("setsid timeout -k 5 12", command)
+        self.assertIn("process", command)
+
+    def test_log_tail_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job_id = "a" * 32
+            directory = Path(tmp) / job_id
+            directory.mkdir()
+            (directory / "status.json").write_text(json.dumps({"state": "completed"}))
+            (directory / "result.json").write_text(json.dumps({"exit_code": 0}))
+            (directory / "stdout.log").write_bytes(b"x" * (shell_jobs.MAX_BYTES + 100))
+            self.assertEqual(len(shell_jobs.status(job_id)["stdout"]), shell_jobs.MAX_BYTES)
