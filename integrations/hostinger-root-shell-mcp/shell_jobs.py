@@ -121,6 +121,13 @@ def cancel(job_id):
         return state
     payload = json.loads((directory / "input.json").read_text())
     remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
+    if remote.returncode == 6:
+        # PID/start-time mismatch means the original process is no longer alive.
+        # Do not signal a reused PID; mark the job as interrupted, not cancelled.
+        _write(directory / "result.json", {"state": "interrupted",
+                                           "remote_process_gone": True,
+                                           "finished_at": datetime.now(timezone.utc).isoformat()})
+        return status(job_id)
     if remote.returncode != 0:
         return {**state, "cancel_error": "remote_process_not_confirmed", "remote_exit_code": remote.returncode}
     pid = int((directory / "worker.pid").read_text())
