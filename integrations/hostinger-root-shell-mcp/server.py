@@ -359,4 +359,7 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
     }
 
 if __name__ == "__main__":
+    from shell_jobs import recover_active_jobs
+    recovery = recover_active_jobs()
+    print("shell_job_recovery=" + repr(recovery), flush=True)
     server.run(transport="streamable-http")
