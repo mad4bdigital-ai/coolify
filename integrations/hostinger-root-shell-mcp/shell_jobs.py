@@ -62,7 +62,14 @@ def cancel(job_id):
     if state["state"] in ("completed", "failed", "timed_out", "cancelled", "interrupted"):
         return state
     pid = int((directory / "worker.pid").read_text())
-    os.killpg(pid, signal.SIGTERM)
+    child = directory / "child.pid"
+    if child.exists():
+        try:
+            os.killpg(int(child.read_text()), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    else:
+        os.killpg(pid, signal.SIGTERM)
     _write(directory / "result.json", {"state": "cancelled"})
     return status(job_id)
 
@@ -74,6 +81,7 @@ def run_worker(job_id):
     try:
         with (directory / "stdout.log").open("wb") as out, (directory / "stderr.log").open("wb") as err:
             proc = subprocess.Popen(payload["argv"], stdout=out, stderr=err, start_new_session=True)
+            (directory / "child.pid").write_text(str(proc.pid))
             try:
                 code = proc.wait(timeout=payload["timeout"])
                 result = {"state": "completed" if code == 0 else "failed", "exit_code": code}
