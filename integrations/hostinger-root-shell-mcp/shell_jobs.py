@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import uuid
+import time
 from datetime import datetime, timezone
 
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
@@ -99,7 +100,12 @@ def status(job_id):
                 data["state"] = "interrupted"
     for stream in ("stdout", "stderr"):
         path = directory / (stream + ".log")
-        data[stream] = path.read_bytes()[-MAX_BYTES:].decode("utf-8", "replace") if path.exists() else ""
+        if path.exists():
+            with path.open("rb") as handle:
+                handle.seek(max(0, path.stat().st_size - MAX_BYTES))
+                data[stream] = handle.read().decode("utf-8", "replace")
+        else:
+            data[stream] = ""
     return data
 
 def cancel(job_id):
@@ -133,7 +139,19 @@ def run_worker(job_id):
             proc = subprocess.Popen(payload["argv"], stdout=out, stderr=err, start_new_session=True)
             (directory / "child.pid").write_text(str(proc.pid))
             try:
-                code = proc.wait(timeout=payload["timeout"] + 20)
+                deadline = time.monotonic() + payload["timeout"] + 20
+                while proc.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(payload["argv"], payload["timeout"])
+                    for stream in ("stdout", "stderr"):
+                        logfile = directory / (stream + ".log")
+                        if logfile.exists() and logfile.stat().st_size > MAX_LOG_BYTES:
+                            with logfile.open("rb") as handle:
+                                handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
+                                tail = handle.read()
+                            logfile.write_bytes(tail)
+                    time.sleep(.25)
+                code = proc.returncode
                 result = {"state": "completed" if code == 0 else "failed", "exit_code": code}
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
