@@ -50,3 +50,22 @@ class DurableJobTests(unittest.TestCase):
             (directory / "result.json").write_text(json.dumps({"exit_code": 0}))
             (directory / "stdout.log").write_bytes(b"x" * (shell_jobs.MAX_BYTES + 100))
             self.assertEqual(len(shell_jobs.status(job_id)["stdout"]), shell_jobs.MAX_BYTES)
+
+    def test_streaming_tail_keeps_latest_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            script = (
+                "import sys,time;"
+                "sys.stdout.buffer.write(b'A'*2300000);sys.stdout.flush();"
+                "time.sleep(.4);"
+                "sys.stdout.buffer.write(b'END_MARKER');sys.stdout.flush()"
+            )
+            job = shell_jobs.start([sys.executable, "-c", script], 10, "test-key")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                result = shell_jobs.status(job["job_id"])
+                if result["state"] == "completed":
+                    break
+                time.sleep(.1)
+            self.assertEqual(result["state"], "completed")
+            self.assertIn("END_MARKER", result["stdout"])
+            self.assertLessEqual((Path(tmp) / job["job_id"] / "stdout.log").stat().st_size, shell_jobs.MAX_LOG_BYTES)
