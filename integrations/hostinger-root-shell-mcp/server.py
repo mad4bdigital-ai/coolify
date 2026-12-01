@@ -268,6 +268,46 @@ async def browser_list_websites() -> dict:
     return await query_hpanel_worker("list_websites")
 
 @server.tool()
+def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600) -> dict:
+    """Start a durable root SSH job and return its ID without waiting for completion."""
+    if not command or not command.strip():
+        return {"error": "command is empty"}
+    keys = available_keys()
+    if key_name not in keys:
+        return {"selection_required": True, "choices": list(keys)}
+    from shell_jobs import start
+    argv = [
+        "ssh", "-T", "-p", PORT,
+        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
+        "-o", "ConnectTimeout=10", "-i", str(keys[key_name]),
+        "root@" + HOST, "bash -lc " + shlex.quote(command),
+    ]
+    return start(argv, timeout_seconds, key_name)
+
+
+@server.tool()
+def get_shell_job(job_id: str) -> dict:
+    """Poll durable SSH job state and bounded output."""
+    from shell_jobs import status
+    try:
+        return status(job_id)
+    except (ValueError, FileNotFoundError):
+        return {"error": "job_not_found"}
+
+
+@server.tool()
+def cancel_shell_job(job_id: str) -> dict:
+    """Cancel a running durable SSH job."""
+    from shell_jobs import cancel
+    try:
+        return cancel(job_id)
+    except (ValueError, FileNotFoundError, ProcessLookupError):
+        return {"error": "job_not_found_or_stopped"}
+
+
+@server.tool()
 def list_ssh_keys() -> dict:
     """List mounted SSH key choices without exposing secret contents."""
     return {"choices": list(available_keys()), "key_material_included": False}
