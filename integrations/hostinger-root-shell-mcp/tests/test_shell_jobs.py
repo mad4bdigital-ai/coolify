@@ -165,3 +165,40 @@ class DurableJobTests(unittest.TestCase):
             result = shell_jobs.status(job.name)
             self.assertEqual(result["outcome"]["category"], "SSH_EXIT_UNCERTAIN")
             self.assertTrue(result["outcome"]["independent_readback_required"])
+
+    def test_prune_preserves_unresolved_and_foreign_directories(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_JOBS", 2):
+            fixtures = [
+                ("a" * 32, {"state": "recovery_required"}, 1),
+                ("b" * 32, {"state": "failed", "exit_code": 255}, 2),
+                ("c" * 32, {"state": "completed", "exit_code": 0}, 3),
+                ("d" * 32, None, 4),
+                ("e" * 32, {"state": "timed_out"}, 5),
+                ("not-a-job", {"state": "completed", "exit_code": 0}, 6),
+            ]
+            for name, receipt, stamp in fixtures:
+                job = Path(tmp) / name
+                job.mkdir()
+                if receipt is not None:
+                    (job / "result.json").write_text(json.dumps(receipt))
+                os.utime(job, (stamp, stamp))
+            shell_jobs._prune()
+            self.assertFalse((Path(tmp) / ("c" * 32)).exists())
+            for name, _, _ in fixtures:
+                if name != "c" * 32:
+                    self.assertTrue((Path(tmp) / name).exists(), name)
+
+    def test_prune_retains_corrupt_receipt_and_nested_directory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_JOBS", 1):
+            corrupt = Path(tmp) / ("a" * 32)
+            corrupt.mkdir()
+            (corrupt / "result.json").write_text("{")
+            nested = Path(tmp) / ("b" * 32)
+            nested.mkdir()
+            (nested / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            (nested / "unrecognized").mkdir()
+            shell_jobs._prune()
+            self.assertTrue((corrupt / "result.json").exists())
+            self.assertTrue((nested / "result.json").exists())
