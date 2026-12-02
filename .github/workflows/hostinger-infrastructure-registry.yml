@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - feat/dynamic-infrastructure-registry
+      - feat/registry-ssh-scoped-transport-20261031
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
@@ -20,11 +21,15 @@ jobs:
         working-directory: integrations/hostinger-root-shell-mcp
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Validate committed patch formatting
+        run: git diff --check HEAD^ HEAD -- .
       - name: Validate Python syntax
-        run: python -m compileall -q registry.py providers.py hostinger_gateway.py hostinger_api.py server.py tests
+        run: python -m compileall -q .
       - name: Run dependency-free tests
         run: PYTHONPATH=. python -m unittest discover -s tests -v
       - name: Validate modules included in container image
