@@ -47,6 +47,11 @@ async def smoke():
                 discovery = response(await session.call_tool("get_coolify_provider_capabilities", {}))
                 assert discovery["state"] == "UNAVAILABLE" and discovery["capabilities"] == []
                 assert "registered_readback" in adapters["acceptance"]
+                assert adapters["native_adapters"][0]["effect_model"] == "registered"
+                preview = response(await session.call_tool("preview_adaptive_workflow_dependencies", {"tasks": [
+                    {"id": "reader", "kind": "readback", "args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "file_sha256", "filename": "a.zip"}},
+                    {"id": "delivery", "kind": "native", "args": {"operation": "artifact_delivery", "target_id": "fixture", "scope_id": "fixture:site", "artifact_sha256": "1" * 64, "chunk_count": 1, "filename": "a.zip"}}]}))
+                assert preview["dependencies"]["reader"] == ["delivery"] and preview["execution_performed"] is False
                 assert {"artifact_delivery", "row_reconciliation", "database_import", "sql_execute", "template_cas"} <= {adapter["operation"] for adapter in adapters["native_adapters"]}
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}

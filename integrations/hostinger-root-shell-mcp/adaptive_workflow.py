@@ -159,6 +159,43 @@ def _validate(tasks, max_parallel, readback_retries, catalog):
         raise ValueError("dependency_cycle")
 
 
+def discover_dependencies(tasks, max_parallel, readback_retries, catalog):
+    """Infer only exact, uniquely produced registered readback dependencies.
+
+    This is a deterministic plan transformation, not a remote inspection.
+    Never guess a database or filesystem alias, a SQL artifact relationship,
+    or an ordering between competing writers. Explicit dependencies remain.
+    """
+    from native_operations import effect_footprint
+    _validate(tasks, max_parallel, readback_retries, catalog)
+    producers = {}
+    for task in tasks:
+        if task["kind"] != "native":
+            continue
+        args = {k: v for k, v in task["args"].items() if k != "timeout_seconds"}
+        for key in effect_footprint(args)["produces"]:
+            producers.setdefault(tuple(key), []).append(task["id"])
+    planned, edges = [], []
+    for task in tasks:
+        item = dict(task)
+        if task["kind"] == "readback":
+            args = task["args"]
+            op = args["operation"]
+            # Readback identity follows the registered parameter contracts.
+            parameter = {"file_sha256": "filename", "template_meta_sha256": "post_id"}.get(op)
+            if parameter and parameter in args:
+                key = (op, args["target_id"], args["scope_id"], args[parameter])
+                matches = producers.get(key, [])
+                if len(matches) > 1:
+                    raise ValueError("ambiguous_readback_producer:" + task["id"])
+                if matches and matches[0] not in task.get("depends_on", []):
+                    item["depends_on"] = [*task.get("depends_on", []), matches[0]]
+                    edges.append({"producer": matches[0], "consumer": task["id"], "operation": op})
+        planned.append(item)
+    _validate(planned, max_parallel, readback_retries, catalog)
+    return planned, edges
+
+
 def create(plan_id, tasks, max_parallel, readback_retries, catalog):
     directory = _directory(plan_id)
     intent = {"tasks": tasks, "max_parallel": max_parallel, "readback_retries": readback_retries}
@@ -331,24 +368,21 @@ def _workflow_records():
         yield _load(directory)
 
 
-def _independent_artifact_pair(kind, args, other_kind, other_args):
-    """Only known disjoint file-delivery effects can bypass opaque serialization.
-
-    Different target IDs are not evidence of separate hosts, filesystems or
-    databases. Require distinct destination basenames even across targets,
-    and distinct local assembly digests across the shared chunk workspace.
-    No caller-supplied lock labels or claims of independence are accepted.
-    """
+def _independent_effects(kind, args, other_kind, other_args):
+    """Compare trusted effect footprints only within an established class."""
     if kind != "native" or other_kind != "native":
         return False
-    if args.get("operation") != "artifact_delivery" or other_args.get("operation") != "artifact_delivery":
-        return False
-    from native_operations import validate
+    from native_operations import effect_footprint
     try:
-        validate({k: v for k, v in args.items() if k != "timeout_seconds"})
-        validate({k: v for k, v in other_args.items() if k != "timeout_seconds"})
-        return (args["filename"].casefold() != other_args["filename"].casefold()
-                and args["artifact_sha256"] != other_args["artifact_sha256"])
+        first, second = (effect_footprint({k: v for k, v in item.items() if k != "timeout_seconds"})
+                         for item in (args, other_args))
+        # Only this registered class has a proven bounded concurrency rule.
+        # Database writes remain opaque even when their logical keys differ.
+        if first["concurrency_class"] != "bounded_artifact_delivery" or second["concurrency_class"] != first["concurrency_class"]:
+            return False
+        left = {tuple(key) for key in first["exclusive_resources"]}
+        right = {tuple(key) for key in second["exclusive_resources"]}
+        return bool(left and right and left.isdisjoint(right))
     except (ValueError, KeyError, TypeError):
         return False
 
@@ -387,7 +421,7 @@ def admission_conflict(batch_id, readback, request_digest=None):
     for kind, args, active, opaque_claim in held:
         # Only the exact registered workflow admission may use this
         # exception. Unrelated standalone callers remain conservative.
-        if own and _independent_artifact_pair(*own, kind, args):
+        if own and _independent_effects(*own, kind, args):
             continue
         if not readback or (opaque_claim and kind != "readback" and active):
             return True
@@ -563,7 +597,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.
-            if kind != "readback" and any(not _independent_artifact_pair(kind, args, c[2], c[4]) for c in other_claims):
+            if kind != "readback" and any(not _independent_effects(kind, args, c[2], c[4]) for c in other_claims):
                 deferred[name] = "coordinated_execution_conflict"
                 continue
             if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):

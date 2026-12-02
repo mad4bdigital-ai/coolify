@@ -418,3 +418,42 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         report = await w.advance(other, self.submit, self.submit, submit_native=self.submit)
         self.assertEqual(report["dispatch"]["submitted_intents"], [])
         self.assertEqual(report["dispatch"]["deferred"]["three"], "coordinated_execution_conflict")
+
+
+    def discovery_catalog(self):
+        return {**CATALOG, "file_sha256": {"family": "simple", "parameters": ["filename"]},
+                "template_meta_sha256": {"family": "wpcli", "parameters": ["post_id"]}}
+
+    async def test_discovered_artifact_edge_is_executed_by_existing_dag(self):
+        producer = self.artifact_task("delivery", "a.zip", "1" * 64)
+        consumer = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "file_sha256", "filename": "a.zip"}}
+        tasks = [consumer, producer]
+        planned, edges = w.discover_dependencies(tasks, None, 1, self.discovery_catalog())
+        self.assertEqual(edges, [{"producer": "delivery", "consumer": "check", "operation": "file_sha256"}])
+        self.assertNotIn("depends_on", consumer)
+        w.create(self.id, planned, None, 1, self.discovery_catalog())
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["delivery"])
+        self.assertEqual(w.create(self.id, planned, None, 1, self.discovery_catalog())["revision"],
+                         report["revision"])
+
+    async def test_discovery_template_and_exact_scope_only(self):
+        producer = {"id": "template", "kind": "native", "args": {"operation": "template_cas",
+            "target_id": "fixture", "scope_id": "fixture:site", "post_id": 7,
+            "expected_sha256": "1" * 64, "replacement_sha256": "2" * 64, "value_base64": "W10="}}
+        check = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "template_meta_sha256", "post_id": 7}}
+        other = {"id": "other", "kind": "readback", "args": {**check["args"], "scope_id": "fixture:other"}}
+        _, edges = w.discover_dependencies([producer, check, other], None, 1, self.discovery_catalog())
+        self.assertEqual(edges, [{"producer": "template", "consumer": "check", "operation": "template_meta_sha256"}])
+
+    async def test_discovery_rejects_ambiguous_producer_and_cycle(self):
+        producer = self.artifact_task("first", "a.zip", "1" * 64)
+        consumer = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "file_sha256", "filename": "a.zip"}}
+        second = self.artifact_task("second", "a.zip", "2" * 64)
+        with self.assertRaisesRegex(ValueError, "ambiguous_readback_producer"):
+            w.discover_dependencies([producer, second, consumer], None, 1, self.discovery_catalog())
+        with self.assertRaisesRegex(ValueError, "dependency_cycle"):
+            w.discover_dependencies([{**producer, "depends_on": ["check"]}, consumer], None, 1, self.discovery_catalog())

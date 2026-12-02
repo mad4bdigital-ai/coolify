@@ -326,8 +326,36 @@ def provider(operation):
     return _ADAPTERS[operation]["spec"]["provider"]
 
 
+def _artifact_effect(request):
+    return {"concurrency_class": "bounded_artifact_delivery",
+            "exclusive_resources": [
+                ["destination_basename", request["filename"].casefold()],
+                ["local_assembly", request["artifact_sha256"]]],
+            "produces": [["file_sha256", request["target_id"], request["scope_id"], request["filename"]]]}
+
+
+def _template_effect(request):
+    return {"concurrency_class": "opaque",
+            "exclusive_resources": [],
+            "produces": [["template_meta_sha256", request["target_id"], request["scope_id"], request["post_id"]]]}
+
+
+_ADAPTERS["artifact_delivery"]["effect_model"] = _artifact_effect
+_ADAPTERS["template_cas"]["effect_model"] = _template_effect
+
+
+def effect_footprint(request):
+    """Trusted adapter-derived effects; no claim of independence for unknown effects."""
+    validate(request)
+    adapter = _ADAPTERS[request["operation"]]
+    model = adapter.get("effect_model")
+    return model(request) if model else {"concurrency_class": "opaque", "exclusive_resources": [], "produces": []}
+
+
 def catalog():
-    return {name: dict(adapter["spec"]) for name, adapter in _ADAPTERS.items()}
+    return {name: {**adapter["spec"], "effect_model": (
+                "registered" if "effect_model" in adapter else "opaque")}
+            for name, adapter in _ADAPTERS.items()}
 
 
 def validate(request):

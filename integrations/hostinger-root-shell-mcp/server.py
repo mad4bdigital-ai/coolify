@@ -610,20 +610,44 @@ def get_adaptive_workflow_operation_catalog() -> dict:
 
 
 @server.tool()
+def preview_adaptive_workflow_dependencies(tasks: list[dict], max_parallel: int | None = None,
+                                           readback_retries: int = 1) -> dict:
+    """Preview exact producer/readback edges without saving, executing or echoing task arguments."""
+    from adaptive_workflow import discover_dependencies
+    from remote_transport import list_readback_operations
+    try:
+        catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        planned, edges = discover_dependencies(tasks, max_parallel, readback_retries, catalog)
+        return {"contract": "registry.workflow-dependency-discovery.v1", "inferred_edges": edges,
+                "dependencies": {task["id"]: task.get("depends_on", []) for task in planned},
+                "execution_performed": False, "remote_discovery_performed": False}
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_catalog_unavailable"}
+
+
+@server.tool()
 def create_adaptive_workflow(plan_id: str, tasks: list[dict], max_parallel: int | None = None,
-                             readback_retries: int = 1) -> dict:
+                             readback_retries: int = 1, infer_dependencies: bool = False) -> dict:
     """Persist an immutable DAG of registered readbacks and authorized root shell steps.
 
     Each task has id, kind ('readback', 'shell' or registered 'native'), args, optional depends_on.
     A shell task requires verification: {args: registered readback arguments,
     expected_stdout_sha256: exact expected digest}. Readback tasks may specify
-    expected_stdout_sha256. Use a stable 32-hex plan_id. Creation never executes.
+    expected_stdout_sha256. Optional infer_dependencies adds exact unambiguous
+    producer/readback edges; preview_adaptive_workflow_dependencies shows them.
+    Use a stable 32-hex plan_id. Creation never executes.
     Use advance_adaptive_workflow to observe and dispatch ready work.
     """
-    from adaptive_workflow import create
+    from adaptive_workflow import create, discover_dependencies
     from remote_transport import list_readback_operations
     try:
         catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        if type(infer_dependencies) is not bool:
+            raise ValueError("invalid_dependency_discovery_flag")
+        if infer_dependencies:
+            tasks, _ = discover_dependencies(tasks, max_parallel, readback_retries, catalog)
         return create(plan_id, tasks, max_parallel, readback_retries, catalog)
     except ValueError as exc:
         return {"error": str(exc)}
