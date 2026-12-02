@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import shlex
 import tempfile
+import time
+import math
 import uuid
 
 from providers import registered_target
@@ -118,12 +120,12 @@ def ssh_args(target):
     return opts, destination
 
 
-async def call(argv, *, max_output=8192):
+async def call(argv, *, max_output=8192, timeout_seconds=None):
     proc = await asyncio.create_subprocess_exec(
         *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS if timeout_seconds is None else timeout_seconds)
     except asyncio.TimeoutError:
         if proc.returncode is None:
             proc.kill()
@@ -141,10 +143,13 @@ async def call(argv, *, max_output=8192):
     return out.decode("utf-8", "replace").strip()
 
 
-async def ssh(target, cmd, *, max_output=8192):
+async def ssh(target, cmd, *, max_output=8192, timeout_seconds=None):
     opts, destination = ssh_args(target)
+    options = {"max_output": max_output}
+    if timeout_seconds is not None:
+        options["timeout_seconds"] = timeout_seconds
     return await call(["ssh", "-F", "/dev/null", "-T", "-p",
-                       str(target["port"] or 22), *opts, destination, cmd], max_output=max_output)
+                       str(target["port"] or 22), *opts, destination, cmd], **options)
 
 
 def upload_dir(scope):
@@ -315,7 +320,7 @@ def readback_timeout_policy():
     return policy
 
 
-def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None, observations=()):
+def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None, observations=(), expected_payload_bytes=None):
     family = readback_operation_spec(operation)["family"]
     fallback = 3600 if family == "inventory" else REMOTE_SECONDS
     for value in (requested, batch_default, policy.get("operations", {}).get(operation),
@@ -326,10 +331,37 @@ def resolve_readback_timeout(operation, policy, *, requested=None, batch_default
     # compatibility defaults remain the cold-start fallback. A conservative
     # margin covers ordinary variation; this is not a workload guarantee.
     if policy.get("adaptive", True) and len(observations) >= 3:
-        import math
         floor = 120 if family == "inventory" else REMOTE_SECONDS
-        return min(86400, max(floor, math.ceil(max(observations) * 2 + 10)))
+        durations = [sample["elapsed_seconds"] if isinstance(sample, dict) else sample
+                     for sample in observations]
+        estimate = max(durations)
+        if family == "inventory":
+            measured = [sample for sample in observations if isinstance(sample, dict)
+                        and sample.get("payload_bytes", 0) > 0]
+            if len(measured) >= 3:
+                volume = expected_payload_bytes or max(sample["payload_bytes"] for sample in measured)
+                # Conservative empirical cost per byte includes repeated WP-CLI
+                # startup, network transfer and fragment processing.
+                estimate = max(estimate, volume * max(
+                    sample["elapsed_seconds"] / sample["payload_bytes"] for sample in measured))
+            elif expected_payload_bytes is not None:
+                # No verified throughput yet; do not shrink a cold-start budget.
+                estimate = max(estimate, (fallback - 10) / 2)
+        return min(86400, max(floor, math.ceil(estimate * 2 + 10)))
     return fallback
+
+
+def inventory_fragment_timeout(deadline, *, total=None, offset=0, chunk_bytes=49152, observed_max=0):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("inventory_deadline_exhausted")
+    if total is None:
+        # First response announces the actual payload size. Its server-side
+        # generation cost is not yet known; allow the remaining job budget.
+        return remaining
+    fragments_left = max(1, math.ceil((total - offset) / max(1, chunk_bytes)))
+    return min(remaining, max(REMOTE_SECONDS, observed_max * 2 + 5,
+                              remaining * 2 / fragments_left))
 
 
 def list_readback_operations():
@@ -637,7 +669,7 @@ def validate_inventory_operation(operation, post_id):
         raise ValueError("invalid_cursor")
 
 
-async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0, *, stop_check=None) -> dict:
+async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0, *, stop_check=None, deadline=None, measurement=None) -> dict:
     """Read-only, site-scoped WordPress content inventory with cursor pagination."""
     contract = "mad4b.registry-remote-wpcli.v1"
     kinds = INVENTORY_OPERATIONS
@@ -664,6 +696,10 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             offset = 0
             expected_total = None
             expected_hash = None
+            fragment_count = 0
+            fragment_max_seconds = 0.0
+            chunk_bytes = 49152
+            transfer_started = time.monotonic()
             digest = hashlib.sha256()
             with tempfile.TemporaryFile(mode="w+b") as spool:
                 while True:
@@ -671,7 +707,15 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                         stop_check()
                     command = (prefix + " MAD4B_INVENTORY_OFFSET=" + str(offset)
                                + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
-                    fragment = json.loads(await ssh(target, command, max_output=131072))
+                    options = {"max_output": 131072}
+                    if deadline is not None:
+                        options["timeout_seconds"] = inventory_fragment_timeout(
+                            deadline, total=expected_total, offset=offset,
+                            chunk_bytes=chunk_bytes, observed_max=fragment_max_seconds)
+                    fragment_started = time.monotonic()
+                    fragment = json.loads(await ssh(target, command, **options))
+                    fragment_max_seconds = max(fragment_max_seconds, time.monotonic() - fragment_started)
+                    fragment_count += 1
                     if (not isinstance(fragment, dict)
                             or set(fragment) != {"offset", "total", "sha256", "data"}
                             or type(fragment["offset"]) is not int or fragment["offset"] != offset
@@ -692,6 +736,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     spool.write(chunk)
                     digest.update(chunk)
                     offset += len(chunk)
+                    chunk_bytes = len(chunk)
                     if offset == expected_total:
                         break
                 if digest.hexdigest() != expected_hash:
@@ -707,6 +752,12 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     or (result["next_cursor"] is not None and
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
                 raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
+            if measurement is not None:
+                measurement.update(payload_bytes=expected_total, fragment_count=fragment_count,
+                                   max_fragment_seconds=fragment_max_seconds,
+                                   transfer_seconds=time.monotonic() - transfer_started,
+                                   inventory_total=result["inventory_total"],
+                                   returned_items=len(result["items"]))
         else:
             result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not SHA256.fullmatch(result):

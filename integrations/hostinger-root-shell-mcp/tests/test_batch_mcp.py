@@ -225,3 +225,19 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {}, observations=[50, 100]), 3600)
         self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {"adaptive": False}, observations=[50,100,80]), 3600)
         self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {"default": 400}, observations=[50,100,80]), 400)
+
+    async def test_volume_hint_changes_timeout_not_native_request(self):
+        history = {("fixture", "fixture:site", "query_inventory"): [
+            {"elapsed_seconds": 20, "payload_bytes": 100000},
+            {"elapsed_seconds": 30, "payload_bytes": 100000},
+            {"elapsed_seconds": 40, "payload_bytes": 200000}]}
+        item = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory",
+                "expected_payload_bytes": 1000000}
+        with patch("registry.load_registry", return_value={}), patch.object(
+                shell_jobs, "readback_duration_history", return_value=history), patch.object(
+                shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            await handler("start_readback_batch")("a" * 32, [item])
+        job = start.call_args.args[1][0]
+        self.assertEqual(job["timeout_seconds"], 610)
+        self.assertNotIn("expected_payload_bytes", job["inventory"])

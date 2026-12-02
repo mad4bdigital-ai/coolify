@@ -343,7 +343,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     if not isinstance(operations, list) or not operations:
         return {"error": "empty_or_invalid_batch"}
     if any(not isinstance(item, dict) or not all(isinstance(k, str) and
-                                               (type(v) is str or (k in ("post_id", "timeout_seconds") and type(v) is int))
+                                               (type(v) is str or (k in ("post_id", "timeout_seconds", "expected_payload_bytes") and type(v) is int))
                                                for k, v in item.items()) for item in operations):
         return {"error": "invalid_batch_shape"}
     identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
@@ -361,7 +361,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
             policy = readback_timeout_policy()
         except (OSError, ValueError):
             return {"error": "invalid_readback_timeout_policy"}
-        history = (await asyncio.to_thread(readback_duration_history)
+        history = (await asyncio.to_thread(readback_duration_history, include_volume=True)
                    if policy.get("adaptive", True) and default_timeout_seconds is None else {})
         jobs = []
         required = {"target_id", "scope_id", "operation"}
@@ -374,17 +374,25 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
             except ValueError:
                 jobs.append({"rejection": "operation_not_allowed"})
                 continue
-            if set(item) - required - set(spec["parameters"]) - {"timeout_seconds"}:
+            timing_parameters = {"timeout_seconds"}
+            if spec["family"] == "inventory":
+                timing_parameters.add("expected_payload_bytes")
+            if set(item) - required - set(spec["parameters"]) - timing_parameters:
                 jobs.append({"rejection": "invalid_readback_item"})
+                continue
+            expected_bytes = item.get("expected_payload_bytes")
+            if expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes <= 0):
+                jobs.append({"rejection": "invalid_expected_payload_bytes"})
                 continue
             try:
                 timeout = resolve_readback_timeout(item["operation"], policy,
                     requested=item.get("timeout_seconds"), batch_default=default_timeout_seconds,
-                    observations=history.get((item["target_id"], item["scope_id"], item["operation"]), ()))
+                    observations=history.get((item["target_id"], item["scope_id"], item["operation"]), ()),
+                    expected_payload_bytes=expected_bytes)
             except ValueError:
                 jobs.append({"rejection": "invalid_readback_timeout"})
                 continue
-            request = {key: value for key, value in item.items() if key != "timeout_seconds"}
+            request = {key: value for key, value in item.items() if key not in timing_parameters}
             try:
                 if spec["family"] == "inventory":
                     request = {"post_id": 0, **request}

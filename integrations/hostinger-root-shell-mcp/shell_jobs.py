@@ -722,7 +722,7 @@ class InventoryStopRequested(Exception):
     pass
 
 
-async def execute_inventory_readback(job_id, request, *, stop_check=None):
+async def execute_inventory_readback(job_id, request, *, stop_check=None, deadline=None, measurement=None):
     """Internal adapter for the canonical, fragment-verified inventory reader.
 
     Store the complete response separately from bounded worker logs. No
@@ -733,11 +733,16 @@ async def execute_inventory_readback(job_id, request, *, stop_check=None):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("invalid_inventory_job")
     _validate_inventory_request(request)
-    if stop_check is None:
-        result = await remote_wpcli(**request)
-    else:
+    options = {}
+    if stop_check is not None:
         stop_check()
-        result = await remote_wpcli(**request, stop_check=stop_check)
+        options["stop_check"] = stop_check
+    if deadline is not None:
+        options["deadline"] = deadline
+    if measurement is not None:
+        options["measurement"] = measurement
+    result = await remote_wpcli(**request, **options)
+    if stop_check is not None:
         stop_check()
     if (not isinstance(result, dict)
             or result.get("contract") != "mad4b.registry-remote-wpcli.v1"
@@ -848,13 +853,18 @@ def _run_inventory_worker(directory, payload):
     def stop_check():
         if (directory / "inventory-stop.json").exists():
             raise InventoryStopRequested()
+    measurement = {}
+    deadline = time.monotonic() + payload["timeout"]
     try:
         verified = asyncio.run(asyncio.wait_for(
-            execute_inventory_readback(directory.name, payload["inventory"], stop_check=stop_check),
+            execute_inventory_readback(directory.name, payload["inventory"], stop_check=stop_check,
+                                       deadline=deadline, measurement=measurement),
             timeout=payload["timeout"]))
         result = {"state": "completed" if verified else "failed",
                   "exit_code": 0 if verified else 1,
                   "inventory_result_state": "VERIFIED" if verified else "DENIED"}
+        if verified and measurement:
+            result["inventory_measurement"] = measurement
     except InventoryStopRequested:
         result = {"state": "interrupted", "inventory_stop_observed": True,
                   "remote_process_tree_verified": False}
@@ -1122,7 +1132,7 @@ def replay_batch(batch_id, request_identity, *, page_limit=None):
     return batch_status(batch_id, limit=page_limit)
 
 
-def readback_duration_history():
+def readback_duration_history(*, include_volume=False):
     """One local pass over settled receipts; no remote work or new storage."""
     history = {}
     if not ROOT.is_dir():
@@ -1152,8 +1162,14 @@ def readback_duration_history():
                 continue
             # Keep only recent samples per comparable operation and scope.
             samples = history.setdefault(key, [])
-            samples.append((ended.timestamp(), elapsed))
-            samples.sort(reverse=True)
+            sample = elapsed
+            if include_volume:
+                sample = {"elapsed_seconds": elapsed}
+                measured = receipt.get("inventory_measurement", {})
+                if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
+                    sample["payload_bytes"] = measured["payload_bytes"]
+            samples.append((ended.timestamp(), sample))
+            samples.sort(key=lambda entry: entry[0], reverse=True)
             del samples[10:]
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             continue

@@ -140,3 +140,48 @@ class DurableInventoryArtifactTests(unittest.IsolatedAsyncioTestCase):
                 "target_id": "site", "scope_id": "site:staging:example",
                 "operation": "query_inventory", "post_id": 0}))
             self.assertEqual(json.loads((directory / "inventory-result.json").read_text())["state"], "DENIED")
+
+
+class InventoryTimingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fragments_use_remaining_budget_and_record_verified_volume(self):
+        import time
+        import remote_transport
+        payload = {"kind": "queries", "inventory_total": 3, "items": [{"id": 5, "name": "X" * 15000}], "next_cursor": 5}
+        responder = fragments(payload, chunk_size=1024)
+        budgets = []
+        async def timed(target, command, *, max_output, timeout_seconds):
+            budgets.append(timeout_seconds)
+            return await responder(target, command, max_output=max_output)
+        observed = {}
+        with patch("remote_transport.scope_for", return_value=({}, {"root": "/srv/wp"})), patch(
+                "remote_transport.assert_scope", new=AsyncMock(return_value="/srv/wp")), patch(
+                "remote_transport.ssh", new=AsyncMock(side_effect=timed)):
+            result = await remote_wpcli("site", "site:staging:example", "query_inventory",
+                                        deadline=time.monotonic() + 100, measurement=observed)
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(observed["payload_bytes"], len(json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+        self.assertEqual(observed["fragment_count"], len(budgets))
+        self.assertTrue(all(0 < value <= 100 for value in budgets))
+        self.assertLess(budgets[1], budgets[0])
+
+    def test_fragment_deadline_never_exceeds_remaining_budget(self):
+        import remote_transport
+        with patch("remote_transport.time.monotonic", return_value=90):
+            self.assertEqual(remote_transport.inventory_fragment_timeout(100, total=1000000,
+                             offset=0, observed_max=100), 10)
+            with self.assertRaises(TimeoutError):
+                remote_transport.inventory_fragment_timeout(89)
+
+    def test_large_expected_volume_increases_timeout_with_measured_cost(self):
+        import remote_transport
+        samples = [{"elapsed_seconds": 20, "payload_bytes": 100000},
+                   {"elapsed_seconds": 40, "payload_bytes": 200000},
+                   {"elapsed_seconds": 30, "payload_bytes": 100000}]
+        small = remote_transport.resolve_readback_timeout("query_inventory", {}, observations=samples,
+                                                          expected_payload_bytes=100000)
+        large = remote_transport.resolve_readback_timeout("query_inventory", {}, observations=samples,
+                                                          expected_payload_bytes=1000000)
+        self.assertGreater(large, small)
+        self.assertEqual(large, 610)
+        self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {}, observations=samples,
+                         expected_payload_bytes=1000000, requested=200), 200)
