@@ -682,6 +682,55 @@ def _workflow_records():
         yield _load(directory)
 
 
+def historical_effect_contexts(rows):
+    """Correlate historical members to existing immutable workflow verifiers.
+
+    A matching expectation is not an observed effect, execution receipt or
+    admission grant. No dispatch, recovery write, or arbitrary command
+    interpretation is performed. Unbound historical jobs remain unresolved.
+    """
+    members = {}
+    for row in rows:
+        binding = row.get("historical_batch_binding") or {}
+        if binding.get("state") == "BATCH_MEMBER_MATCHED":
+            members.setdefault(binding["batch_id"], []).append((row["job_id"], binding))
+    if not members:
+        return {}
+    contexts = {}
+    try:
+        for record in _workflow_records():
+            for task in record["intent"]["tasks"]:
+                node = record["nodes"][task["id"]]
+                for attempt in node["attempts"]:
+                    batch_id = attempt["batch_id"]
+                    if batch_id not in members:
+                        continue
+                    kind, args = _operation(task, attempt["phase"])
+                    expected = jobs._batch_request_digest(_batch_identity(kind, args))
+                    for job_id, binding in members[batch_id]:
+                        if (binding["member_count"] != 1
+                                or binding["request_sha256"] != expected
+                                or attempt.get("job_id") not in (None, job_id)
+                                or job_id in contexts):
+                            contexts[job_id] = {"state": "WORKFLOW_IDENTITY_CONFLICT"}
+                            continue
+                        context = {"state": "MATCHED_WORKFLOW_ATTEMPT",
+                                   "plan_id": record["plan_id"], "revision": record["revision"],
+                                   "task_id": task["id"], "phase": attempt["phase"],
+                                   "batch_id": batch_id}
+                        if task["kind"] == "shell" and attempt["phase"] == "execute":
+                            verifier = task["verification"]
+                            context.update(state="BOUND_READBACK_EXPECTATION",
+                                           verification_operation=verifier["args"]["operation"],
+                                           expected_stdout_sha256=verifier["expected_stdout_sha256"])
+                        contexts[job_id] = context
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # An incomplete scan must not certify uniqueness of a binding.
+        return {job_id: {"state": "WORKFLOW_INDEX_UNAVAILABLE"}
+                for entries in members.values() for job_id, _ in entries}
+    return contexts
+
+
 def _independent_effects(kind, args, other_kind, other_args):
     """Compare trusted effect footprints only within an established class."""
     if kind != "native" or other_kind != "native":

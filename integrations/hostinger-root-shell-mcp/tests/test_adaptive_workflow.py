@@ -621,6 +621,43 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(self.calls[0], self.calls[1])
 
+    async def test_historical_effect_context_binds_only_exact_persisted_intent(self):
+        self.create([write("a")])
+        await self.advance()
+        batch = self.calls[0]
+        record = w._load(w._directory(self.id))
+        task = record["intent"]["tasks"][0]
+        digest = jobs._batch_request_digest(w._batch_identity("shell", task["args"]))
+        binding = {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch,
+                   "request_sha256": digest, "member_count": 1}
+        row = {"job_id": batch, "historical_batch_binding": binding}
+        before = (w._directory(self.id) / "checkpoint.json").read_bytes()
+        result = w.historical_effect_contexts([row])
+        self.assertEqual(result[batch]["state"], "BOUND_READBACK_EXPECTATION")
+        self.assertEqual(result[batch]["verification_operation"], "core_version")
+        self.assertEqual(result[batch]["expected_stdout_sha256"], DIGEST)
+        self.assertNotIn("command", result[batch])
+        self.assertEqual(w.historical_effect_contexts([{"job_id": "c"*32}]), {})
+        for modified in ({**binding, "request_sha256": "0"*64}, {**binding, "member_count": 2}):
+            result = w.historical_effect_contexts([{**row, "historical_batch_binding": modified}])
+            self.assertEqual(result[batch]["state"], "WORKFLOW_IDENTITY_CONFLICT")
+        self.assertEqual(w.historical_effect_contexts([{**row, "job_id": "c"*32}])["c"*32]["state"],
+                         "WORKFLOW_IDENTITY_CONFLICT")
+        self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_historical_batch_binding_checks_manifest_membership(self):
+        batch, job = "a"*32, "b"*32
+        path = jobs._batch_path(batch)
+        path.mkdir(parents=True)
+        jobs._write(path / "manifest.json", {"contract": "registry.durable-job-batch.v1",
+                    "batch_id": batch, "job_ids": [job], "request_sha256": "1"*64})
+        self.assertEqual(jobs._historical_batch_binding(job, {"batch_id": batch})["state"],
+                         "BATCH_MEMBER_MATCHED")
+        self.assertEqual(jobs._historical_batch_binding("c"*32, {"batch_id": batch})["state"],
+                         "BATCH_MEMBER_CONFLICT")
+        self.assertEqual(jobs._historical_batch_binding(job, {})["state"], "NO_BATCH_RECORDED")
+
     async def test_reconciliation_refuses_changed_member_and_wrong_attempt(self):
         self.create([read("a")])
         first = await self.advance()

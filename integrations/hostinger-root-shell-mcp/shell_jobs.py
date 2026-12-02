@@ -1995,6 +1995,24 @@ def local_health_summary():
     return report
 
 
+def _historical_batch_binding(job_id, data):
+    """Correlate a job with its immutable batch membership, never its command."""
+    batch_id = data.get("batch_id")
+    if batch_id is None:
+        return {"state": "NO_BATCH_RECORDED"}
+    try:
+        manifest = _load_batch_manifest(batch_id)
+        if job_id not in manifest["job_ids"]:
+            return {"state": "BATCH_MEMBER_CONFLICT", "batch_id": batch_id}
+        return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
+                "request_sha256": manifest["request_sha256"],
+                "member_count": len(manifest["job_ids"])}
+    except BatchError as exc:
+        return {"state": "BATCH_UNAVAILABLE", "reason": str(exc)}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"state": "BATCH_UNAVAILABLE", "reason": "batch_observation_unavailable"}
+
+
 def _historical_evidence_rows():
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -2044,8 +2062,12 @@ def _historical_evidence_rows():
             route = "existing_remote_receipt_readback"
         else:
             route = "independent_effect_readback_required"
+        binding = _historical_batch_binding(directory.name, data)
+        if binding["state"] == "BATCH_MEMBER_CONFLICT":
+            route = "record_integrity_review"
         rows.append({"job_id": directory.name, "execution_state": execution,
                      "receipt_state": receipt, "issues": issues,
+                     "historical_batch_binding": binding,
                      "remote_receipt_state": remote_receipt,
                      "application_effect_state": effect,
                      "local_receipt_state": evidence.get("local_receipt_state", receipt),
@@ -2055,6 +2077,16 @@ def _historical_evidence_rows():
                      "tracked_process_observation": tracking,
                      "remote_process_tree_verified": False,
                      "next_evidence_route": route, "automatic_retry": False})
+    # Reuse validated Adaptive Workflow intents, without exposing commands,
+    # creating plans or opening a verifier. Standalone jobs have no implied
+    # expected effect merely because a batch digest exists.
+    from adaptive_workflow import historical_effect_contexts
+    contexts = historical_effect_contexts(rows)
+    for row in rows:
+        context = contexts.get(row["job_id"], {"state": "NO_BOUND_EXPECTATION"})
+        row["historical_effect_context"] = context
+        if context["state"] == "WORKFLOW_IDENTITY_CONFLICT":
+            row["next_evidence_route"] = "record_integrity_review"
     return rows
 
 
