@@ -941,6 +941,18 @@ async def get_root_containment_capabilities(key_name: str = "", request_id: str 
     return await observe_root_containment(exec_root_shell, key_name, request_id)
 
 
+@server.tool()
+async def prove_root_systemd_readiness(key_name: str, request_id: str) -> dict:
+    """Explicitly run a short, uniquely named transient systemd service.
+
+    This creates a temporary infrastructure unit; it does not change any
+    application or persistent service configuration. Use a new durable
+    request ID for a new probe. Does not activate a job containment backend.
+    """
+    from remote_resources import prove_root_systemd_readiness as prove
+    return await prove(exec_root_shell, key_name, request_id)
+
+
 async def run_registry_service(transport="streamable-http"):
     """Own the coordinator in the server process, not in an HTTP request."""
     from adaptive_workflow import autonomous_loop

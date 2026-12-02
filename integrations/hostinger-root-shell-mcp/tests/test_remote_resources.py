@@ -96,3 +96,62 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
         observed = rr.parse_containment_observation(result.stdout)
         self.assertEqual(set(observed), set(rr._CONTAINMENT_FIELDS))
         self.assertTrue(all(type(v) is bool for v in observed.values()))
+
+    async def test_systemd_proof_requires_real_receipt_and_matching_nonce(self):
+        rid = "a"*32
+        base = {"state": "completed", "exit_code": 0, "request_id": rid,
+                "output_state": "available", "stdout_truncated": False,
+                "execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE"},
+                "stdout": "MAD4B_SYSTEMD_READY_V1 " + rid + "\n"}
+        execute = AsyncMock(return_value=base)
+        result = await rr.prove_root_systemd_readiness(execute, "fixture", rid)
+        execute.assert_awaited_once_with(rr.systemd_readiness_command(rid), "fixture", 25, rid)
+        self.assertEqual(result["state"], "PROBE_VERIFIED")
+        self.assertTrue(result["unit_membership_verified"])
+        self.assertFalse(result["backend_activated"])
+        self.assertFalse(result["remote_process_tree_verified"])
+        for changes in ({"stdout": "MAD4B_SYSTEMD_READY_V1 " + "b"*32 + "\n"},
+                        {"request_id": "b"*32}, {"stdout_truncated": True},
+                        {"execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "MISSING"}},
+                        {"exit_code": 255}):
+            result = await rr.prove_root_systemd_readiness(AsyncMock(return_value={**base, **changes}), "fixture", rid)
+            self.assertEqual(result["state"], "UNCONFIRMED")
+            self.assertFalse(result["unit_membership_verified"])
+
+    async def test_systemd_proof_invalid_id_never_dispatches(self):
+        execute = AsyncMock()
+        for rid in ("", "../unit", "a"*31, "A"*32):
+            result = await rr.prove_root_systemd_readiness(execute, "fixture", rid)
+            self.assertEqual(result["error"], "invalid_request_id")
+            self.assertFalse(result["probe_submission_attempted"])
+        execute.assert_not_awaited()
+
+    def test_systemd_proof_command_is_bounded_and_fixed(self):
+        import shlex
+        import subprocess
+        rid = "a"*32
+        command = rr.systemd_readiness_command(rid)
+        argv = shlex.split(command)
+        self.assertEqual(argv[0], "systemd-run")
+        self.assertIn("--unit=mad4b-probe-" + rid + ".service", argv)
+        self.assertIn("--property=RuntimeMaxSec=10s", argv)
+        self.assertIn("--property=KillMode=control-group", argv)
+        self.assertIn("--collect", argv)
+        self.assertEqual(command, rr.systemd_readiness_command(rid))
+        self.assertNotEqual(command, rr.systemd_readiness_command("b"*32))
+        # Test the actual inner membership predicate using synthetic input.
+        inner = argv[-1]
+        result = subprocess.run(["sh", "-n", "-c", inner], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for membership, expected_code in (("0::/system.slice/mad4b-probe-" + rid + ".service", 0),
+                                          ("0::/system.slice/unrelated.service", 1)):
+            import tempfile
+            from pathlib import Path
+            with tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / "membership"
+                fixture.write_text(membership + "\n")
+                local = inner.replace("/proc/self/cgroup", shlex.quote(str(fixture)))
+                result = subprocess.run(["sh", "-c", local], capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected_code)
+                if expected_code == 0:
+                    self.assertEqual(result.stdout, "MAD4B_SYSTEMD_READY_V1 " + rid + "\n")

@@ -5,6 +5,7 @@ import ipaddress
 import math
 import os
 import shlex
+import re
 import time
 
 from remote_transport import scope_for, assert_scope, ssh
@@ -173,3 +174,59 @@ async def observe_root_containment(execute, key_name="", request_id=""):
                 ("systemd", observed["systemd_run_available"] and observed["systemctl_available"]
                  and observed["systemd_manager_query_succeeded"])) if available],
             "active_backend": "legacy_process_group"}
+
+
+def systemd_readiness_command(request_id):
+    """Fixed transient unit; stable name is bound to the durable request."""
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        raise ValueError("invalid_request_id")
+    unit = "mad4b-probe-" + request_id + ".service"
+    # The inner process must actually see its own cgroup v2 unit membership.
+    # No user commands, arbitrary unit names, or filesystem writes are accepted.
+    script = (
+        'while IFS= read -r line; do '
+        'case "$line" in 0::*/' + unit + ') '
+        'printf "%s\\n" ' + shlex.quote("MAD4B_SYSTEMD_READY_V1 " + request_id) + '; exit 0;; '
+        'esac; done < /proc/self/cgroup; exit 1'
+    )
+    return (
+        "systemd-run --quiet --wait --pipe --collect "
+        "--unit=" + unit + " --property=Type=exec "
+        "--property=RuntimeMaxSec=10s --property=TimeoutStopSec=3s "
+        "--property=KillMode=control-group -- /bin/sh -c " + shlex.quote(script)
+    )
+
+
+async def prove_root_systemd_readiness(execute, key_name, request_id):
+    """Explicit bounded infrastructure probe, not an application operation."""
+    base = {"contract": "registry.systemd-readiness-proof.v1", "backend": "systemd",
+            "state": "UNCONFIRMED", "request_id": request_id,
+            "unit_membership_verified": False, "backend_activated": False,
+            "remote_process_tree_verified": False,
+            "automatic_retry": False}
+    try:
+        command = systemd_readiness_command(request_id)
+    except ValueError:
+        return {**base, "error": "invalid_request_id", "probe_submission_attempted": False}
+    try:
+        result = await execute(command, key_name, 25, request_id)
+    except (OSError, ValueError, TimeoutError):
+        return {**base, "reason": "probe_outcome_unconfirmed", "probe_submission_attempted": True}
+    base["probe_submission_attempted"] = True
+    for field in ("job_id", "selection_required", "choices"):
+        if field in result:
+            base[field] = result[field]
+    evidence = result.get("execution_evidence") or {}
+    if (result.get("request_id") != request_id
+            or result.get("state") != "completed"
+            or type(result.get("exit_code")) is not int or result["exit_code"] != 0
+            or result.get("output_state") != "available"
+            or result.get("stdout_truncated") is not False
+            or evidence.get("execution_state") != "COMPLETED"
+            or evidence.get("receipt_state") != "AVAILABLE"):
+        return {**base, "reason": "probe_outcome_unconfirmed"}
+    expected = "MAD4B_SYSTEMD_READY_V1 " + request_id + "\n"
+    if result.get("stdout") != expected:
+        return {**base, "reason": "unit_membership_unconfirmed"}
+    return {**base, "state": "PROBE_VERIFIED", "unit_membership_verified": True,
+            "runtime_limit_requested_seconds": 10, "kill_mode_requested": "control-group"}
