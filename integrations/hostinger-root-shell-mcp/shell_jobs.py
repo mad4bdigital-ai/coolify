@@ -743,31 +743,102 @@ def _parse_systemd_state(stdout, job_id):
         return {"state": "UNCONFIRMED"}
 
 
+_LEGACY_PROCESS_STATES = {
+    "PROCESS_MARKER_NOT_OBSERVED", "PROCESS_MARKER_INVALID",
+    "TRACKED_LEADER_OBSERVED", "PROCESS_GROUP_OR_SESSION_OBSERVED",
+    "TRACKED_GROUP_AND_SESSION_NOT_OBSERVED", "UNCONFIRMED",
+}
+
+
+def _legacy_process_state_argv(argv, job_id, *, private_home=False):
+    """Observe the original job marker, leader and process group/session.
+
+    A historical marker has no remote boot ID. Absence, PID reuse or an
+    empty observed group must not be promoted into whole-tree termination.
+    No signals, original command, or remote filesystem writes are used.
+    """
+    _path(job_id)
+    if private_home:
+        prefix = _private_marker_setup()
+    else:
+        prefix = (
+            'base=/tmp/mad4b-shell-jobs; '
+            'test -d "$base" && test ! -L "$base" && test -O "$base" '
+            '&& test "$(stat -c %a "$base")" = 700 || exit 7; '
+        )
+    script = (
+        "set -eu; " + prefix
+        + 'root="$base/' + job_id + '"; '
+        'report() { printf "%s\\n" "$1"; exit 0; }; '
+        'if [ ! -e "$root" ] && [ ! -L "$root" ]; then report PROCESS_MARKER_NOT_OBSERVED; fi; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || report PROCESS_MARKER_INVALID; '
+        'f="$root/process"; '
+        'if [ ! -e "$f" ] && [ ! -L "$f" ]; then report PROCESS_MARKER_NOT_OBSERVED; fi; '
+        'test -f "$f" && test ! -L "$f" && test -O "$f" '
+        '&& test "$(stat -c %a "$f")" = 600 || report PROCESS_MARKER_INVALID; '
+        'read -r pid expected extra < "$f" || report PROCESS_MARKER_INVALID; '
+        '[[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 && "$expected" =~ ^[0-9]+$ && -z "$extra" ]] '
+        '|| report PROCESS_MARKER_INVALID; '
+        'if IFS= read -r line < "/proc/$pid/stat" 2>/dev/null; then '
+        'read -ra fields <<< "\u0024{line##*) }"; '
+        'if [[ "\u0024{fields[19]:-}" = "$expected" && "\u0024{fields[2]:-}" = "$pid" '
+        '&& "\u0024{fields[3]:-}" = "$pid" ]]; then report TRACKED_LEADER_OBSERVED; fi; fi; '
+        'groups=$(ps -eo pgid=,sid=) || exit 7; '
+        'count=$(printf "%s\\n" "$groups" | awk -v p="$pid" '
+        "'$1==p || $2==p {n++} END {print n+0}') || exit 7; "
+        'if [[ "$count" =~ ^[0-9]+$ ]]; then '
+        'if [ "$count" -gt 0 ]; then report PROCESS_GROUP_OR_SESSION_OBSERVED; '
+        'else report TRACKED_GROUP_AND_SESSION_NOT_OBSERVED; fi; fi; exit 7'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _parse_legacy_process_state(stdout):
+    if not isinstance(stdout, bytes) or len(stdout) > 128:
+        return {"state": "UNCONFIRMED"}
+    try:
+        state = stdout.decode("ascii").removesuffix("\n")
+    except UnicodeError:
+        return {"state": "UNCONFIRMED"}
+    return {"state": state if state in _LEGACY_PROCESS_STATES else "UNCONFIRMED"}
+
+
 def observe_remote_job(job_id):
-    """Explicit readback using the persisted authorized transport, not redispatch."""
+    """Read only remote containment state; never execute or cancel the job."""
     directory = _path(job_id)
     metadata = json.loads((directory / "status.json").read_text())
     payload = json.loads((directory / "input.json").read_text())
+    backend = metadata.get("containment_backend", "legacy_process_group")
     base = {"contract": "registry.remote-job-observation.v1", "job_id": job_id,
-            "backend": "systemd", "automatic_retry": False,
+            "backend": backend, "automatic_retry": False,
             "remote_process_tree_verified": False, "execution_receipt_verified": False}
-    if (metadata.get("job_id") != job_id
-            or metadata.get("containment_backend") != "systemd"
-            or payload.get("containment_backend") != "systemd"
-            or not isinstance(payload.get("argv"), list)
-            or len(payload["argv"]) < 3 or payload["argv"][0] != "ssh"
-            or not all(isinstance(arg, str) for arg in payload["argv"])
-            or not payload["argv"][-2].startswith("root@")):
+    argv = payload.get("argv")
+    if (metadata.get("job_id", job_id) != job_id
+            or backend not in ("systemd", "legacy_process_group")
+            or payload.get("containment_backend", "legacy_process_group") != backend
+            or not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh"
+            or not all(isinstance(arg, str) for arg in argv)
+            or not argv[-2].startswith("root@")):
         return {**base, "state": "UNCONFIRMED", "reason": "unsupported_or_conflicting_job_identity"}
+    if backend == "systemd":
+        if metadata.get("job_id") != job_id:
+            return {**base, "state": "UNCONFIRMED", "reason": "unsupported_or_conflicting_job_identity"}
+        command = _systemd_state_argv(argv, job_id)
+        parse = lambda raw: _parse_systemd_state(raw, job_id)
+    else:
+        # A legacy SSH wrapper must be associated with this exact job ID.
+        # Missing/ambiguous marker ownership is not evidence of termination.
+        if job_id not in argv[-1] or "setsid timeout -k 5 " not in argv[-1]:
+            return {**base, "state": "UNCONFIRMED", "reason": "legacy_wrapper_identity_unconfirmed"}
+        command = _legacy_process_state_argv(argv, job_id, private_home=payload.get("private_home") is True)
+        parse = _parse_legacy_process_state
     try:
-        remote = subprocess.run(_systemd_state_argv(payload["argv"], job_id),
-                                capture_output=True, timeout=15)
-        observed = (_parse_systemd_state(remote.stdout, job_id) if remote.returncode == 0
-                    else {"state": "UNCONFIRMED"})
+        remote = subprocess.run(command, capture_output=True, timeout=15)
+        observed = parse(remote.stdout) if remote.returncode == 0 else {"state": "UNCONFIRMED"}
     except (OSError, subprocess.TimeoutExpired):
         observed = {"state": "UNCONFIRMED"}
     result = {**base, **observed, "observed_at": datetime.now(timezone.utc).isoformat()}
-    # A separate observation never replaces a worker's execution receipt.
     _write(directory / "remote-state-observation.json", result)
     return result
 
@@ -2131,6 +2202,7 @@ def _historical_evidence_rows():
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
                      "tracked_process_observation": tracking,
+                     "latest_remote_state": (data.get("latest_remote_state_observation") or {}).get("state", "UNOBSERVED"),
                      "remote_process_tree_verified": False,
                      "next_evidence_route": route, "automatic_retry": False})
     # Reuse validated Adaptive Workflow intents, without exposing commands,
@@ -2320,19 +2392,21 @@ def status(job_id, *, include_logs=True):
             pass
         except (OSError, ValueError, TypeError):
             record_issues.append("RECOVERY_MARKER_UNREADABLE")
-    if data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data):
-        try:
-            observed = json.loads((directory / "remote-state-observation.json").read_text())
-            if (isinstance(observed, dict) and observed.get("job_id") == job_id
-                    and observed.get("contract") == "registry.remote-job-observation.v1"
-                    and observed.get("backend") == "systemd"
-                    and observed.get("state") in ("UNCONFIRMED", "UNIT_NOT_OBSERVED",
-                                                 "UNIT_ACTIVITY_OBSERVED", "UNIT_TERMINAL_STATE_OBSERVED")
-                    and observed.get("execution_receipt_verified") is False
-                    and observed.get("remote_process_tree_verified") is False):
-                data["latest_remote_state_observation"] = observed
-        except (OSError, ValueError, AttributeError):
-            pass
+    try:
+        observed = json.loads((directory / "remote-state-observation.json").read_text())
+        backend = data.get("containment_backend", "legacy_process_group")
+        allowed = ({"UNCONFIRMED", "UNIT_NOT_OBSERVED", "UNIT_ACTIVITY_OBSERVED",
+                    "UNIT_TERMINAL_STATE_OBSERVED"} if backend == "systemd" else _LEGACY_PROCESS_STATES)
+        if (isinstance(observed, dict) and observed.get("job_id") == job_id
+                and observed.get("contract") == "registry.remote-job-observation.v1"
+                and backend in ("systemd", "legacy_process_group")
+                and observed.get("backend") == backend
+                and observed.get("state") in allowed
+                and observed.get("execution_receipt_verified") is False
+                and observed.get("remote_process_tree_verified") is False):
+            data["latest_remote_state_observation"] = observed
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
     if include_logs:
         for stream in ("stdout", "stderr"):
             path = directory / (stream + ".log")

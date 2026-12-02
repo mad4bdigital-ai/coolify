@@ -637,10 +637,10 @@ async def get_shell_remote_receipt(job_id: str) -> dict:
 
 @server.tool()
 async def observe_shell_remote_state(job_id: str) -> dict:
-    """Read systemd job state over its existing persisted SSH connection.
+    """Read systemd or legacy process-group state via the persisted SSH connection.
 
     Explicit read-only observation, not execution, cancellation or a final
-    receipt. Missing units cannot establish completion after disconnection.
+    receipt. Missing units, markers or groups do not prove tree termination.
     """
     from shell_jobs import observe_remote_job
     try:

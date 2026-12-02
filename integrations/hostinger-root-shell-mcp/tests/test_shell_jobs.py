@@ -305,6 +305,36 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(status["state"], "completed")
             self.assertEqual(status["latest_remote_state_observation"], got)
 
+    def test_legacy_remote_observation_never_signals_or_replays(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running"})
+            shell_jobs._write(job / "input.json", {"argv": ["ssh", "root@example.invalid",
+                shell_jobs._remote_wrapper("original private fixture", job.name, 30)], "timeout": 30})
+            for state in ("TRACKED_LEADER_OBSERVED", "PROCESS_GROUP_OR_SESSION_OBSERVED",
+                          "TRACKED_GROUP_AND_SESSION_NOT_OBSERVED", "PROCESS_MARKER_NOT_OBSERVED"):
+                with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {
+                    "returncode": 0, "stdout": (state + "\n").encode()})()) as remote:
+                    got = shell_jobs.observe_remote_job(job.name)
+                self.assertEqual(got["state"], state)
+                self.assertFalse(got["remote_process_tree_verified"])
+                self.assertFalse(got["execution_receipt_verified"])
+                command = remote.call_args.args[0][-1]
+                self.assertIn("ps -eo pgid=,sid=", command)
+                self.assertNotIn("original private fixture", command)
+                self.assertNotIn("kill -", command)
+                self.assertEqual(shell_jobs.status(job.name)["latest_remote_state_observation"], got)
+                self.assertFalse((job / "result.json").exists())
+            shell_jobs._write(job / "input.json", {"argv": ["ssh", "root@example.invalid", "unknown"]})
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                self.assertEqual(shell_jobs.observe_remote_job(job.name)["state"], "UNCONFIRMED")
+                remote.assert_not_called()
+
+    def test_legacy_remote_state_parser_rejects_ambiguous_output(self):
+        for raw in (b"TRACKED_LEADER_OBSERVED\nextra\n", b"COMPLETED\n", b"\xff", b"x"*129):
+            self.assertEqual(shell_jobs._parse_legacy_process_state(raw)["state"], "UNCONFIRMED")
+
     def test_remote_unit_observation_distinguishes_absence_and_identity_mismatch(self):
         rid = "a"*32
         unit = "mad4b-job-" + rid + ".service"
