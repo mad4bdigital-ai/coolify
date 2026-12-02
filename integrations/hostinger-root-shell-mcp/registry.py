@@ -206,4 +206,3 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
         presented.append(public)
     return {"configured": data["configured"], "count": len(presented),
             "targets": presented, "secrets_included": False}
-
