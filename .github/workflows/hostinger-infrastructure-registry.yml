@@ -4,6 +4,7 @@ on:
     branches:
       - feat/dynamic-infrastructure-registry
       - feat/registry-ssh-scoped-transport-20261031
+      - feat/registry-execution-evidence-recovery-20261202
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
