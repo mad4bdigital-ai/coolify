@@ -313,6 +313,78 @@ class DurableJobTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shell_jobs.read_remote_output_page(job.name, stream="../receipt")
 
+    def test_reconcile_remote_receipt_recovers_exit_without_promoting_local_output(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for index, code in enumerate((0, 9, 255)):
+                job = Path(tmp) / format(index + 1, "032x")
+                job.mkdir()
+                identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+                shell_jobs._write(job / "input.json", identity)
+                shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
+                remote = {"contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                          "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                          "invocation_id": "1"*32, "remote_command_exit_code": code,
+                          "application_effect_verified": False, "remote_process_tree_verified": False,
+                          "automatic_retry": False}
+                shell_jobs._write(job / "remote-receipt.json", remote)
+                with patch.object(shell_jobs.subprocess, "run") as ssh:
+                    got = shell_jobs.status(job.name, include_logs=False)
+                ssh.assert_not_called()
+                evidence = got["execution_evidence"]
+                self.assertEqual(got["exit_code"], 255)
+                self.assertEqual(evidence["local_execution_state"], "UNKNOWN")
+                self.assertEqual(evidence["execution_state"], "COMPLETED" if code == 0 else "FAILED_REPORTED")
+                self.assertEqual(evidence["receipt_state"], "AVAILABLE")
+                self.assertEqual(evidence["remote_command_exit_code"], code)
+                self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+                self.assertFalse(evidence["automatic_retry"])
+                self.assertFalse(evidence["local_streams_drained"])
+                self.assertNotIn("complete_streams", evidence)
+
+    def test_reconcile_remote_conflicts_and_missing_evidence_remain_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", identity)
+            shell_jobs._publish_result(job, {"state": "failed", "exit_code": 9})
+            self.assertEqual(shell_jobs.status(job.name)["execution_evidence"]["execution_state"], "UNKNOWN")
+            remote = {"contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                      "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                      "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                      "application_effect_verified": False, "remote_process_tree_verified": False,
+                      "automatic_retry": False}
+            shell_jobs._write(job / "remote-receipt.json", remote)
+            evidence = shell_jobs.status(job.name)["execution_evidence"]
+            self.assertEqual(evidence["execution_state"], "UNKNOWN")
+            self.assertEqual(evidence["failure_observation"], "LOCAL_REMOTE_RECEIPT_CONFLICT")
+            shell_jobs._write(job / "remote-receipt.json", {**remote, "command_sha256": "f"*64})
+            evidence = shell_jobs.status(job.name)["execution_evidence"]
+            self.assertEqual(evidence["remote_receipt_state"], "INVALID")
+            self.assertEqual(evidence["execution_state"], "UNKNOWN")
+
+    def test_reconcile_remote_receipt_without_local_terminal_record(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", identity)
+            shell_jobs._write(job / "remote-recovery-required.json", {"job_id": job.name})
+            shell_jobs._write(job / "remote-receipt.json", {
+                "contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                "application_effect_verified": False, "remote_process_tree_verified": False,
+                "automatic_retry": False})
+            evidence = shell_jobs.status(job.name)["execution_evidence"]
+            self.assertEqual(evidence["local_receipt_state"], "MISSING")
+            self.assertEqual(evidence["execution_state"], "COMPLETED")
+            self.assertEqual(shell_jobs.summarize_execution_observations([evidence])["execution_state_counts"]["COMPLETED"], 1)
+            self.assertFalse((job / "result.json").exists())
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

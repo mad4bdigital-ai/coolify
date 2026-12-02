@@ -314,7 +314,9 @@ def _prune():
                 continue
             # Complete inventory artifacts are not disposable log history.
             kind = metadata.get("job_kind")
-            if kind == "inventory":
+            if kind == "inventory" or metadata.get("containment_backend") == "systemd":
+                # Remote readback still needs the persisted SSH intent.
+                # Do not prune until remote retention is coordinated.
                 continue
             if kind == "native":
                 # Native success has an effect receipt, not a process exit.
@@ -1314,6 +1316,80 @@ def _worker_identity(pid):
     }, fields[0]
 
 
+def _reconcile_remote_execution(directory, data, evidence, issues):
+    """Project retained evidence without changing either receipt or dispatching SSH."""
+    if data.get("containment_backend") != "systemd":
+        return evidence
+    digest = data.get("remote_intent_sha256")
+    if not digest:
+        return evidence  # historical adapter without remote receipt contract
+    original = evidence["execution_state"]
+    merged = {**evidence, "local_execution_state": original,
+              "local_receipt_state": evidence["receipt_state"],
+              "remote_receipt_state": "MISSING"}
+
+    def uncertain(reason):
+        merged.update(execution_state="UNKNOWN", failure_observation=reason)
+        merged.pop("complete_streams", None)
+        return merged
+
+    try:
+        remote = json.loads((directory / "remote-receipt.json").read_text())
+    except FileNotFoundError:
+        # A nonzero systemd client exit can describe unit admission,
+        # transport, or a child exit. Do not infer which from that number.
+        if original == "FAILED_REPORTED" and data.get("failure_stage") != "worker_spawn":
+            return uncertain("REMOTE_COMMAND_RECEIPT_REQUIRED")
+        return merged
+    except (OSError, ValueError):
+        merged["remote_receipt_state"] = "INVALID"
+        return uncertain("REMOTE_RECEIPT_INTEGRITY")
+    try:
+        payload = json.loads((directory / "input.json").read_text())
+        invocation = remote.get("invocation_id", "")
+        code = remote.get("remote_command_exit_code")
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+                or payload.get("containment_backend") != "systemd"
+                or payload.get("remote_intent_sha256") != digest
+                or remote.get("contract") != "registry.remote-command-receipt.v1"
+                or remote.get("job_id") != directory.name or data.get("job_id") != directory.name
+                or remote.get("state") != "REMOTE_EXIT_RECORDED"
+                or remote.get("command_sha256") != digest
+                or not isinstance(invocation, str) or len(invocation) != 32
+                or invocation == "0"*32 or any(ch not in "0123456789abcdef" for ch in invocation)
+                or type(code) is not int or not 0 <= code <= 255
+                or remote.get("application_effect_verified") is not False
+                or remote.get("remote_process_tree_verified") is not False
+                or remote.get("automatic_retry") is not False):
+            raise ValueError("invalid_remote_receipt")
+        observed = data.get("latest_remote_state_observation") or {}
+        if observed.get("invocation_id") and observed["invocation_id"] != invocation:
+            raise ValueError("remote_invocation_conflict")
+    except (OSError, ValueError, TypeError, AttributeError):
+        merged["remote_receipt_state"] = "INVALID"
+        return uncertain("REMOTE_RECEIPT_INTEGRITY")
+    merged.update(remote_receipt_state="AVAILABLE", remote_command_exit_code=code,
+                  remote_invocation_id=invocation)
+    if evidence["receipt_state"] == "INVALID" or "JOB_ID_MISMATCH" in issues:
+        return uncertain("RECORD_INTEGRITY")
+    if (original == "CANCELLATION_REPORTED"
+            or data.get("failure_stage") == "worker_spawn"
+            or (original == "COMPLETED" and code != 0)
+            or (original == "FAILED_REPORTED" and data.get("exit_code") != code)):
+        return uncertain("LOCAL_REMOTE_RECEIPT_CONFLICT")
+    # Local pipes may contain only partial output after a disconnect.
+    # Do not promote their digest into a complete remote command stream.
+    if original != "COMPLETED":
+        merged.pop("complete_streams", None)
+        merged["local_streams_drained"] = False
+    merged.update(execution_state="COMPLETED" if code == 0 else "FAILED_REPORTED",
+                  receipt_state="AVAILABLE", failure_observation="NONE" if code == 0 else "PROCESS_FAILURE_REPORTED",
+                  scope="reconciled_local_and_remote_observations",
+                  application_effect_state="UNKNOWN", automatic_retry=False)
+    return merged
+
+
 def status(job_id, *, include_logs=True):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
@@ -1383,7 +1459,8 @@ def status(job_id, *, include_logs=True):
     issues = list(dict.fromkeys(data["diagnostics"]["issues"] + record_issues))
     data["diagnostics"]["issues"] = issues
     data["diagnostics"]["evidence_gap_count"] = len(issues)
-    data["execution_evidence"] = project_execution_evidence(data, receipt_present, issues)
+    local_evidence = project_execution_evidence(data, receipt_present, issues)
+    data["execution_evidence"] = _reconcile_remote_execution(directory, data, local_evidence, issues)
     # Legacy outcome consumers must not see a confirmed process exit when
     # the evidence projection identifies invalid or conflicting records.
     outcome_data = data
@@ -1391,6 +1468,10 @@ def status(job_id, *, include_logs=True):
             or "JOB_ID_MISMATCH" in issues):
         outcome_data = {"state": "recovery_required"}
     data["outcome"] = classify_job_outcome(outcome_data)
+    if data["execution_evidence"].get("remote_receipt_state") is not None:
+        # Legacy outcome describes local execution only. Consumers use the
+        # reconciled evidence for dependency decisions.
+        data["outcome"]["scope"] = "local_receipt_only"
     data["worker_source_comparison"] = _source_observation_state(
         data.get("worker_source_observation"), _worker_source_observation())
     # Native input may contain row values and business keys. Only expose the
