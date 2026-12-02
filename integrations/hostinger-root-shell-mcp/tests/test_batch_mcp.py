@@ -148,3 +148,46 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["batch_id"], "a" * 32)
         prepare.assert_not_awaited()
         self.assertEqual([job["inventory"] for job in start.call_args.args[1]], items)
+
+    async def test_catalog_and_timeout_policy_are_dynamic(self):
+        import remote_transport
+        from unittest.mock import patch
+        policy = {"default": 60, "families": {"inventory": 900}, "operations": {"query_inventory": 1200}}
+        with patch("registry.load_registry", return_value={"bulk_readback_timeouts": policy}):
+            catalog = handler("get_readback_operation_catalog")()
+        values = {op["operation"]: op["default_timeout_seconds"] for op in catalog["operations"]}
+        self.assertEqual(set(values), set(remote_transport.READBACK_OPERATION_REGISTRY))
+        self.assertEqual(values["site_root"], 60)
+        self.assertEqual(values["listing_inventory"], 900)
+        self.assertEqual(values["query_inventory"], 1200)
+
+    async def test_timeout_precedence_and_rejected_item(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        base = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory"}
+        items = [base, {**base, "timeout_seconds": 180}, {**base, "timeout_seconds": 0}]
+        with patch("registry.load_registry", return_value={"bulk_readback_timeouts": {"default": 90}}), patch.object(
+                shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            result = await handler("start_readback_batch")("a" * 32, items, default_timeout_seconds=120)
+        self.assertEqual(result["batch_id"], "a" * 32)
+        jobs = start.call_args.args[1]
+        self.assertEqual([job.get("timeout_seconds") for job in jobs], [120, 180, None])
+        self.assertEqual(jobs[2], {"rejection": "invalid_readback_timeout"})
+        self.assertNotIn("timeout_seconds", jobs[1]["inventory"])
+        self.assertEqual(start.call_args.kwargs["request_identity"]["default_timeout_seconds"], 120)
+
+    async def test_configuration_cannot_register_arbitrary_operations(self):
+        with patch("registry.load_registry", return_value={
+                "bulk_readback_timeouts": {"operations": {"arbitrary_shell": 300}}}):
+            self.assertEqual(handler("get_readback_operation_catalog")(),
+                             {"error": "invalid_readback_timeout_policy"})
+
+    async def test_replay_preserves_original_timeout_policy(self):
+        import remote_transport
+        expected = {"batch_id": "a" * 32}
+        with patch.object(shell_jobs, "replay_batch", return_value=expected), patch.object(
+                remote_transport, "readback_timeout_policy") as policy:
+            actual = await handler("start_readback_batch")("a" * 32, [{"operation": "site_root"}])
+        self.assertEqual(actual, expected)
+        policy.assert_not_called()

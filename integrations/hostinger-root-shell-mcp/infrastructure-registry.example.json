@@ -39,5 +39,13 @@
       "username": "u783534439",
       "enabled": true
     }
-  ]
+  ],
+  "bulk_readback_timeouts": {
+    "families": {
+      "simple": 25,
+      "wpcli": 25,
+      "inventory": 3600
+    },
+    "operations": {}
+  }
 }

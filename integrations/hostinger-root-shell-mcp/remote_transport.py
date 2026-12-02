@@ -223,9 +223,82 @@ def _simple_readback_command(scope, root, operation, filename):
     raise ValueError("operation_not_allowed")
 
 
-SIMPLE_READBACK_OPERATIONS = frozenset(("site_root", "wp_cli_version", "file_sha256"))
-WPCLI_READBACK_OPERATIONS = frozenset(("core_version", "template_meta_sha256"))
+# The registered native implementations define capabilities, not caller input.
+# Configuration tunes timing; it cannot register a shell command or grant scope.
+READBACK_OPERATION_REGISTRY = {
+    "site_root": {"family": "simple", "parameters": ()},
+    "wp_cli_version": {"family": "simple", "parameters": ()},
+    "file_sha256": {"family": "simple", "parameters": ("filename",)},
+    "core_version": {"family": "wpcli", "parameters": ()},
+    "template_meta_sha256": {"family": "wpcli", "parameters": ("post_id",)},
+    "query_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "queries"},
+    "listing_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "listings"},
+    "filter_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "filters"},
+    "elementor_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "elementor"},
+}
+SIMPLE_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
+                                      if spec["family"] == "simple")
+WPCLI_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
+                                     if spec["family"] == "wpcli")
 DURABLE_READBACK_OPERATIONS = SIMPLE_READBACK_OPERATIONS | WPCLI_READBACK_OPERATIONS
+INVENTORY_OPERATIONS = {name: spec["kind"] for name, spec in READBACK_OPERATION_REGISTRY.items()
+                        if spec["family"] == "inventory"}
+
+
+def readback_operation_spec(operation):
+    spec = READBACK_OPERATION_REGISTRY.get(operation)
+    if spec is None:
+        raise ValueError("operation_not_allowed")
+    return spec
+
+
+def validate_readback_timeout(value):
+    # Match the current durable worker's supported timeout range, without
+    # silently clamping an explicitly requested or configured value.
+    if type(value) is not int or not 1 <= value <= 86400:
+        raise ValueError("invalid_readback_timeout")
+    return value
+
+
+def readback_timeout_policy():
+    from registry import load_registry
+    policy = load_registry().get("bulk_readback_timeouts", {})
+    if not isinstance(policy, dict) or set(policy) - {"default", "families", "operations"}:
+        raise ValueError("invalid_readback_timeout_policy")
+    if "default" in policy:
+        validate_readback_timeout(policy["default"])
+    families = {spec["family"] for spec in READBACK_OPERATION_REGISTRY.values()}
+    for field, allowed in (("families", families), ("operations", READBACK_OPERATION_REGISTRY)):
+        values = policy.get(field, {})
+        if not isinstance(values, dict) or set(values) - set(allowed):
+            raise ValueError("invalid_readback_timeout_policy")
+        for value in values.values():
+            validate_readback_timeout(value)
+    return policy
+
+
+def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None):
+    family = readback_operation_spec(operation)["family"]
+    fallback = 3600 if family == "inventory" else REMOTE_SECONDS
+    value = policy.get("operations", {}).get(operation,
+            policy.get("families", {}).get(family, policy.get("default", fallback)))
+    if batch_default is not None:
+        value = batch_default
+    if requested is not None:
+        value = requested
+    return validate_readback_timeout(value)
+
+
+def list_readback_operations():
+    policy = readback_timeout_policy()
+    return {"contract": "registry.bulk-readback-operation-catalog.v1",
+            "operations": [{"operation": name, "family": spec["family"],
+                            "parameters": list(spec["parameters"]),
+                            "scope": "readback" if spec["family"] == "simple" else "managed",
+                            "default_timeout_seconds": resolve_readback_timeout(name, policy)}
+                           for name, spec in sorted(READBACK_OPERATION_REGISTRY.items())],
+            "timeout_range_seconds": {"min": 1, "max": 86400},
+            "mutation_performed": False}
 
 
 def _validate_wpcli_readback(operation, post_id):
@@ -511,10 +584,6 @@ echo wp_json_encode(array(
 ), JSON_UNESCAPED_UNICODE);
 
 """
-
-
-INVENTORY_OPERATIONS = {"query_inventory": "queries", "listing_inventory": "listings",
-                        "filter_inventory": "filters", "elementor_inventory": "elementor"}
 
 
 def validate_inventory_operation(operation, post_id):

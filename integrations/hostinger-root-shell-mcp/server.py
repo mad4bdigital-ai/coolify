@@ -326,52 +326,73 @@ def cancel_shell_job(job_id: str) -> dict:
 
 
 @server.tool()
-async def start_readback_batch(batch_id: str, operations: list[dict[str, str | int]], page_size: int = 100) -> dict:
-    """Submit existing scoped readbacks: site_root, wp_cli_version, file_sha256,
-    core_version, template_meta_sha256 and the four WordPress inventory operations.
+async def start_readback_batch(batch_id: str, operations: list[dict[str, str | int]],
+                               page_size: int = 100, default_timeout_seconds: int | None = None) -> dict:
+    """Submit registered scoped readbacks. Discover capabilities with get_readback_operation_catalog.
 
-    Each item has target_id, scope_id, operation, and optional filename or integer post_id.
+    Each item has target_id, scope_id, operation, registered parameters and optional timeout_seconds.
+    An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
     from shell_jobs import replay_batch, start_batch
-    from remote_transport import (DURABLE_READBACK_OPERATIONS, INVENTORY_OPERATIONS,
+    from remote_transport import (readback_operation_spec, readback_timeout_policy,
+                                  resolve_readback_timeout, validate_readback_timeout,
                                   prepare_durable_readback, validate_inventory_operation)
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
     if not isinstance(operations, list) or not operations:
         return {"error": "empty_or_invalid_batch"}
     if any(not isinstance(item, dict) or not all(isinstance(k, str) and
-                                               (type(v) is str or (k == "post_id" and type(v) is int))
+                                               (type(v) is str or (k in ("post_id", "timeout_seconds") and type(v) is int))
                                                for k, v in item.items()) for item in operations):
         return {"error": "invalid_batch_shape"}
     identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
+    if default_timeout_seconds is not None:
+        try:
+            validate_readback_timeout(default_timeout_seconds)
+        except ValueError:
+            return {"error": "invalid_readback_timeout"}
+        identity["default_timeout_seconds"] = default_timeout_seconds
     try:
         existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
         if existing is not None:
             return existing
+        try:
+            policy = readback_timeout_policy()
+        except (OSError, ValueError):
+            return {"error": "invalid_readback_timeout_policy"}
         jobs = []
         required = {"target_id", "scope_id", "operation"}
         for item in operations:
-            if not required <= set(item) <= required | {"filename", "post_id"}:
+            if not required <= set(item):
                 jobs.append({"rejection": "invalid_readback_item"})
                 continue
-            if item["operation"] not in DURABLE_READBACK_OPERATIONS and item["operation"] not in INVENTORY_OPERATIONS:
+            try:
+                spec = readback_operation_spec(item["operation"])
+            except ValueError:
                 jobs.append({"rejection": "operation_not_allowed"})
                 continue
+            if set(item) - required - set(spec["parameters"]) - {"timeout_seconds"}:
+                jobs.append({"rejection": "invalid_readback_item"})
+                continue
             try:
-                if item["operation"] in INVENTORY_OPERATIONS:
-                    if "filename" in item:
-                        raise ValueError("unexpected_filename")
-                    request = {"post_id": 0, **item}
+                timeout = resolve_readback_timeout(item["operation"], policy,
+                    requested=item.get("timeout_seconds"), batch_default=default_timeout_seconds)
+            except ValueError:
+                jobs.append({"rejection": "invalid_readback_timeout"})
+                continue
+            request = {key: value for key, value in item.items() if key != "timeout_seconds"}
+            try:
+                if spec["family"] == "inventory":
+                    request = {"post_id": 0, **request}
                     validate_inventory_operation(request["operation"], request["post_id"])
-                    # The existing managed scope and SSH checks run inside the
-                    # canonical inventory reader at execution, not just admission.
+                    # Canonical managed scope validation runs at execution.
                     if not request["target_id"] or not request["scope_id"]:
                         raise ValueError("invalid_inventory_job")
-                    jobs.append({"inventory": request, "timeout_seconds": 3600,
-                                 "key_name": request["target_id"]})
+                    job = {"inventory": request, "key_name": request["target_id"]}
                 else:
-                    jobs.append(await prepare_durable_readback(**item))
+                    job = await prepare_durable_readback(**request)
+                jobs.append({**job, "timeout_seconds": timeout})
             except (OSError, ValueError, KeyError, IndexError):
                 jobs.append({"rejection": "readback_preflight_denied"})
         return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity, page_limit=page_size)
@@ -379,6 +400,16 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
         return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
     except OSError:
         return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+def get_readback_operation_catalog() -> dict:
+    """Discover registered native bulk readbacks and effective default timeouts."""
+    from remote_transport import list_readback_operations
+    try:
+        return list_readback_operations()
+    except (OSError, ValueError):
+        return {"error": "invalid_readback_timeout_policy"}
 
 
 @server.tool()

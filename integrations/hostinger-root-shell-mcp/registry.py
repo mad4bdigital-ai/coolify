@@ -183,7 +183,11 @@ def load_registry() -> dict:
             "staging_sql_artifact_job": validate_sql_artifact_job(item.get("staging_sql_artifact_job")) if kind == "ssh" else None,
             "staging_sql_artifact_scope": validate_sql_artifact_scope(item.get("staging_sql_artifact_scope")) if kind == "ssh" else None,
         })
-    return {"targets": targets, "configured": True}
+    result = {"targets": targets, "configured": True}
+    # Optional operator-owned timing metadata; existing registries remain valid.
+    if "bulk_readback_timeouts" in data:
+        result["bulk_readback_timeouts"] = data["bulk_readback_timeouts"]
+    return result
 
 def list_targets(environment: str = "", kind: str = "") -> dict:
     data = load_registry()
