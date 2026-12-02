@@ -166,3 +166,17 @@ Other processes or volumes sharing the same filesystem can still consume
 space. Unresolved jobs may hold budgets until their state is reconciled.
 Monitor the volume independently. No additional execution permissions
 are granted by these settings.
+
+## Retained job log pagination
+
+The existing get_shell_job interface still accepts just a job ID for the
+status and bounded output tail. Optionally select stdout or stderr with
+stream, a byte offset (initially zero), and limit (default 4096, bounded by
+SHELL_JOB_RESPONSE_BYTES). For consecutive pages pass the returned snapshot
+and next_offset. A null next_offset marks the end of that retained snapshot.
+The reader preserves UTF-8 boundaries between sequential pages and replaces
+invalid UTF-8 bytes. Live log publication may change the snapshot; the
+reader reports log_snapshot_changed rather than combining versions.
+Only the already-retained stream is readable; evicted bytes are unavailable.
+This is a read-only extension of the existing authenticated job status
+interface, not a new execution or arbitrary filesystem access capability.
