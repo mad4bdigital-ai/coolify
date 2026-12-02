@@ -56,6 +56,24 @@ def _retain_worker(worker):
         _worker_condition.notify()
 
 
+async def wait_owned_workers(grace_seconds):
+    """Best-effort shutdown drain of this process's own workers, never signal."""
+    if type(grace_seconds) is not int or grace_seconds < 0:
+        raise ValueError("invalid_worker_drain_grace")
+    deadline = time.monotonic() + grace_seconds
+    with _worker_condition:
+        initial = len(_owned_workers)
+    while True:
+        with _worker_condition:
+            remaining = len(_owned_workers)
+        delay = deadline - time.monotonic()
+        if not remaining or delay <= 0:
+            return {"initial_owned_workers": initial, "remaining_owned_workers": remaining,
+                    "grace_expired": bool(remaining), "remote_execution_verified": False,
+                    "automatic_retry": False}
+        await asyncio.sleep(min(.1, delay))
+
+
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
 def _resource_setting(name, default, minimum, maximum):
     """Operator-owned configuration; reject invalid values at service startup."""

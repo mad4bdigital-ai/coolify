@@ -8,10 +8,18 @@ import uuid
 
 
 class TransportDiagnostics:
-    def __init__(self, app):
+    def __init__(self, app, before_shutdown=None):
         self.app = app
+        self.before_shutdown = before_shutdown
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan" and self.before_shutdown is not None:
+            async def lifespan_receive():
+                message = await receive()
+                if message["type"] == "lifespan.shutdown":
+                    await self.before_shutdown()
+                return message
+            return await self.app(scope, lifespan_receive, send)
         if scope["type"] != "http" or scope.get("path") != "/mcp":
             return await self.app(scope, receive, send)
         trace = uuid.uuid4().hex

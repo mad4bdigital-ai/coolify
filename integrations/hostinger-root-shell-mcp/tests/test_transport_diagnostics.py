@@ -8,6 +8,23 @@ from transport_diagnostics import TransportDiagnostics
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lifespan_shutdown_drains_before_application_shutdown(self):
+        events = []
+        messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+        async def receive():
+            return next(messages)
+        async def send(message):
+            events.append(message["type"])
+        async def drain():
+            events.append("drain")
+        async def app(scope, receive, send):
+            self.assertEqual((await receive())["type"], "lifespan.startup")
+            await send({"type": "lifespan.startup.complete"})
+            self.assertEqual((await receive())["type"], "lifespan.shutdown")
+            await send({"type": "lifespan.shutdown.complete"})
+        await TransportDiagnostics(app, before_shutdown=drain)({"type": "lifespan"}, receive, send)
+        self.assertEqual(events, ["lifespan.startup.complete", "drain", "lifespan.shutdown.complete"])
+
     async def test_stream_and_trace_are_preserved(self):
         sent = []
         async def send(message):

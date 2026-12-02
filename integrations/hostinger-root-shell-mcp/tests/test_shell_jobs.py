@@ -11,6 +11,28 @@ import shell_jobs
 
 
 class DurableJobTests(unittest.TestCase):
+    def test_shutdown_worker_drain_observes_owned_workers_without_signals(self):
+        import asyncio
+        owned = {object()}
+        async def exercise():
+            async def settle():
+                await asyncio.sleep(.02)
+                with shell_jobs._worker_condition:
+                    owned.clear()
+            with patch.object(shell_jobs, "_owned_workers", owned):
+                expired = await shell_jobs.wait_owned_workers(0)
+                self.assertEqual(expired["remaining_owned_workers"], 1)
+                self.assertTrue(expired["grace_expired"])
+                task = asyncio.create_task(settle())
+                settled = await shell_jobs.wait_owned_workers(1)
+                await task
+                self.assertEqual(settled["initial_owned_workers"], 1)
+                self.assertEqual(settled["remaining_owned_workers"], 0)
+                self.assertFalse(settled["grace_expired"])
+                self.assertFalse(settled["remote_execution_verified"])
+                self.assertFalse(settled["automatic_retry"])
+        asyncio.run(exercise())
+
     def test_pipe_drain_deadline_does_not_publish_complete_receipt(self):
         import subprocess
         import signal

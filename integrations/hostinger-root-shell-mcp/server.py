@@ -52,9 +52,11 @@ KNOWN_HOSTS = "/run/secrets/hostinger_known_hosts"
 MAX_OUTPUT = 256 * 1024
 
 class RegistryFastMCP(FastMCP):
+    before_shutdown = None
+
     def streamable_http_app(self):
         app = super().streamable_http_app()
-        app.add_middleware(TransportDiagnostics)
+        app.add_middleware(TransportDiagnostics, before_shutdown=self.before_shutdown)
         return app
 
 
@@ -1152,7 +1154,7 @@ async def run_registry_service(transport="streamable-http"):
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
-    from shell_jobs import remote_retention_loop, receipt_recovery_loop, local_compaction_loop, _resource_setting
+    from shell_jobs import remote_retention_loop, receipt_recovery_loop, local_compaction_loop, _resource_setting, wait_owned_workers
     retention_interval = _resource_setting("SHELL_REMOTE_RETENTION_INTERVAL_SECONDS", 0, 0, 86400)
     retention_age = _resource_setting("SHELL_REMOTE_RETENTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     retention_streams = _resource_setting("SHELL_REMOTE_RETENTION_STREAMS_PER_TICK", 4, 1, 1000)
@@ -1160,6 +1162,7 @@ async def run_registry_service(transport="streamable-http"):
     recovery_reads = _resource_setting("SHELL_RECEIPT_RECOVERY_READS_PER_TICK", 4, 1, 1000)
     recovery_delay = _resource_setting("SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS", 60, 1, 86400)
     recovery_max_delay = _resource_setting("SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS", 3600, recovery_delay, 31536000)
+    drain_grace = _resource_setting("SHELL_SHUTDOWN_WORKER_GRACE_SECONDS", 5, 0, 300)
     compaction_interval = _resource_setting("SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS", 300, 0, 86400)
     compaction_age = _resource_setting("SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     compaction_streams = _resource_setting("SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK", 16, 1, 1000)
@@ -1171,6 +1174,24 @@ async def run_registry_service(transport="streamable-http"):
                 if recovery_interval else None)
     compaction = (asyncio.create_task(local_compaction_loop(compaction_interval, compaction_age, compaction_streams))
                   if compaction_interval else None)
+    running = [task for task in (coordinator, maintenance, recovery, compaction) if task is not None]
+
+    async def stop_background():
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+    async def before_http_shutdown():
+        # Uvicorn has stopped accepting HTTP connections before sending
+        # lifespan.shutdown. Stop service-owned scheduling and give owned
+        # workers a bounded opportunity to publish their existing receipts.
+        # A cancelled to_thread operation may still be finishing; this is
+        # advisory drainage, not a global admission or remote completion lock.
+        await stop_background()
+        observation = await wait_owned_workers(drain_grace)
+        logging.getLogger("uvicorn.error").info("registry_shutdown_drain %s", observation)
+
+    server.before_shutdown = before_http_shutdown
     try:
         if transport == "stdio":
             await server.run_stdio_async()
@@ -1179,10 +1200,8 @@ async def run_registry_service(transport="streamable-http"):
         else:
             raise ValueError("invalid_registry_transport")
     finally:
-        running = [task for task in (coordinator, maintenance, recovery, compaction) if task is not None]
-        for task in running:
-            task.cancel()
-        await asyncio.gather(*running, return_exceptions=True)
+        server.before_shutdown = None
+        await stop_background()
 
 
 if __name__ == "__main__":
