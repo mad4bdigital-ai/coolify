@@ -213,7 +213,8 @@ class DurableJobTests(unittest.TestCase):
                     shell_jobs._resource_setting(name, 64, 1, 1024)
 
     def test_resource_status_accounts_for_replacement_files(self):
-        with patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 100, "f_frsize": 4096})()):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 100, "f_frsize": 4096})()):
             status = shell_jobs.resource_status()
         self.assertEqual(status["free_bytes"], 409600)
         self.assertEqual(status["required_free_bytes"], shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES)
@@ -228,3 +229,42 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["error"], "insufficient_job_storage")
             spawn.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_pending_job_budget_survives_configuration_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            pending = Path(tmp) / ("a" * 32)
+            pending.mkdir()
+            budget = 8 * shell_jobs.MAX_LOG_BYTES
+            (pending / "status.json").write_text(json.dumps({"state": "running", "storage_reservation_bytes": budget}))
+            settled = Path(tmp) / ("b" * 32)
+            settled.mkdir()
+            (settled / "status.json").write_text(json.dumps({"state": "running"}))
+            (settled / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            uncertain = Path(tmp) / ("c" * 32)
+            uncertain.mkdir()
+            (uncertain / "result.json").write_text(json.dumps({"state": "recovery_required"}))
+            status = shell_jobs.resource_status()
+            self.assertEqual(status["pending_reservation_count"], 2)
+            self.assertEqual(status["reserved_bytes"], budget + 4 * shell_jobs.MAX_LOG_BYTES)
+            self.assertEqual(status["required_free_bytes"], shell_jobs.MIN_FREE_BYTES + budget + 8 * shell_jobs.MAX_LOG_BYTES)
+
+    def test_concurrent_admission_accounts_for_existing_budget(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        free = shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES
+        disk = type("Disk", (), {"f_bavail": free, "f_frsize": 1})()
+        barrier = Barrier(2)
+        def launch():
+            barrier.wait(timeout=5)
+            return shell_jobs.start([sys.executable, "-c", "print('fixture')"], 10, "test-key")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", return_value=disk), \
+             patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(launch) for _ in range(2)]
+                results = [future.result(timeout=10) for future in futures]
+            self.assertEqual(sorted(result["state"] for result in results), ["queued", "rejected"])
+            self.assertEqual(spawn.call_count, 1)
+            rejection = next(result for result in results if result["state"] == "rejected")
+            self.assertEqual(rejection["error"], "insufficient_job_storage")
+            self.assertEqual(rejection["capacity"]["pending_reservation_count"], 1)
