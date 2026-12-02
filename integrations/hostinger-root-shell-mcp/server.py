@@ -153,23 +153,8 @@ async def migration_deliver_artifact(target_id: str, scope_id: str,
                                      artifact_sha256: str, chunk_count: int,
                                      filename: str) -> dict:
     """Assemble verified chunks, then deliver by enrolled SSH with remote readback."""
-    if not re.fullmatch(r"[a-f0-9]{64}", artifact_sha256):
-        return {"state": "DENIED", "reason": "invalid_artifact_digest"}
-    destination = _CHUNK_WORKSPACE / "assembled" / (artifact_sha256 + ".artifact")
-    try:
-        if destination.exists():
-            digest = hashlib.sha256()
-            with destination.open("rb") as stream:
-                while block := stream.read(1024 * 1024):
-                    digest.update(block)
-            if digest.hexdigest() != artifact_sha256:
-                raise ValueError("existing_artifact_checksum_mismatch")
-        else:
-            assemble(_CHUNK_WORKSPACE, artifact_sha256, chunk_count, destination)
-        return await transfer_verified_local_artifact(
-            target_id, scope_id, str(destination), filename, artifact_sha256)
-    except (ValueError, OSError) as exc:
-        return {"state": "DENIED", "reason": str(exc)[:120]}
+    from native_operations import deliver_artifact
+    return await deliver_artifact(target_id, scope_id, artifact_sha256, chunk_count, filename)
 
 
 @server.tool()
@@ -563,6 +548,19 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
     except OSError:
         return {"error": "job_storage_unavailable"}
 
+
+
+@server.tool()
+def get_adaptive_workflow_operation_catalog() -> dict:
+    """Discover executable workflow kinds and native adapter readiness."""
+    from native_operations import catalog
+    from remote_transport import list_readback_operations
+    return {"contract": "registry.workflow-operation-catalog.v1",
+            "native_adapters": [{**spec, "workflow_dispatch_supported": False}
+                                for spec in catalog().values()],
+            "readback": list_readback_operations(),
+            "shell": {"kind": "shell", "independent_readback_required": True},
+            "cross_provider_runtime": False}
 
 
 @server.tool()
