@@ -3262,10 +3262,28 @@ def recover_single_request(request_id, *, include_output=False):
         raise ValueError("invalid_request_id") from None
     base = {"contract": "registry.single-request-recovery.v1", "request_id": request_id,
             "batch_id": request_id, "automatic_retry": False}
-    if not directory.exists():
-        # Absence of a local record is not proof of non-execution.
-        return {**base, "state": "request_not_observed", "execution_evidence": None}
-    report = batch_status(request_id, limit=1)
+    # Use the manifest reader's single observation of absence rather than an
+    # independent exists() check. A missing record cannot identify the cause
+    # at an external client, gateway, or admission boundary.
+    try:
+        report = batch_status(request_id, limit=1)
+    except BatchError as exc:
+        code = str(exc)
+        if code not in ("batch_not_found", "batch_manifest_missing", "invalid_batch_manifest"):
+            raise
+        absent = code == "batch_not_found"
+        return {**base, "state": "request_not_observed" if absent else "execution_state_unconfirmed",
+                **({} if absent else {"error": "request_state_unconfirmed"}),
+                "execution_evidence": None, "output_state": "unavailable",
+                "request_observation": {
+                    "scope": "local_registry_evidence",
+                    "record_state": "not_observed" if absent else "unreadable",
+                    "reason": code,
+                    "external_dispatch_state": "unknown",
+                    "non_execution_proven": False,
+                    "automatic_retry": False,
+                    "operator_action": "preserve_request_id_and_review_client_evidence",
+                }}
     if report["pagination"]["total"] != 1:
         raise ValueError("request_not_single_member")
     member = report["items"][0]
@@ -3277,7 +3295,18 @@ def recover_single_request(request_id, *, include_output=False):
     state = "rejected" if admission["state"] == "rejected" else states.get(observed, "execution_state_unconfirmed")
     result = {**base, "job_id": job_id, "state": state,
               "admission": admission, "execution_evidence": evidence,
-              "output_state": "not_requested"}
+              "output_state": "not_requested",
+              "request_observation": {
+                  "scope": "local_registry_evidence",
+                  "record_state": "observed",
+                  "reason": "registry_admission_rejected" if state == "rejected" else
+                            ("execution_evidence_unconfirmed" if state == "execution_state_unconfirmed"
+                             else "execution_evidence_observed"),
+                  "external_dispatch_state": "unknown",
+                  "non_execution_proven": False,
+                  "automatic_retry": False,
+                  "operator_action": "review_existing_admission_and_execution_evidence",
+              }}
     if not include_output:
         return result
     # Do not mask corrupt live evidence or infer an exit from an unknown state.

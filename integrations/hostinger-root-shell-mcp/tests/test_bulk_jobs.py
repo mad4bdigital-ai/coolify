@@ -417,6 +417,35 @@ class BulkJobTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "request_not_single_member"):
             shell_jobs.recover_single_request(self.batch_id)
 
+    def test_single_request_missing_record_preserves_uncertainty_and_never_dispatches(self):
+        with patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            recovered = shell_jobs.recover_single_request(self.batch_id, include_output=True)
+        spawn.assert_not_called()
+        self.assertEqual(recovered["state"], "request_not_observed")
+        self.assertIsNone(recovered["execution_evidence"])
+        self.assertEqual(recovered["request_id"], self.batch_id)
+        observation = recovered["request_observation"]
+        self.assertEqual(observation["record_state"], "not_observed")
+        self.assertEqual(observation["external_dispatch_state"], "unknown")
+        self.assertFalse(observation["non_execution_proven"])
+        self.assertFalse(observation["automatic_retry"])
+        self.assertEqual(list(shell_jobs.ROOT.iterdir()), [])
+
+    def test_single_request_partial_or_corrupt_manifest_is_not_absence(self):
+        directory = shell_jobs._batch_path(self.batch_id)
+        directory.mkdir(parents=True)
+        with patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            for payload, reason in ((None, "batch_manifest_missing"), ("{", "invalid_batch_manifest")):
+                if payload is not None:
+                    (directory / "manifest.json").write_text(payload)
+                recovered = shell_jobs.recover_single_request(self.batch_id)
+                self.assertEqual(recovered["state"], "execution_state_unconfirmed")
+                self.assertEqual(recovered["error"], "request_state_unconfirmed")
+                self.assertEqual(recovered["request_observation"]["reason"], reason)
+                self.assertFalse(recovered["request_observation"]["non_execution_proven"])
+                self.assertFalse(recovered["automatic_retry"])
+            spawn.assert_not_called()
+
     def test_single_request_recovers_archived_evidence_without_output(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
             report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])

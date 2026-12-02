@@ -562,7 +562,9 @@ def get_shell_request(request_id: str, include_output: bool = False) -> dict:
 
     The request ID is the batch ID. Returns existing admission and execution
     evidence, with optional retained direct-shell output. No dispatch or retry.
-    For ordinary async shell logs use get_shell_job with the returned job ID.
+    A missing local record does not identify an external rejection or prove
+    non-execution. Review client evidence separately; never infer permission
+    to resubmit. For ordinary async logs use get_shell_job with its job ID.
     """
     from shell_jobs import recover_single_request
     try:
