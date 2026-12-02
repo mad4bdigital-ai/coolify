@@ -92,6 +92,46 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((directory / "checkpoint.json").exists())
         self.assertEqual(self.calls, [])
 
+    async def test_corrupt_checkpoint_never_recreated_or_dispatches(self):
+        import json
+        self.create([read("one")])
+        checkpoint = w._directory(self.id) / "checkpoint.json"
+        valid = json.loads(checkpoint.read_text())
+        for raw in ("{private malformed text", "[]",
+                    json.dumps({**valid, "nodes": {}}),
+                    json.dumps({**valid, "revision": -1}),
+                    json.dumps({**valid, "nodes": {"one": {
+                        "state": "dispatching", "phase": "execute", "attempts": []}}})):
+            checkpoint.write_text(raw)
+            with self.assertRaisesRegex(ValueError, "^workflow_checkpoint_invalid$"):
+                self.create([read("one")])
+            with self.assertRaisesRegex(ValueError, "^workflow_checkpoint_invalid$"):
+                await self.advance()
+            self.assertEqual(checkpoint.read_text(), raw)
+        self.assertEqual(self.calls, [])
+
+    async def test_corrupt_attempt_identity_does_not_release_claim(self):
+        import json
+        self.create([read("one")])
+        await self.advance()
+        checkpoint = w._directory(self.id) / "checkpoint.json"
+        record = json.loads(checkpoint.read_text())
+        record["nodes"]["one"]["attempts"][0]["batch_id"] = "b"*32
+        checkpoint.write_text(json.dumps(record))
+        other = "c"*32
+        self.create([read("other")], plan_id=other)
+        with self.assertRaisesRegex(ValueError, "^workflow_checkpoint_invalid$"):
+            await self.advance(other)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_rename_failure_leaves_no_published_workflow(self):
+        with patch.object(w.os, "rename", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                self.create([read("one")])
+        self.assertFalse(w._directory(self.id).exists())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.create([read("one")])["closure"], "OPEN")
+
     async def test_dag_and_checkpoint_replay(self):
         self.create([read("one"), read("two", ["one"])])
         first = await self.advance()

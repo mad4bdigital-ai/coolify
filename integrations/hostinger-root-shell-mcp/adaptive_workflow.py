@@ -59,10 +59,55 @@ def _save(directory, record):
 
 
 def _load(directory):
-    record = json.loads((directory / "checkpoint.json").read_text())
-    if (record.get("contract") != CONTRACT or record.get("plan_id") != directory.name
-            or record.get("intent_sha256") != _digest(record["intent"])):
+    """Reject incomplete or structurally inconsistent claims, never recreate them."""
+    checkpoint = directory / "checkpoint.json"
+    if directory.is_symlink() or checkpoint.is_symlink():
         raise ValueError("workflow_checkpoint_invalid")
+    try:
+        record = json.loads(checkpoint.read_text())
+    except FileNotFoundError:
+        if directory.exists():
+            raise ValueError("workflow_checkpoint_missing") from None
+        raise
+    except (ValueError, UnicodeError):
+        raise ValueError("workflow_checkpoint_invalid") from None
+    try:
+        if (not isinstance(record, dict) or record.get("contract") != CONTRACT
+                or record.get("plan_id") != directory.name
+                or record.get("intent_sha256") != _digest(record["intent"])
+                or type(record.get("revision")) is not int or record["revision"] < 0):
+            raise ValueError
+        tasks = record["intent"]["tasks"]
+        nodes = record["nodes"]
+        if not isinstance(tasks, list) or not tasks or not isinstance(nodes, dict):
+            raise ValueError
+        names = [task["id"] for task in tasks]
+        if len(set(names)) != len(names) or set(names) != set(nodes):
+            raise ValueError
+        for task in tasks:
+            name = task["id"]
+            node = nodes[name]
+            phase = node["phase"]
+            state = node["state"]
+            attempts = node["attempts"]
+            if (not isinstance(name, str) or phase not in ("execute", "verify")
+                    or (phase == "verify" and task["kind"] != "shell")
+                    or state not in ACTIVE | TERMINAL | {"pending"}
+                    or not isinstance(attempts, list)
+                    or (state in ACTIVE and not attempts)):
+                raise ValueError
+            for index, attempt in enumerate(attempts):
+                attempt_phase = attempt["phase"]
+                if (attempt_phase not in ("execute", "verify")
+                        or (attempt_phase == "verify" and task["kind"] != "shell")
+                        or attempt["batch_id"] != _digest(
+                            [CONTRACT, directory.name, name, attempt_phase, index])[:32]
+                        or attempt["state"] not in ACTIVE | TERMINAL):
+                    raise ValueError
+            if state in ACTIVE and attempts[-1]["phase"] != phase:
+                raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        raise ValueError("workflow_checkpoint_invalid") from None
     return record
 
 
@@ -202,14 +247,12 @@ def create(plan_id, tasks, max_parallel, readback_retries, catalog):
     intent = {"tasks": tasks, "max_parallel": max_parallel, "readback_retries": readback_retries}
     digest = _digest(intent)
     with _lock():
-        if (directory / "checkpoint.json").exists():
+        if directory.exists() or directory.is_symlink():
             record = _load(directory)
             if digest not in (record["intent_sha256"], record.get("initial_intent_sha256")):
                 raise ValueError("workflow_id_conflict")
             return _view(record)
         _validate(tasks, max_parallel, readback_retries, catalog)
-        if directory.exists():
-            raise ValueError("workflow_checkpoint_missing")
         record = {"contract": CONTRACT, "plan_id": plan_id, "intent": intent,
                   "intent_sha256": digest, "revision": 0, "autorun": {"enabled": False, "state": "disabled"},
                   "nodes": {task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
