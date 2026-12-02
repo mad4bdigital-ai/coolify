@@ -478,3 +478,43 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(result["local_worker_exit_verified"])
             self.assertEqual(result["outcome"]["category"], "WORKER_FAILURE")
             self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
+    def test_job_diagnostics_reports_conflicting_records(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running", "job_id": "wrong"}))
+            (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 1}))
+            (job / "local-drain.json").write_text("{")
+            with patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.status(job.name)
+            remote.assert_not_called()
+            spawn.assert_not_called()
+            self.assertEqual(set(result["diagnostics"]["issues"]),
+                             {"JOB_ID_MISMATCH", "COMPLETION_EXIT_CODE_INVALID", "LOCAL_DRAIN_INVALID"})
+            self.assertFalse(result["diagnostics"]["remote_effect_verified"])
+            self.assertFalse(result["diagnostics"]["mutation_performed"])
+
+    def test_job_diagnostics_reports_unconfirmed_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "result.json").write_text(json.dumps({
+                "state": "cancelled", "remote_cancel_confirmed": True,
+                "local_worker_exit_verified": False,
+                "remote_process_tree_verified": False,
+            }))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            result = shell_jobs.status(job.name)
+            self.assertEqual(set(result["diagnostics"]["issues"]),
+                             {"REMOTE_TREE_NOT_VERIFIED", "LOCAL_SETTLEMENT_PENDING"})
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_job_diagnostics_reports_missing_worker_marker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("c" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            self.assertIn("WORKER_MARKER_MISSING", shell_jobs.status(job.name)["diagnostics"]["issues"])
