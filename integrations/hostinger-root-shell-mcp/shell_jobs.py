@@ -586,12 +586,18 @@ def status(job_id):
             data[stream + "_retained_bytes"] = 0
             data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
-    data["outcome"] = classify_job_outcome(data)
     data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
-    data["diagnostics"]["issues"].extend(record_issues)
-    data["diagnostics"]["evidence_gap_count"] = len(data["diagnostics"]["issues"])
-    data["execution_evidence"] = project_execution_evidence(
-        data, receipt_present, data["diagnostics"]["issues"])
+    issues = list(dict.fromkeys(data["diagnostics"]["issues"] + record_issues))
+    data["diagnostics"]["issues"] = issues
+    data["diagnostics"]["evidence_gap_count"] = len(issues)
+    data["execution_evidence"] = project_execution_evidence(data, receipt_present, issues)
+    # Legacy outcome consumers must not see a confirmed process exit when
+    # the evidence projection identifies invalid or conflicting records.
+    outcome_data = data
+    if (data["execution_evidence"]["receipt_state"] in ("INVALID", "MISSING")
+            or "JOB_ID_MISMATCH" in issues):
+        outcome_data = {"state": "recovery_required"}
+    data["outcome"] = classify_job_outcome(outcome_data)
     data["worker_source_comparison"] = _source_observation_state(
         data.get("worker_source_observation"), _worker_source_observation())
     return data
