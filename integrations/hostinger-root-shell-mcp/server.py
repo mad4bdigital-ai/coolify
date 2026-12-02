@@ -906,6 +906,25 @@ def set_adaptive_workflow_autorun(plan_id: str, enabled: bool) -> dict:
 
 
 @server.tool()
+def reconcile_adaptive_workflow_claim(plan_id: str, task_id: str, expected_revision: int,
+                                      expected_batch_id: str) -> dict:
+    """Reconcile an exact existing claim using persisted receipts only.
+
+    Inspect the workflow first and supply its revision and latest attempt
+    batch ID. For a supported remote shell job, get_shell_remote_receipt
+    can recover missing evidence separately. This tool never dispatches,
+    deletes a claim, overrides acceptance, or repeats a command.
+    """
+    from adaptive_workflow import reconcile_claim
+    try:
+        return reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
 def recheck_adaptive_workflow_verifier(plan_id: str, task_id: str) -> dict:
     """Reopen a failed independent verifier of a completed shell step.
 

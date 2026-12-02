@@ -430,6 +430,8 @@ def _observe(attempt, task, phase):
         if report is None:
             return "unknown", "dispatch_receipt_missing"
         item = report["items"][0]
+        if attempt.get("job_id") is not None and attempt["job_id"] != item["job_id"]:
+            return "unknown", "dispatch_member_identity_conflict"
         attempt["job_id"] = item["job_id"]
         evidence = item.get("execution_evidence")
         attempt["execution_evidence"] = evidence
@@ -480,33 +482,34 @@ def _observe(attempt, task, phase):
         return "unknown", "receipt_readback_unavailable"
 
 
+def _refresh_attempt(record, task, node):
+    """Refresh one existing claim using durable evidence, never submit."""
+    if node["state"] not in ACTIVE:
+        return False
+    before = _digest(node)
+    attempt = node["attempts"][-1]
+    if _dispatch_inflight(record, attempt):
+        return False
+    state, reason = _observe(attempt, task, node["phase"])
+    attempt.update(state=state, reason=reason)
+    node.update(state=state, reason=reason)
+    kind, _ = _operation(task, node["phase"])
+    if state == "completed" and kind == "shell":
+        node.update(state="pending", phase="verify", reason=None)
+    elif state == "failed" and kind == "readback":
+        same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
+        if len(same_phase) <= record["intent"]["readback_retries"]:
+            node.update(state="pending", reason="eligible_readback_retry")
+    elif state == "rejected" and reason in RESOURCE_REJECTIONS:
+        node.update(state="pending", reason="resource_deferred")
+    return before != _digest(node)
+
+
 def _refresh(record):
     changed = False
     tasks = {task["id"]: task for task in record["intent"]["tasks"]}
     for name, node in record["nodes"].items():
-        if node["state"] not in ACTIVE:
-            continue
-        before = _digest(node)
-        attempt = node["attempts"][-1]
-        # The live submitting coordinator owns this attempt until it
-        # publishes its observation or loses the per-attempt lock.
-        if _dispatch_inflight(record, attempt):
-            continue
-        state, reason = _observe(attempt, tasks[name], node["phase"])
-        attempt.update(state=state, reason=reason)
-        node.update(state=state, reason=reason)
-        kind, _ = _operation(tasks[name], node["phase"])
-        if state == "completed" and kind == "shell":
-            node.update(state="pending", phase="verify", reason=None)
-        elif state == "failed" and kind == "readback":
-            # Readbacks are registered, non-mutating operations; retry only
-            # a confirmed process failure, never an unknown mutation.
-            same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
-            if len(same_phase) <= record["intent"]["readback_retries"]:
-                node.update(state="pending", reason="eligible_readback_retry")
-        elif state == "rejected" and reason in RESOURCE_REJECTIONS:
-            node.update(state="pending", reason="resource_deferred")
-        changed = changed or before != _digest(node)
+        changed = _refresh_attempt(record, tasks[name], node) or changed
     for name, node in record["nodes"].items():
         if node["state"] == "pending" and any(record["nodes"][dep]["state"] in TERMINAL - SUCCESS
                                                 for dep in tasks[name].get("depends_on", [])):
@@ -1052,6 +1055,48 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
                 pass
     finally:
         _scheduler_events.discard(registration)
+
+
+def reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id):
+    """Explicit receipt-only reconciliation of an exact existing active claim.
+
+    No new worker, remote command, retry, claim deletion, or acceptance override.
+    An optional remote receipt must have been recovered through the existing
+    receipt API before this local projection is refreshed.
+    """
+    directory = _directory(plan_id)
+    jobs._path(expected_batch_id)
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("invalid_workflow_revision")
+    with _lock():
+        record = _load(directory)
+        if record["revision"] != expected_revision:
+            raise ValueError("workflow_revision_conflict")
+        if task_id not in record["nodes"]:
+            raise ValueError("unknown_workflow_task")
+        node = record["nodes"][task_id]
+        attempt = node["attempts"][-1] if node["attempts"] else {}
+        if attempt.get("batch_id") != expected_batch_id:
+            raise ValueError("workflow_attempt_conflict")
+        if node["state"] not in ACTIVE:
+            raise ValueError("workflow_claim_not_reconcilable")
+        if _dispatch_inflight(record, attempt):
+            raise ValueError("workflow_dispatch_inflight")
+        previous = node["state"]
+        task = next(task for task in record["intent"]["tasks"] if task["id"] == task_id)
+        changed = _refresh_attempt(record, task, node)
+        # Keep explicit recovery separate from autonomous dispatch.
+        if record.get("autorun", {}).get("enabled"):
+            record["autorun"] = {"enabled": False, "state": "paused"}
+            changed = True
+        if changed:
+            record["revision"] += 1
+            _save(directory, record)
+        return {**_view(record), "reconciliation": {
+            "task_id": task_id, "batch_id": expected_batch_id, "previous_state": previous,
+            "state": node["state"], "phase": node["phase"], "reason": node.get("reason"),
+            "checkpoint_changed": changed, "execution_dispatched": False,
+            "remote_readback_performed": False, "automatic_retry": False}}
 
 
 def recheck(plan_id, task_id):

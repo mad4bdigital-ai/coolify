@@ -456,6 +456,66 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([a for a in w.inspect(self.id)["nodes"]["a"]["attempts"]
                               if a["phase"] == "execute"]), 1)
 
+    async def test_receipt_only_reconciliation_recovers_write_without_dispatching_verifier(self):
+        self.create([write("a"), read("after", ["a"])])
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("response lost")
+        original = await w.advance(self.id, lost, self.submit)
+        batch = self.calls[0]
+        self.assertEqual(original["nodes"]["a"]["state"], "unknown")
+        unchanged = w.reconcile_claim(self.id, "a", original["revision"], batch)
+        self.assertEqual(unchanged["nodes"]["a"]["state"], "unknown")
+        self.assertFalse(unchanged["reconciliation"]["execution_dispatched"])
+        self.assertEqual(len(self.calls), 1)
+        self.finish(batch)
+        reconciled = w.reconcile_claim(self.id, "a", unchanged["revision"], batch)
+        self.assertEqual(reconciled["nodes"]["a"]["phase"], "verify")
+        self.assertEqual(reconciled["nodes"]["a"]["state"], "pending")
+        self.assertEqual(reconciled["nodes"]["after"]["state"], "pending")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(reconciled["nodes"]["a"]["attempts"][0]["batch_id"], batch)
+        with self.assertRaisesRegex(ValueError, "workflow_revision_conflict"):
+            w.reconcile_claim(self.id, "a", unchanged["revision"], batch)
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(self.calls[0], self.calls[1])
+
+    async def test_reconciliation_refuses_changed_member_and_wrong_attempt(self):
+        self.create([read("a")])
+        first = await self.advance()
+        batch = self.calls[0]
+        with self.assertRaisesRegex(ValueError, "workflow_attempt_conflict"):
+            w.reconcile_claim(self.id, "a", first["revision"], "f"*32)
+        self.records[batch] = self.report("b"*32, "COMPLETED")
+        result = w.reconcile_claim(self.id, "a", first["revision"], batch)
+        self.assertEqual(result["nodes"]["a"]["state"], "unknown")
+        self.assertEqual(result["nodes"]["a"]["reason"], "dispatch_member_identity_conflict")
+        self.assertEqual(result["nodes"]["a"]["attempts"][0]["job_id"], batch)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_reconciliation_refuses_live_fence_and_preserves_failed_write_claim(self):
+        import asyncio
+        self.create([write("a")])
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def slow(bid, args):
+            self.calls.append(bid)
+            entered.set()
+            await release.wait()
+            self.records[bid] = self.report(bid, "FAILED_REPORTED")
+        pending = asyncio.create_task(w.advance(self.id, slow, self.submit))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            current = w.inspect(self.id)
+            with self.assertRaisesRegex(ValueError, "workflow_dispatch_inflight"):
+                w.reconcile_claim(self.id, "a", current["revision"], self.calls[0])
+        finally:
+            release.set()
+            failed = await asyncio.wait_for(pending, 2)
+        self.assertEqual(failed["nodes"]["a"]["state"], "failed")
+        self.assertTrue(w.admission_conflict(None, False))
+        self.assertEqual(len(self.calls), 1)
+
     async def test_recheck_refuses_unknown_mutation(self):
         self.create([write("a")])
         async def lose(bid, args):
