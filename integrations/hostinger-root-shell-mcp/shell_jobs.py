@@ -407,7 +407,7 @@ def _legacy_receipt_command(command, job_id, invocation, root):
              _private_marker_setup(create=True) + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; ')
     return (
         'set -eu; umask 077; ' + setup
-        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        + 'test -d "$root" && test ! -L "$root" && test -O "$root" '
         '&& test "$(stat -c %a "$root")" = 700 || exit 125; '
         'if bash -lc ' + shlex.quote(command) + '; then rc=0; else rc=$?; fi; '
         'tmp=$(mktemp "$root/receipt.XXXXXXXX"); '
