@@ -869,3 +869,40 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(len(issues), len(set(issues)))
                 self.assertEqual(result["diagnostics"]["evidence_gap_count"], len(issues))
                 self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_large_dual_stream_output_preserves_exact_bounded_tails(self):
+        limit = 65536
+        response_limit = 4096
+        script = (
+            "import sys;"
+            "out=sys.stdout.buffer;err=sys.stderr.buffer;"
+            "exec('for _ in range(128):\\n out.write(b\"A\"*8192);out.flush();"
+            "err.write(b\"B\"*8192);err.flush()');"
+            "out.write(b'OUT_END');out.flush();"
+            "err.write(b'ERR_END');err.flush()"
+        )
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_LOG_BYTES", limit), \
+             patch.object(shell_jobs, "MAX_BYTES", response_limit):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "queued"}))
+            (job / "input.json").write_text(json.dumps({
+                "argv": [sys.executable, "-c", script],
+                "timeout": 5,
+            }))
+            shell_jobs.run_worker(job.name)
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["state"], "completed")
+            self.assertTrue(result["local_drain"]["local_streams_drained"])
+            for stream, byte, marker in (
+                ("stdout", b"A", b"OUT_END"),
+                ("stderr", b"B", b"ERR_END"),
+            ):
+                expected = byte * (limit - len(marker)) + marker
+                self.assertEqual((job / (stream + ".log")).read_bytes(), expected)
+                self.assertEqual(result[stream].encode(), expected[-response_limit:])
+                self.assertEqual(result[stream + "_retained_bytes"], limit)
+                self.assertTrue(result[stream + "_response_truncated"])
+            self.assertFalse(result["outcome"]["effect_verified"])
