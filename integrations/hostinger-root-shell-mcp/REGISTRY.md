@@ -134,3 +134,26 @@ Set `management.reconcile_database` to JSON true to enroll the site's verified d
 Set `management.reconcile_exclusions` per site for the row reconciliation tools. Keys are physical table names. An empty object excludes a whole table; a nonempty object maps column names to lists of excluded string values (any match protects the row). For example, `{"custom_settings":{},"custom_items":{"item_id":["42"]},"custom_links":{"owner_id":["42"]}}`. Populate identifiers from the actual site. Apply rules on each participating site using its own IDs. The rules affect discovery, page reads and individual row operations, not independent SQL imports or database triggers.
 
 Use `management.insert_missing_tables` to map a selected table to its single-column unique business key, for example `{"wp_options":"option_name"}`. Enroll that table for reconciliation and remove its whole-table exclusion to enable creation. The only mutation allowed on it through the row tool is `insert_missing` with expected=absent. Pass the key by name, omit source auto-increment IDs, and provide defaults in values. A present key is preserved, including under a conflicting concurrent insert.
+
+## Durable shell job storage budgets
+
+The service operator can configure these environment values through Compose.
+Existing defaults for retained logs, response size and history are preserved.
+
+| Variable | Default | Valid range |
+| --- | ---: | --- |
+| SHELL_JOB_LOG_BYTES | 2097152 | 65536 to 67108864 |
+| SHELL_JOB_RESPONSE_BYTES | 262144 | 4096 to SHELL_JOB_LOG_BYTES |
+| SHELL_JOB_HISTORY_TARGET | 500 | 1 to 100000 |
+| SHELL_JOB_MIN_FREE_BYTES | 67108864 | 1048576 to 1099511627776 |
+
+Invalid settings fail validation; lowering the retained log limit below the
+default response limit requires lowering the response limit as well.
+Before launching a new durable job, the service checks free space on the
+private job volume against the configured reserve plus four retained stream
+buffers (stdout, stderr and their temporary replacements). Insufficient
+storage returns a structured rejection before worker creation.
+The history target is not a hard quota: uncertain or incomplete receipts
+are retained. This preflight is a point-in-time measurement, not a reservation
+or a concurrency scheduler. Monitor the volume independently.
+No additional execution permissions are granted by these settings.
