@@ -27,3 +27,14 @@ test('private compose networks reject invalid or public declarations', function 
             ->toThrow(InvalidArgumentException::class);
     }
 });
+
+test('private networks are excluded from implicit memberships of other services', function () {
+    $declared = ['oauth-private' => ['internal' => true], 'backend-private' => ['internal' => true]];
+    $services = [
+        'redis' => ['x-coolify-private-networks' => true, 'networks' => ['oauth-private']],
+        'gateway' => ['networks' => ['oauth-private', 'backend-private']],
+        'backend' => ['networks' => ['backend-private']],
+    ];
+    expect(composeProtectedPrivateNetworkNames($services, $declared))->toBe(['oauth-private' => true])
+        ->and(composeProtectedPrivateNetworkNames(['backend' => $services['backend']], $declared))->toBe([]);
+});

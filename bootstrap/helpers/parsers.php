@@ -1110,6 +1110,25 @@ function composeExplicitPrivateNetworks(array $service, array $declaredNetworks)
     return $networks;
 }
 
+/**
+ * Networks protecting an opted-in service must not be attached implicitly
+ * to other services. Explicit Compose memberships remain authoritative.
+ */
+function composeProtectedPrivateNetworkNames(iterable $services, array $declaredNetworks): array
+{
+    $protected = [];
+    foreach ($services as $service) {
+        if (! is_array($service)) {
+            continue;
+        }
+        foreach (composeExplicitPrivateNetworks($service, $declaredNetworks) ?? [] as $name => $options) {
+            $protected[$name] = true;
+        }
+    }
+
+    return $protected;
+}
+
 function applicationParser(Application $resource, int $pull_request_id = 0, ?int $preview_id = null, ?string $commit = null): Collection
 {
     $resource->resetComposeVolumeWarnings();
@@ -1130,6 +1149,7 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
         return collect([]);
     }
     $services = data_get($yaml, 'services', collect([]));
+    $protectedPrivateNetworks = composeProtectedPrivateNetworkNames($services, (array) data_get($yaml, 'networks', []));
     $topLevel = collect([
         'volumes' => collect(data_get($yaml, 'volumes', [])),
         'networks' => collect(data_get($yaml, 'networks', [])),
@@ -1672,7 +1692,7 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
         if (! $use_network_mode && $privateNetworks === null) {
             if ($topLevel->get('networks')?->count() > 0) {
                 foreach ($topLevel->get('networks') as $networkName => $network) {
-                    if ($networkName === 'default') {
+                    if ($networkName === 'default' || isset($protectedPrivateNetworks[$networkName])) {
                         continue;
                     }
                     // ignore aliases
