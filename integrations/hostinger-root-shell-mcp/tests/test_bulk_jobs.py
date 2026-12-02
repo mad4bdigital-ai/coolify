@@ -689,3 +689,23 @@ with patch.object(remote_transport, "scope_for", return_value=({}, scope)), patc
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=10)
+
+
+    def test_private_readback_wrapper_uses_nonlogin_shell_without_altering_output(self):
+        import os
+        import shlex
+        import subprocess
+        job_id = "a" * 32
+        with tempfile.TemporaryDirectory() as home:
+            command = shell_jobs._remote_wrapper("printf '%s' '7.1.5'", job_id, 10, private_home=True)
+            outer = shlex.split(command)
+            self.assertEqual(outer[:2], ["bash", "-c"])
+            self.assertIn("setsid timeout -k 5 10 bash -c ", outer[2])
+            self.assertNotIn("bash -lc", outer[2])
+            result = subprocess.run(outer, env={**os.environ, "HOME": home},
+                                    capture_output=True, timeout=15, check=True)
+            self.assertEqual(result.stdout, b"7.1.5")
+            cancel = shell_jobs._remote_cancel(["ssh", "fixture", command], job_id, private_home=True)
+            self.assertEqual(shlex.split(cancel[-1])[:2], ["bash", "-c"])
+        legacy = shell_jobs._remote_wrapper("true", job_id, 10)
+        self.assertEqual(shlex.split(legacy)[:2], ["bash", "-lc"])

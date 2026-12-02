@@ -326,15 +326,17 @@ def _private_marker_setup(create=False):
 
 def _remote_wrapper(command, job_id, timeout, *, private_home=False):
     if private_home:
+        # The enrolled noninteractive SSH environment already resolves the
+        # native commands. Login profiles can inject banners into stdout.
         _path(job_id)
         script = (
             "set -eu; umask 077; " + _private_marker_setup(create=True)
             + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
-            + "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
+            + "setsid timeout -k 5 " + str(timeout) + " bash -c " + shlex.quote(command) + " & "
             + "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
             + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; fi; wait \"$pid\""
         )
-        return "bash -lc " + shlex.quote(script)
+        return "bash -c " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
     script = (
         "set -eu; umask 077; mkdir -p /tmp/mad4b-shell-jobs; "
@@ -365,7 +367,8 @@ def _remote_cancel(argv, job_id, *, private_home=False):
         "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
         "if test \"$actual\" = \"$expected\"; then kill -KILL -- -\"$pid\"; fi"
     )
-    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+    shell = "bash -c " if private_home else "bash -lc "
+    return argv[:-1] + [shell + shlex.quote(script)]
 
 
 def _cancel_argv(payload, job_id):
