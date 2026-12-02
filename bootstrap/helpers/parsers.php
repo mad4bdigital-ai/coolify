@@ -1441,7 +1441,7 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
         }
         $volumes = collect(data_get($service, 'volumes', []));
         $networks = collect(data_get($service, 'networks', []));
-        $privateNetworks = composeExplicitPrivateNetworks($service, data_get($yaml, 'networks', []));
+        $privateNetworks = composeExplicitPrivateNetworks($service, (array) data_get($yaml, 'networks', []));
         $use_network_mode = data_get($service, 'network_mode') !== null;
         $depends_on = collect(data_get($service, 'depends_on', []));
         $labels = collect(data_get($service, 'labels', []));
