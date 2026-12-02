@@ -84,4 +84,3 @@ echo wp_json_encode(array(
     'offset' => $offset, 'total' => $length, 'sha256' => hash('sha256', $payload),
     'data' => base64_encode($fragment),
 ), JSON_UNESCAPED_UNICODE);
-
