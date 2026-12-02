@@ -59,7 +59,9 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(result["stderr_response_truncated"])
 
     def test_streaming_tail_keeps_latest_bytes(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+        # Exercise the worker locally; wrapping Python -c as remote shell text is invalid.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
             script = (
                 "import sys,time;"
                 "sys.stdout.buffer.write(b'A'*2300000);sys.stdout.flush();"
