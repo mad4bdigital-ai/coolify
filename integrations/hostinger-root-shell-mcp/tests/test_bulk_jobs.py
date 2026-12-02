@@ -136,3 +136,36 @@ class BulkJobTests(unittest.TestCase):
         cancel.assert_not_called()
         self.assertTrue(report["cancellation_requested"])
         self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+
+    def test_pruned_batch_job_preserves_completion_without_log_payload(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        (job / "stdout.log").write_text("private fixture")
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertFalse(job.exists())
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
+        self.assertNotIn("private fixture", json.dumps(report))
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_failed_archive_retains_live_job(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        with patch.object(shell_jobs, "MAX_JOBS", 1), patch.object(shell_jobs, "_archive_batch_completion", return_value=False):
+            shell_jobs._prune()
+        self.assertTrue(job.exists())
+
+    def test_archived_evidence_does_not_hide_corruption_in_live_record(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        self.assertTrue(shell_jobs._archive_batch_completion(self.batch_id, job.name))
+        (job / "status.json").write_text("invalid json")
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)

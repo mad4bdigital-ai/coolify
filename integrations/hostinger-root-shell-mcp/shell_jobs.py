@@ -198,6 +198,9 @@ def _prune():
             if (not isinstance(metadata, dict)
                     or metadata.get("job_id", directory.name) != directory.name):
                 continue
+            if "batch_id" in metadata and not _archive_batch_completion(metadata["batch_id"], directory.name):
+                # A batch's reported completion must survive history pruning.
+                continue
             for child in children:
                 child.unlink()
             directory.rmdir()
@@ -240,19 +243,19 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv, timeout_seconds, key_name, *, job_id=None):
+def _admit_job(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None):
     _prune()
     capacity = resource_status()
     if not capacity["capacity_available"]:
@@ -264,9 +267,12 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None):
     argv = argv[:-1] + [_remote_wrapper(argv[-1], job_id, timeout)]
     payload = {"argv": argv, "timeout": timeout}
     (directory / "input.json").write_text(json.dumps(payload))
-    _write(directory / "status.json", {"job_id": job_id, "state": "queued", "key_name": key_name,
-                                       "created_at": datetime.now(timezone.utc).isoformat(),
-                                       "storage_reservation_bytes": capacity["new_job_reservation_bytes"]})
+    metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
+    if batch_id is not None:
+        metadata["batch_id"] = batch_id
+    _write(directory / "status.json", metadata)
     try:
         worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -907,6 +913,52 @@ def _batch_path(batch_id):
     return ROOT / "_batches" / batch_id
 
 
+def _archive_batch_completion(batch_id, job_id):
+    """Preserve only the projected evidence before removing a completed job."""
+    directory = _batch_path(batch_id)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+        if (manifest.get("contract") != "registry.durable-job-batch.v1"
+                or manifest.get("batch_id") != batch_id
+                or job_id not in manifest.get("job_ids", [])):
+            return False
+        evidence = status(job_id, include_logs=False)["execution_evidence"]
+        if (evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"):
+            return False
+        _write(directory / (job_id + ".archived.json"), {
+            "contract": "registry.batch-archived-evidence.v1",
+            "batch_id": batch_id, "job_id": job_id, "execution_evidence": evidence,
+        })
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _archived_batch_completion(directory, batch_id, job_id):
+    # Never mask corruption in a live record with older evidence.
+    if _path(job_id).exists():
+        return None
+    try:
+        record = json.loads((directory / (job_id + ".archived.json")).read_text())
+        evidence = record["execution_evidence"]
+        if (record.get("contract") == "registry.batch-archived-evidence.v1"
+                and record.get("batch_id") == batch_id and record.get("job_id") == job_id
+                and evidence.get("contract") == "registry.execution-evidence.v1"
+                and evidence.get("execution_state") == "COMPLETED"
+                and evidence.get("receipt_state") == "AVAILABLE"
+                and evidence.get("application_effect_state") == "UNKNOWN"):
+            return evidence
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def start_batch(batch_id, jobs):
     """Internal admission for already-authorized, prepared job arguments.
 
@@ -963,7 +1015,7 @@ def start_batch(batch_id, jobs):
                 admission = {"state": "rejected", "error": "batch_cancel_requested"}
             else:
                 try:
-                    result = _admit_job(**job, job_id=job_id)
+                    result = _admit_job(**job, job_id=job_id, batch_id=batch_id)
                     admission = {"state": "rejected" if result.get("state") == "rejected" else "submitted"}
                     if admission["state"] == "rejected":
                         admission["error"] = result.get("error", "admission_rejected")
@@ -1003,7 +1055,9 @@ def batch_status(batch_id):
                 evidence = status(job_id, include_logs=False)["execution_evidence"]
                 admission = {"state": "submitted"}
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass
+                evidence = _archived_batch_completion(directory, batch_id, job_id)
+                if evidence is not None:
+                    admission = {"state": "submitted"}
         counts[admission["state"]] += 1
         items.append({"index": index, "job_id": job_id, "admission": admission,
                       "execution_evidence": evidence})

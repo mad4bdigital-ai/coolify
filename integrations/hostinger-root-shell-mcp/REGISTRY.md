@@ -348,3 +348,6 @@ deployment is supplied by this diagnostic extension.
 
 
 `cancel_batch(batch_id)` records an explicit cancellation request before further admission and delegates observed active members to existing `cancel(job_id)`. Both admission and cancellation marker publication use the same per-batch lock. Completed, rejected and unconfirmed members are not signaled. Cancellation attempts are reported separately from execution receipts; repeated explicit cancellation may reattempt active members. No automatic retry or remote-tree verification is implied.
+
+
+New batch members carry their batch identifier in the existing job metadata. Before history pruning removes a completed batch job, its minimal projected evidence is archived in the private batch directory. If that publication fails, the job is retained. The archive is consulted only when the live job directory is absent. Logs, input commands and credentials are not archived; application effects remain unverified. Records created by the earlier draft without batch metadata are not retroactively migrated. Batch manifest/archive retention remains operator-managed.
