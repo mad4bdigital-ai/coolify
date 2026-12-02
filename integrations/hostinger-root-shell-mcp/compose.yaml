@@ -6,6 +6,8 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Match the split backend: allow normal shutdown to drain owned workers.
+    stop_grace_period: "${REGISTRY_BACKEND_STOP_GRACE:-45s}"
     environment:
       SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
