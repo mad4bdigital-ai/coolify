@@ -686,7 +686,8 @@ async def get_remote_resource_capacity(target_id: str, scope_id: str) -> dict:
     An observation is not a quota guarantee. Uses existing scoped SSH
     identity checks and a short cache; no remote mutation.
     """
-    from remote_resources import observe, dispatch_limit
+    from remote_resources import dispatch_limit
+    from remote_transport import observe_site_resources as observe
     try:
         result = await observe(target_id, scope_id)
         return {**result, "readback_dispatch_estimate": dispatch_limit(result),
@@ -875,7 +876,7 @@ async def advance_adaptive_workflow(plan_id: str) -> dict:
     """
     from adaptive_workflow import advance
     try:
-        from remote_resources import observe
+        from remote_transport import observe_site_resources as observe
         return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe)
     except ValueError as exc:
         return {"error": str(exc)}
@@ -1027,7 +1028,7 @@ async def prove_root_systemd_readiness(key_name: str, request_id: str) -> dict:
 async def run_registry_service(transport="streamable-http"):
     """Own the coordinator in the server process, not in an HTTP request."""
     from adaptive_workflow import autonomous_loop
-    from remote_resources import observe
+    from remote_transport import observe_site_resources as observe
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")

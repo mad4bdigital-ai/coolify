@@ -8,7 +8,6 @@ import shlex
 import re
 import time
 
-from remote_transport import scope_for, scope_identity_guard
 from ssh_binding import ssh
 from providers import registered_target
 
@@ -71,7 +70,12 @@ def dispatch_limit(observation, *, mutation=False):
     return min(cpu_slots, memory_slots)
 
 
-async def observe(target_id, scope_id):
+async def observe(target_id, scope_id, *, resolve, namespace):
+    """Observe Linux resources through an internal, trusted scope resolver.
+
+    The resolver supplies the enrolled SSH target, filesystem root and
+    fixed identity guard. Neither the resolver nor guard is an MCP argument.
+    """
     # Resolve authority each time even on a cache hit. Never use caller paths.
     # Cache identity includes enrolled endpoint and scope configuration.
     ttl = _setting("REGISTRY_REMOTE_RESOURCE_TTL_SECONDS", 30)
@@ -80,13 +84,17 @@ async def observe(target_id, scope_id):
             "scope": "remote_visible_linux_resources", "quota_verified": False,
             "mutation_performed": False}
     try:
-        target, scope = scope_for(target_id, scope_id, readback=True)
-    except (ValueError, OSError, KeyError):
+        target, root, guard = resolve(target_id, scope_id)
+        if (not isinstance(root, str) or not root.startswith("/") or "\x00" in root
+                or not isinstance(guard, str) or not guard.strip()):
+            raise ValueError("invalid_resource_scope")
+        group = _host_group(target["host"])
+        key = (namespace, target_id, scope_id, target["host"], target.get("port"),
+               target["username"], root, guard)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
         return {**base, "state": "UNAVAILABLE", "reason": "scope_or_identity_unavailable"}
-    base["resource_group"] = _host_group(target["host"])
+    base["resource_group"] = group
     base["resource_identity_basis"] = "exact_enrolled_host_identifier"
-    key = (target_id, scope_id, target["host"], target.get("port"), target["username"],
-           scope["root"], scope.get("origin"), scope.get("staging_origin"), scope.get("environment"))
     lock = _LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
         now = time.monotonic()
@@ -97,8 +105,8 @@ async def observe(target_id, scope_id):
             async with asyncio.timeout(timeout):
                 # One fixed SSH readback, with identity predicates evaluated
                 # before any resource commands. Keep scope-specific caching.
-                quoted = shlex.quote(scope["root"])
-                command = (scope_identity_guard(scope) + "LC_ALL=C; export LC_ALL; "
+                quoted = shlex.quote(root)
+                command = (guard + "LC_ALL=C; export LC_ALL; "
                            "getconf _NPROCESSORS_ONLN && "
                            "awk '{print $1}' /proc/loadavg && "
                            "awk '/^MemAvailable:/ {print $2; found=1} END {if (!found) exit 1}' /proc/meminfo && "

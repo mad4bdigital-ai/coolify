@@ -135,6 +135,18 @@ def scope_identity_guard(scope):
     )
 
 
+def _resolve_site_resource_scope(target_id, scope_id):
+    target, scope = scope_for(target_id, scope_id, readback=True)
+    return target, scope["root"], scope_identity_guard(scope)
+
+
+async def observe_site_resources(target_id, scope_id):
+    """WordPress adapter for the generic Linux resource observer."""
+    from remote_resources import observe
+    return await observe(target_id, scope_id, resolve=_resolve_site_resource_scope,
+                         namespace="wordpress_site")
+
+
 async def assert_scope(target, scope, *, deadline=None, stop_check=None):
     async def check(command):
         if stop_check is not None:

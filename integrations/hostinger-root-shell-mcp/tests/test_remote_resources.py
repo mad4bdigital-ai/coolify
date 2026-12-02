@@ -3,6 +3,7 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 import remote_resources as rr
+import remote_transport as site_adapter
 
 
 class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
@@ -28,10 +29,10 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_scoped_cached_probe_and_revalidation(self):
         target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
         scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
-        with patch.object(rr, "scope_for", return_value=(target, scope)) as resolve, patch.object(
+        with patch.object(site_adapter, "scope_for", return_value=(target, scope)) as resolve, patch.object(
                 rr, "ssh", new=AsyncMock(return_value="4 0.5 1000000 1000000 100")) as ssh:
-            first = await rr.observe("fixture", "fixture:site")
-            second = await rr.observe("fixture", "fixture:site")
+            first = await site_adapter.observe_site_resources("fixture", "fixture:site")
+            second = await site_adapter.observe_site_resources("fixture", "fixture:site")
             self.assertEqual(first["state"], "OBSERVED")
             self.assertTrue(second["cached"])
             self.assertEqual(resolve.call_count, 2)
@@ -42,7 +43,7 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(command.index("wp_get_environment_type"), command.index("getconf"))
             self.assertNotIn("fixture.invalid", str(first))
             resolve.side_effect = ValueError("scope_not_enrolled")
-            self.assertEqual((await rr.observe("fixture", "fixture:site"))["state"], "UNAVAILABLE")
+            self.assertEqual((await site_adapter.observe_site_resources("fixture", "fixture:site"))["state"], "UNAVAILABLE")
             ssh.assert_awaited_once()
 
     async def test_concurrent_same_scope_shares_probe_not_other_scope(self):
@@ -52,16 +53,16 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
         async def probe(*args, **kwargs):
             await asyncio.sleep(.01)
             return "4 0.5 1000000 1000000 100"
-        with patch.object(rr, "scope_for", return_value=(target, scope)) as resolve, \
+        with patch.object(site_adapter, "scope_for", return_value=(target, scope)) as resolve, \
              patch.object(rr, "ssh", side_effect=probe) as ssh:
-            results = await asyncio.gather(*(rr.observe("fixture", "fixture:site") for _ in range(8)))
+            results = await asyncio.gather(*(site_adapter.observe_site_resources("fixture", "fixture:site") for _ in range(8)))
             self.assertEqual(resolve.call_count, 8)
             self.assertEqual(ssh.await_count, 1)
             self.assertEqual(sum(r["cached"] for r in results), 7)
-            await rr.observe("fixture", "fixture:other")
+            await site_adapter.observe_site_resources("fixture", "fixture:other")
             self.assertEqual(ssh.await_count, 2)
             target["username"] = "other"
-            await rr.observe("fixture", "fixture:site")
+            await site_adapter.observe_site_resources("fixture", "fixture:site")
             self.assertEqual(ssh.await_count, 3)
 
     def test_coalesced_scope_guard_stops_resource_read_on_mismatch(self):
@@ -129,18 +130,53 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_coalesced_probe_is_cached_without_extra_connection(self):
         target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
         scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
-        with patch.object(rr, "scope_for", return_value=(target, scope)), \
+        with patch.object(site_adapter, "scope_for", return_value=(target, scope)), \
              patch.object(rr, "ssh", new=AsyncMock(side_effect=ValueError("remote_execution_failed"))) as ssh:
-            first = await rr.observe("fixture", "fixture:site")
-            second = await rr.observe("fixture", "fixture:site")
+            first = await site_adapter.observe_site_resources("fixture", "fixture:site")
+            second = await site_adapter.observe_site_resources("fixture", "fixture:site")
             self.assertEqual(first["state"], "UNAVAILABLE")
             self.assertTrue(second["cached"])
             ssh.assert_awaited_once()
 
+    async def test_generic_observer_without_wordpress_and_namespace_isolation(self):
+        target = {"host": "fixture.invalid", "port": 22, "username": "operator"}
+        guard = "set -eu; set -o pipefail; test -d /; "
+        def resolve(target_id, scope_id):
+            return target, "/", guard
+        with patch.object(rr, "ssh", new=AsyncMock(return_value="4 0.5 1000000 1000000 100")) as ssh:
+            first = await rr.observe("fixture", "host", resolve=resolve, namespace="linux")
+            second = await rr.observe("fixture", "host", resolve=resolve, namespace="linux")
+            third = await rr.observe("fixture", "host", resolve=resolve, namespace="other")
+            self.assertEqual(first["state"], "OBSERVED")
+            self.assertTrue(second["cached"])
+            self.assertFalse(third["cached"])
+            self.assertEqual(ssh.await_count, 2)
+            self.assertNotIn("wp ", ssh.await_args.args[1])
+
+    async def test_generic_resolver_failure_prevents_probe(self):
+        def denied(*args):
+            raise ValueError("scope_not_enrolled")
+        with patch.object(rr, "ssh", new=AsyncMock()) as ssh:
+            result = await rr.observe("fixture", "host", resolve=denied, namespace="linux")
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            ssh.assert_not_awaited()
+
+    def test_resource_core_has_no_application_adapter_imports(self):
+        import ast
+        from pathlib import Path
+        imports = set()
+        for node in ast.walk(ast.parse(Path(rr.__file__).read_text())):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imports.add((node.module or "").split(".")[0])
+        self.assertTrue(imports <= {"asyncio", "hashlib", "ipaddress", "math", "os",
+                                   "shlex", "re", "time", "ssh_binding", "providers"}, imports)
+
     async def test_invalid_scope_never_connects(self):
-        with patch.object(rr, "scope_for", side_effect=ValueError("denied")), patch.object(
+        with patch.object(site_adapter, "scope_for", side_effect=ValueError("denied")), patch.object(
                 rr, "ssh", new=AsyncMock()) as ssh:
-            self.assertEqual((await rr.observe("fixture", "unknown"))["state"], "UNAVAILABLE")
+            self.assertEqual((await site_adapter.observe_site_resources("fixture", "unknown"))["state"], "UNAVAILABLE")
             ssh.assert_not_awaited()
 
 
