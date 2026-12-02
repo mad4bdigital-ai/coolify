@@ -90,8 +90,41 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
                 bad = run(origin, env)
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertEqual(bad.stdout, b"")
-            (root / "wp-content/uploads").rmdir()
-            self.assertNotEqual(run("https://fixture.invalid", "production").returncode, 0)
+            uploads = root / "wp-content/uploads"
+            uploads.rmdir()
+            for kind in ("missing", "file", "symlink"):
+                if kind == "file":
+                    uploads.write_text("not a directory")
+                elif kind == "symlink":
+                    uploads.unlink()
+                    outside = Path(tmp) / "outside"
+                    outside.mkdir()
+                    uploads.symlink_to(outside, target_is_directory=True)
+                bad = run("https://fixture.invalid", "production")
+                self.assertNotEqual(bad.returncode, 0, kind)
+                self.assertEqual(bad.stdout, b"", kind)
+
+    async def test_separate_scope_check_also_requires_existing_directory(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from remote_transport import assert_scope
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "site"
+            root.joinpath("wp-content").mkdir(parents=True)
+            calls = []
+            async def local_ssh(target, command, **kwargs):
+                calls.append(command)
+                result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=5)
+                if result.returncode:
+                    raise ValueError("remote_execution_failed")
+                return result.stdout.decode().strip()
+            scope = {"root": str(root), "origin": "https://fixture.invalid"}
+            with patch("remote_transport.ssh", side_effect=local_ssh):
+                with self.assertRaisesRegex(ValueError, "remote_execution_failed"):
+                    await assert_scope({}, scope)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("realpath -e", calls[0])
 
     async def test_failed_coalesced_probe_is_cached_without_extra_connection(self):
         target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}

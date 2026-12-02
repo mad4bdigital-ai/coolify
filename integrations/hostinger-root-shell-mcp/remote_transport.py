@@ -175,7 +175,8 @@ def scope_identity_guard(scope):
     root, origin, environment, wp = _scope_identity_spec(scope)
     return (
         'set -eu; set -o pipefail; '
-        'actual=$(realpath -- ' + shlex.quote(root + "/wp-content/uploads") + '); '
+        'test -d ' + shlex.quote(root + "/wp-content/uploads") + ' || exit 31; '
+        'actual=$(realpath -e -- ' + shlex.quote(root + "/wp-content/uploads") + '); '
         '[[ "$actual" = ' + shlex.quote(root + "/wp-content/uploads") + ' ]] || exit 31; '
         'home=$(' + wp + ' option get home); '
         'while [[ "$home" = */ ]]; do home="\u0024{home%/}"; done; '
@@ -195,7 +196,8 @@ async def assert_scope(target, scope, *, deadline=None, stop_check=None):
         return await ssh(target, command, **options)
 
     root, expected_origin, expected_environment, wp = _scope_identity_spec(scope)
-    actual = await check("realpath " + shlex.quote(root + "/wp-content/uploads"))
+    uploads = shlex.quote(root + "/wp-content/uploads")
+    actual = await check("test -d " + uploads + " && realpath -e -- " + uploads)
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
     origin = await check(wp + " option get home")
