@@ -260,7 +260,8 @@ def observe():
     # Preserve all identities, states and mount summaries. Discard unrelated
     # daemon metadata before it enters bounded durable job output.
     return [{"Id": row["Id"], "State": row["State"],
-             "Mounts": [{key: mount[key] for key in ("Type", "Source", "Destination")}
+             "Mounts": [{**{key: mount[key] for key in ("Type", "Source", "Destination")},
+                         **({"Name": mount.get("Name")} if mount["Type"] == "volume" else {})}
                         for mount in row["Mounts"]]} for row in rows]
 
 first = observe()
@@ -293,9 +294,17 @@ def parse_docker_inventory(raw):
                     or not isinstance(source, str)
                     or (kind in ("bind", "volume") and not source.startswith("/"))):
                 raise ValueError("invalid_docker_mount")
-            mounts.append({"type": kind, "source": source, "destination": destination})
+            projected = {"type": kind, "source": source, "destination": destination}
+            if kind == "volume":
+                name = mount.get("Name")
+                # A source path is not the native Docker volume identity.
+                # Missing or malformed names must not certify dependency absence.
+                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                    raise ValueError("invalid_docker_volume_identity")
+                projected["name"] = name
+            mounts.append(projected)
         containers[identity] = {"id": identity, "state": row["State"],
-                                "mounts": sorted(mounts, key=lambda x: (x["type"], x["source"], x["destination"]))}
+                                "mounts": sorted(mounts, key=lambda x: (x["type"], x["source"], x["destination"], x.get("name", "")))}
     return [containers[key] for key in sorted(containers)]
 
 

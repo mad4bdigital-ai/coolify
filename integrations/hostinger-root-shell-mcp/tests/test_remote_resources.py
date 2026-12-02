@@ -340,6 +340,28 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("observation_sha256", observed)
             execute.assert_awaited_once()
 
+    async def test_native_volume_identity_is_preserved_and_compared(self):
+        import json
+        mount = {"Type": "volume", "Source": "/fixture/shared", "Destination": "/data",
+                 "Name": "volume-a"}
+        rows = [self.row(mounts=[mount])]
+        observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt(rows)))
+        self.assertEqual(observed["state"], "OBSERVED")
+        self.assertEqual(observed["containers"][0]["mounts"][0]["name"], "volume-a")
+        changed = [self.row(mounts=[{**mount, "Name": "volume-b"}])]
+        receipt = self.receipt(rows)
+        receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+                                        "first": rows, "second": changed})
+        observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt))
+        self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+        self.assertFalse(observed["dependency_absence_verified"])
+        self.assertEqual(observed["containers"], [])
+        for name in (None, "", "../invalid"):
+            invalid = [self.row(mounts=[{**mount, "Name": name}])]
+            observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt(invalid)))
+            self.assertEqual(observed["state"], "UNAVAILABLE")
+            self.assertFalse(observed["snapshot_consistent"])
+
     async def test_invalid_and_duplicate_rows_fail_closed(self):
         for rows in ([self.row(), self.row()], [{"Id": "short"}],
                      [self.row(mounts=[{"Type": "bind", "Source": "relative", "Destination": "/app"}])],
