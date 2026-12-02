@@ -588,6 +588,13 @@ async def _submit_native_workflow_batch(batch_id, operations):
 
 
 @server.tool()
+async def get_coolify_provider_capabilities() -> dict:
+    """Discover compatible read-only Coolify schemas from an optional configured provider."""
+    from coolify_provider import discover
+    return await discover()
+
+
+@server.tool()
 def get_adaptive_workflow_operation_catalog() -> dict:
     """Discover executable workflow kinds and native adapter readiness."""
     from native_operations import catalog, acceptance_catalog
