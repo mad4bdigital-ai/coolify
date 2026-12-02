@@ -41,7 +41,11 @@ async def smoke():
                 assert remote_capacity["state"] == "UNAVAILABLE" and remote_capacity["quota_verified"] is False
                 adapters = response(await session.call_tool("get_adaptive_workflow_operation_catalog", {}))
                 assert adapters["native_adapters"][0]["operation"] == "artifact_delivery"
-                assert all(adapter["workflow_dispatch_supported"] for adapter in adapters["native_adapters"])
+                assert all(adapter["workflow_dispatch_supported"] for adapter in adapters["native_adapters"] if adapter["provider"] == "registry")
+                external = next(adapter for adapter in adapters["native_adapters"] if adapter["operation"] == "coolify_deployment_readback")
+                assert external["workflow_dispatch_supported"] is False
+                discovery = response(await session.call_tool("get_coolify_provider_capabilities", {}))
+                assert discovery["state"] == "UNAVAILABLE" and discovery["capabilities"] == []
                 assert "registered_readback" in adapters["acceptance"]
                 assert {"artifact_delivery", "row_reconciliation", "database_import", "sql_execute", "template_cas"} <= {adapter["operation"] for adapter in adapters["native_adapters"]}
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))

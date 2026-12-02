@@ -306,6 +306,26 @@ for _operation in ("database_import", "sql_execute"):
         "validate": _validate_sql, "execute": _execute_sql}
 
 
+import coolify_provider
+
+_ADAPTERS["coolify_deployment_readback"] = {
+    "spec": {"operation": "coolify_deployment_readback", "provider": "coolify",
+             "parameters": ["target_id", "scope_id", "deployment_uuid", "expected_commit"],
+             "acceptance": "exact_deployment_application_commit_finished",
+             "effect": "provider_readback", "automatic_retry": False},
+    "validate": coolify_provider.validate, "execute": coolify_provider.execute,
+    "verify": coolify_provider.verify, "ready": coolify_provider.configured}
+
+
+def ready(operation):
+    adapter = _ADAPTERS.get(operation)
+    return adapter is not None and ("ready" not in adapter or adapter["ready"]())
+
+
+def provider(operation):
+    return _ADAPTERS[operation]["spec"]["provider"]
+
+
 def catalog():
     return {name: dict(adapter["spec"]) for name, adapter in _ADAPTERS.items()}
 

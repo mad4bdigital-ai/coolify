@@ -345,3 +345,28 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                      observe_remote=AsyncMock(return_value={"state": "UNAVAILABLE"}))
         self.assertEqual(result["dispatch"]["submitted_intents"], [])
         self.assertEqual(result["dispatch"]["deferred"]["a"], "remote_capacity_unverified")
+
+
+    async def test_provider_readback_defers_without_binding_and_releases_dependency(self):
+        import coolify_provider as cp
+        from unittest.mock import AsyncMock
+        args = {"operation": "coolify_deployment_readback", "target_id": "coolify", "scope_id": "application",
+                "deployment_uuid": "deployment", "expected_commit": "a" * 40}
+        self.create([{"id": "deployment", "kind": "native", "args": args}, read("after", ["deployment"])])
+        probe = AsyncMock(return_value={"state": "UNAVAILABLE"})
+        with patch.object(cp, "binding", return_value=None):
+            report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
+        self.assertEqual(report["dispatch"]["deferred"]["deployment"], "native_adapter_unavailable")
+        self.assertFalse(self.calls)
+        with patch.object(cp, "binding", return_value=("https://fixture.invalid/mcp", "fixture")):
+            await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
+        probe.assert_not_awaited()
+        self.finish(self.calls[0])
+        self.records[self.calls[0]]["items"][0]["execution_evidence"].update(
+            application_effect_state="VERIFIED", native_receipt={
+                "contract": cp.CONTRACT, "state": "VERIFIED", "intent_sha256": cp._digest(args),
+                "deployment_uuid": "deployment", "application_uuid": "application", "commit": "a" * 40,
+                "status": "finished", "mutation_performed": False, "automatic_retry": False})
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
+        self.assertEqual(report["nodes"]["deployment"]["state"], "verified")
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["after"])

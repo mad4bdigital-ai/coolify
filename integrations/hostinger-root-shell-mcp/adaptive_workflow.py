@@ -540,11 +540,15 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):
                 deferred[name] = "opaque_write_claim"
                 continue
-            if kind == "native" and submit_native is None:
-                deferred[name] = "native_adapter_unavailable"
-                continue
+            external_provider = False
+            if kind == "native":
+                from native_operations import ready, provider
+                if submit_native is None or not ready(args["operation"]):
+                    deferred[name] = "native_adapter_unavailable"
+                    continue
+                external_provider = provider(args["operation"]) != "registry"
             resource_group = None
-            if observe_remote and kind != "shell":
+            if observe_remote and kind != "shell" and not external_provider:
                 from remote_resources import dispatch_limit
                 target_id, scope_id = args["target_id"], args["scope_id"]
                 key = (target_id, scope_id)
@@ -590,7 +594,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             record["revision"] += 1
             _save(directory, record)
             dispatched.append(name)
-            if observe_remote and kind != "shell" and node["state"] in ACTIVE:
+            if resource_group is not None and node["state"] in ACTIVE:
                 target_counts[resource_group] += 1
             slots -= 1
             claims = _active_claims()
