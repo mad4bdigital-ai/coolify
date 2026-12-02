@@ -147,15 +147,32 @@ async def _request_gate(request):
 
 async def _response_gate(response):
     status = response.status_code
-    if status not in (401, 403, 429, 503):
+    if status not in (401, 403, 408, 429, 500, 502, 503, 504):
         return
     now = time.time()
+    # Responses from concurrent streams in the same MCP session may arrive
+    # after the first rejection. Never weaken an existing access denial or
+    # shorten an already recorded Retry-After deadline.
+    blocked = admission_block()
+    if blocked in ("provider_authentication_or_access_denied", "provider_backpressure_state_invalid"):
+        raise ProviderDeferred(blocked)
     if status in (401, 403):
         reason = "provider_authentication_or_access_denied"
         until = None
     else:
         reason = "provider_rate_limited" if status == 429 else "provider_unavailable"
         until = _retry_not_before(response.headers.get("Retry-After"), now, 60 if status == 429 else 30)
+        if blocked in ("provider_rate_limited", "provider_unavailable"):
+            try:
+                previous = json.loads((_gate_directory() / "backpressure.json").read_text())
+                prior_until = previous["retry_not_before"]
+                if type(prior_until) not in (int, float) or not math.isfinite(prior_until):
+                    raise ValueError("invalid_retry_deadline")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                raise ProviderDeferred("provider_backpressure_state_invalid") from None
+            until = max(until, prior_until)
+            if blocked == "provider_rate_limited":
+                reason = blocked
     _persist_backpressure(reason, until, now, status)
     raise ProviderDeferred(reason)
 

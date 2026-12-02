@@ -28,6 +28,46 @@ class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
                 with cp._session_gate():
                     self.assertIsNone(cp.admission_block())
 
+    async def test_transient_http_failures_persist_backpressure(self):
+        import tempfile
+        import json
+        from pathlib import Path
+        import shell_jobs
+        for status in (408, 500, 502, 503, 504):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                    patch.object(cp.time, "time", return_value=1000):
+                with cp._session_gate():
+                    with self.assertRaisesRegex(cp.ProviderDeferred, "provider_unavailable"):
+                        await cp._response_gate(SimpleNamespace(status_code=status, headers={"Retry-After": "120"}))
+                state = json.loads((cp._gate_directory() / "backpressure.json").read_text())
+                self.assertEqual(state["retry_not_before"], 1120)
+                self.assertEqual(state["http_status"], status)
+                self.assertFalse(state["automatic_retry"])
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_unavailable"):
+                    await cp._request_gate(None)
+
+    async def test_late_responses_never_weaken_active_backpressure(self):
+        import tempfile
+        import json
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                for status, headers, reason, deadline in (
+                    (429, {"Retry-After": "180"}, "provider_rate_limited", 1180),
+                    (502, {}, "provider_rate_limited", 1180),
+                    (503, {"Retry-After": "300"}, "provider_rate_limited", 1300),
+                    (403, {}, "provider_authentication_or_access_denied", None),
+                    (429, {"Retry-After": "600"}, "provider_authentication_or_access_denied", None),
+                ):
+                    with self.assertRaisesRegex(cp.ProviderDeferred, reason):
+                        await cp._response_gate(SimpleNamespace(status_code=status, headers=headers))
+                    state = json.loads((cp._gate_directory() / "backpressure.json").read_text())
+                    self.assertEqual(state["retry_not_before"], deadline)
+                    self.assertEqual(cp.admission_block(), reason)
+                    self.assertFalse(state["automatic_retry"])
+
     async def test_access_denied_stays_blocked_without_automatic_retry(self):
         import tempfile
         from pathlib import Path
