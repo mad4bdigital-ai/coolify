@@ -406,11 +406,116 @@ async def autonomous_workflow_smoke():
                 print("adaptive_autorun_mcp: explicit_opt_in=true autonomous_dispatch=true attention_stop=true remote_calls=0")
 
 
+async def active_job_service_restart():
+    """Restart the MCP process, not the container; preserve the durable worker."""
+    import socket
+    import subprocess
+    import sys
+    import time
+    from mcp.client.streamable_http import streamablehttp_client
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {**os.environ, "SHELL_SSH_HOST": "example.invalid",
+               "SHELL_JOB_DIRECTORY": str(root / "jobs"),
+               "INFRA_REGISTRY_FILE": "/app/infrastructure-registry.json",
+               "SHELL_REMOTE_RETENTION_INTERVAL_SECONDS": "0"}
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        entry = """
+import asyncio, sys
+from pathlib import Path
+import server
+from shell_jobs import recover_active_jobs
+def fixture(command, key_path):
+    code = "from pathlib import Path; import time,sys; p=Path(sys.argv[1]); f=p.open('a'); f.write('started\\n'); f.close(); time.sleep(4); print('restart_result')"
+    return [sys.executable, "-c", code, sys.argv[1]]
+server._root_shell_argv = fixture
+server.available_keys = lambda: {"fixture": Path("/fixture/key")}
+server.server.settings.host = "127.0.0.1"
+server.server.settings.port = int(sys.argv[2])
+report = recover_active_jobs()
+Path(sys.argv[3]).write_text(str(report["preserved_active"]))
+asyncio.run(server.run_registry_service())
+"""
+        url = f"http://127.0.0.1:{port}/mcp"
+        marker = root / "starts"
+        recovery = root / "recovery"
+        processes = []
+
+        async def launch():
+            process = subprocess.Popen([sys.executable, "-c", entry, str(marker), str(port), str(recovery)],
+                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            processes.append(process)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.close()
+                    await writer.wait_closed()
+                    return process
+                except OSError:
+                    assert process.poll() is None and time.monotonic() < deadline
+                    await asyncio.sleep(.05)
+
+        async def stop(process):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    await asyncio.to_thread(process.wait, timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    await asyncio.to_thread(process.wait)
+
+        try:
+            first = await launch()
+            batch_id = uuid.uuid4().hex
+            request = {"batch_id": batch_id, "default_key_name": "fixture",
+                       "default_timeout_seconds": 15, "jobs": [{"command": "printf restart"}]}
+            async with streamablehttp_client(url) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    initial = response(await session.call_tool("start_shell_batch", request))
+                    assert initial["submission_counts"]["submitted"] == 1, initial
+                    job_id = initial["items"][0]["job_id"]
+                    deadline = time.monotonic() + 3
+                    while not marker.exists():
+                        assert time.monotonic() < deadline
+                        await asyncio.sleep(.05)
+                    status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
+                    assert status["state"] == "running", status
+            await stop(first)
+            await launch()
+            assert recovery.read_text() == "1", recovery.read_text()
+            async with streamablehttp_client(url) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    replay = response(await session.call_tool("start_shell_batch", request))
+                    assert replay["items"][0]["job_id"] == job_id, replay
+                    deadline = time.monotonic() + 12
+                    while True:
+                        status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
+                        if status["state"] == "completed":
+                            break
+                        assert time.monotonic() < deadline, status
+                        await asyncio.sleep(.1)
+                    assert status["stdout"] == "restart_result\n", status
+                    assert marker.read_text() == "started\n", marker.read_text()
+                    assert status["local_drain"]["local_streams_drained"] is True
+                    assert len(list((root / "jobs").glob("[0-9a-f]" * 32))) == 1
+            print("active_job_service_restart: preserved_active=1 original_job_id=true execution_count=1 complete_drain=true remote_calls=0")
+        finally:
+            for process in reversed(processes):
+                await stop(process)
+
+
 async def main():
     await smoke()
     await autonomous_workflow_smoke()
     await root_shell_lifecycle()
     await streamable_http_header_deadline()
+    await active_job_service_restart()
 
 
 if __name__ == "__main__":
