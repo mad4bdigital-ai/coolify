@@ -60,6 +60,12 @@ services:
           create_host_path: false
     expose:
       - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:8000/healthz\u0027, timeout=2); assert r.status == 200"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
     networks: [shell-private, default]
     read_only: true
     tmpfs:
@@ -71,7 +77,11 @@ services:
   shell-oauth:
     image: ghcr.io/babs/mcp-auth-proxy:2.1.0
     restart: unless-stopped
-    depends_on: [shell-mcp, oauth-redis]
+    depends_on:
+      shell-mcp:
+        condition: service_healthy
+      oauth-redis:
+        condition: service_healthy
     environment:
       PROD_MODE: "true"
       # Non-expiring DCR client_id for long-lived ChatGPT MCP connections.

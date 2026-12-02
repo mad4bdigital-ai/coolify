@@ -283,6 +283,9 @@ server.server.run(transport="streamable-http")
                     assert process.poll() is None and time.monotonic() < deadline, "HTTP fixture did not start"
                     await asyncio.sleep(.05)
             url = f"http://127.0.0.1:{port}/mcp"
+            async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+                health = await client.get(f"http://127.0.0.1:{port}/healthz")
+                assert health.status_code == 200 and health.json() == {"status": "ready"}
             async with streamablehttp_client(url) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     initialized = await session.initialize()
@@ -306,6 +309,7 @@ server.server.run(transport="streamable-http")
                     header_elapsed = time.monotonic() - begin
                     assert reply.status_code == 200
                     assert reply.headers["content-type"].startswith("text/event-stream"), reply.headers
+                    assert len(reply.headers["x-registry-trace-id"]) == 32
                     assert header_elapsed < 5, header_elapsed
                     body = (await reply.aread()).decode()
                 elapsed = time.monotonic() - begin

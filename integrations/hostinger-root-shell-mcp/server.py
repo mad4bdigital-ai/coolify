@@ -13,6 +13,8 @@ import os
 import shlex
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
+from starlette.responses import JSONResponse
+from transport_diagnostics import TransportDiagnostics
 from registry import inventory_response
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
@@ -49,7 +51,14 @@ def available_keys() -> dict[str, Path]:
 KNOWN_HOSTS = "/run/secrets/hostinger_known_hosts"
 MAX_OUTPUT = 256 * 1024
 
-server = FastMCP(
+class RegistryFastMCP(FastMCP):
+    def streamable_http_app(self):
+        app = super().streamable_http_app()
+        app.add_middleware(TransportDiagnostics)
+        return app
+
+
+server = RegistryFastMCP(
     "Hostinger VPS root shell",
     host="0.0.0.0",
     port=8000,
@@ -60,6 +69,12 @@ server = FastMCP(
     stateless_http=True,
     instructions="Root-level shell on the enrolled VPS. All commands run as root via SSH. Commands may change or delete production data. Never claim commands are read-only unless they are.",
 )
+
+@server.custom_route("/healthz", methods=["GET"], include_in_schema=False)
+async def transport_health(request):
+    """Private backend transport readiness; no inventory or credentials."""
+    return JSONResponse({"status": "ready"})
+
 
 @server.tool()
 def list_infrastructure_targets(environment: str = "", kind: str = "") -> dict:

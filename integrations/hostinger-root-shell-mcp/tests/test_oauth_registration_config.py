@@ -35,6 +35,11 @@ class TestOAuthClientRegistrationConfig(unittest.TestCase):
     def test_proxy_version_supports_zero_as_never_expire(self):
         self.assertIn("image: ghcr.io/babs/mcp-auth-proxy:2.1.0", self.service)
 
+    def test_proxy_waits_for_backend_readiness(self):
+        self.assertIn("shell-mcp:\n        condition: service_healthy", self.service)
+        self.assertIn("oauth-redis:\n        condition: service_healthy", self.service)
+        self.assertIn("http://127.0.0.1:8000/healthz", self.other_services)
+
     def test_oauth_protection_unchanged(self):
         self.assertIn('PROD_MODE: "true"', self.service)
         for required in (
