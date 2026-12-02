@@ -129,6 +129,41 @@ _CHUNK_WORKSPACE = Path(os.environ.get("MIGRATION_CHUNK_WORKSPACE", "/var/lib/ma
 
 
 @server.tool()
+async def discover_row_reconciliation_workflow(target_id: str, scope_id: str,
+                                               desired_rows: list[dict], plan_id: str = "",
+                                               max_parallel: int | None = None) -> dict:
+    """Read target row digests and generate only missing/different row CAS tasks.
+
+    Desired rows: id, table, full key, values, expected_row_digest, optional mode
+    (ensure, insert_missing, update_only). Expected digest uses destination
+    row canonicalization. Without plan_id, preview only; with plan_id, save
+    an immutable DAG if all reads are conclusive and gaps exist. No execution.
+    """
+    from batch_reconciliation import discover_row_gaps
+    from adaptive_workflow import create
+    from remote_transport import list_readback_operations
+    try:
+        if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
+            raise ValueError("invalid_max_parallel")
+        if plan_id and not re.fullmatch(r"[0-9a-f]{32}", plan_id):
+            raise ValueError("invalid_plan_id")
+        report, tasks = await discover_row_gaps(target_id, scope_id, desired_rows)
+        report["workflow_saved"] = False
+        if plan_id and report["state"] == "READY":
+            catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+            report["workflow"] = create(plan_id, tasks, max_parallel, 1, catalog)
+            report["workflow_saved"] = True
+        return report
+    except ValueError as exc:
+        # Validation errors contain no row values; only expose a known shape.
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-zA-Z0-9_:.\-]{1,160}", code) else "row_gap_validation_failed",
+                "remote_mutation_performed": False}
+    except (OSError, KeyError, TypeError):
+        return {"error": "row_gap_planning_unavailable", "remote_mutation_performed": False}
+
+
+@server.tool()
 async def remote_wordpress_operation(target_id: str, scope_id: str,
                                      operation: str) -> dict:
     """Execute native maintenance operations via the site's enrolled SSH identity."""

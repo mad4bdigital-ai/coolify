@@ -47,6 +47,8 @@ async def smoke():
                 discovery = response(await session.call_tool("get_coolify_provider_capabilities", {}))
                 assert discovery["state"] == "UNAVAILABLE" and discovery["capabilities"] == []
                 assert "registered_readback" in adapters["acceptance"]
+                gaps = response(await session.call_tool("discover_row_reconciliation_workflow", {"target_id": "fixture", "scope_id": "fixture:site", "desired_rows": []}))
+                assert gaps["error"] == "empty_or_invalid_desired_rows" and gaps["remote_mutation_performed"] is False
                 assert adapters["native_adapters"][0]["effect_model"] == "registered"
                 preview = response(await session.call_tool("preview_adaptive_workflow_dependencies", {"tasks": [
                     {"id": "reader", "kind": "readback", "args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "file_sha256", "filename": "a.zip"}},
