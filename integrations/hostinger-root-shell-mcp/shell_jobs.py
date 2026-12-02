@@ -343,6 +343,45 @@ def diagnose_job_records(directory, data, receipt_present):
     }
 
 
+def project_execution_evidence(data, receipt_present, issues):
+    """Describe existing observations without dispatch, replay or authorization."""
+    state = data.get("state")
+    category = classify_job_outcome(data)["category"]
+    if "FINAL_RECEIPT_UNREADABLE" in issues or "RECEIPT_STATE_CONFLICT" in issues:
+        receipt_state = "INVALID"
+    elif receipt_present:
+        receipt_state = "AVAILABLE"
+    else:
+        receipt_state = "PENDING" if state in ("queued", "running") else "MISSING"
+
+    if receipt_state == "INVALID" or "JOB_ID_MISMATCH" in issues:
+        execution = "UNKNOWN"
+    elif state == "queued" and not receipt_present:
+        execution = "ACCEPTED"
+    elif state == "running" and not receipt_present:
+        execution = "RUNNING_REPORTED"
+    elif receipt_present and category == "PROCESS_EXIT_SUCCESS":
+        execution = "COMPLETED"
+    elif receipt_present and category in ("PROCESS_EXIT_FAILURE", "WORKER_SPAWN_FAILURE"):
+        execution = "FAILED_REPORTED"
+    elif receipt_present and category == "REMOTE_CANCELLATION_REPORTED":
+        execution = "CANCELLATION_REPORTED"
+    else:
+        execution = "UNKNOWN"
+
+    return {
+        "contract": "registry.execution-evidence.v1",
+        "execution_state": execution,
+        "client_connection_state": "UNOBSERVED",
+        "receipt_state": receipt_state,
+        "application_effect_state": "UNKNOWN",
+        "worker_identity_observed": data.get("local_worker_identity_observed") is True,
+        "local_streams_drained": bool(data.get("local_drain")),
+        "automatic_retry": False,
+        "scope": "existing_local_observations",
+    }
+
+
 def local_health_summary():
     """Aggregate local job evidence without returning commands or log contents.
 
@@ -457,6 +496,8 @@ def status(job_id):
     data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
     data["diagnostics"]["issues"].extend(record_issues)
     data["diagnostics"]["evidence_gap_count"] = len(data["diagnostics"]["issues"])
+    data["execution_evidence"] = project_execution_evidence(
+        data, receipt_present, data["diagnostics"]["issues"])
     return data
 
 def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
