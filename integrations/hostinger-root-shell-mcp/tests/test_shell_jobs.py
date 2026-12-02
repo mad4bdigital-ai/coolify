@@ -546,3 +546,50 @@ class DurableJobTests(unittest.TestCase):
                 (job / "worker.pid").write_text(str(os.getpid()))
                 self.assertIn("WORKER_IDENTITY_UNVERIFIED", shell_jobs.status(job.name)["diagnostics"]["issues"])
                 signal.assert_not_called()
+
+    def test_local_health_aggregates_evidence_without_reading_log_contents(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            for char, status, receipt in (
+                ("a", {"state": "running"}, {"state": "completed", "exit_code": 0}),
+                ("b", {"state": "running"}, {"state": "cancelled", "local_worker_exit_verified": False}),
+                ("c", {"state": "running"}, []),
+                ("d", [], None),
+            ):
+                job = root / (char * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(status))
+                if receipt is not None:
+                    (job / "result.json").write_text(json.dumps(receipt))
+                (job / "stdout.log").write_text("private fixture content")
+            (root / "unrelated").mkdir()
+            before = {str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            with patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                report = shell_jobs.local_health_summary()
+            remote.assert_not_called()
+            spawn.assert_not_called()
+            self.assertEqual(report["jobs_seen"], 4)
+            self.assertEqual(report["jobs_with_evidence_gaps"], 3)
+            self.assertEqual(report["state_counts"], {"completed": 1, "cancelled": 1, "recovery_required": 1, "unknown": 1})
+            self.assertEqual(report["issue_counts"]["FINAL_RECEIPT_UNREADABLE"], 1)
+            self.assertEqual(report["issue_counts"]["STATUS_RECORD_UNREADABLE"], 1)
+            self.assertEqual(report["issue_counts"]["LOCAL_SETTLEMENT_PENDING"], 1)
+            self.assertEqual(report["health"], "attention_required")
+            self.assertNotIn("private fixture content", json.dumps(report))
+            self.assertEqual({str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
+
+    def test_local_health_does_not_infer_readiness_from_missing_storage(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp) / "missing"):
+            report = shell_jobs.local_health_summary()
+            self.assertEqual(report["health"], "unavailable")
+            self.assertEqual(report["reason"], "job_store_missing")
+            self.assertFalse(report["remote_effect_verified"])
+
+    def test_local_health_reports_capacity_shortage(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()):
+            report = shell_jobs.local_health_summary()
+            self.assertEqual(report["health"], "attention_required")
+            self.assertFalse(report["capacity"]["capacity_available"])
+            self.assertEqual(report["jobs_seen"], 0)
