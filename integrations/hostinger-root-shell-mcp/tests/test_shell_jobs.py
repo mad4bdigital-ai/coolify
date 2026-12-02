@@ -96,6 +96,54 @@ class DurableJobTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown_containment_backend"):
             shell_jobs._cancel_argv({"containment_backend": "unknown", "argv": ["ssh", "fixture", "true"]}, "a"*32)
 
+    def test_systemd_cancel_observes_original_cgroup_events(self):
+        import shlex
+        import subprocess
+        unit = "mad4b-job-" + "a"*32 + ".service"
+        script = shlex.split(shell_jobs._systemd_cancel(["ssh", "fixture", "true"], "a"*32)[-1])[2]
+        # Exercise the generated shell against a synthetic manager and
+        # original events inode, never the host's systemd or cgroup.
+        manager = (
+            'stat() { printf "cgroup2fs\\n"; }; '
+            'systemctl() { case "$*" in '
+            '*--property=Id*) printf "%s\\n" "$FIXTURE_UNIT";; '
+            '*--property=LoadState*) printf "loaded\\n";; '
+            '*--property=Description*) printf "%s\\n" "$FIXTURE_DESC";; '
+            '*--property=Transient*) printf "yes\\n";; '
+            '*--property=KillMode*) printf "control-group\\n";; '
+            '*--property=InvocationID*) printf "11111111111111111111111111111111\\n";; '
+            '*--property=ControlGroup*) printf "/system.slice/%s\\n" "$FIXTURE_UNIT";; '
+            'stop*) printf "%s\\n" "$FIXTURE_EVENTS" > "$FIXTURE_FILE";; '
+            '*) return 1;; esac; }; '
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp) / "system.slice" / unit / "cgroup.events"
+            events.parent.mkdir(parents=True)
+            local = script.replace("/sys/fs/cgroup", tmp)
+            for content, expected in (("populated 0", 14), ("populated 1", 15),
+                                      ("malformed", 11), ("populated 0\npopulated 1", 11)):
+                events.write_text("populated 1\n")
+                env = {**os.environ, "FIXTURE_UNIT": unit, "FIXTURE_DESC": "MAD4B durable job " + "a"*32,
+                       "FIXTURE_EVENTS": content, "FIXTURE_FILE": str(events)}
+                got = subprocess.run(["bash", "-c", manager + local], env=env,
+                                     capture_output=True, timeout=5)
+                self.assertEqual(got.returncode, expected, got.stderr)
+            events.unlink()
+            got = subprocess.run(["bash", "-c", manager + local], env=env,
+                                 capture_output=True, timeout=5)
+            self.assertEqual(got.returncode, 11, got.stderr)
+            got = subprocess.run(["bash", "-c", manager + local], env={**env, "FIXTURE_DESC": "unrelated"},
+                                 capture_output=True, timeout=5)
+            self.assertEqual(got.returncode, 12, got.stderr)
+
+    def test_systemd_scope_observation_is_not_tree_or_effect_verification(self):
+        for code, empty in ((14, True), (15, False)):
+            evidence = shell_jobs._remote_cancel_evidence(code)
+            self.assertIs(evidence["containment_scope_empty_observed"], empty)
+            self.assertFalse(evidence["remote_process_tree_verified"])
+            self.assertFalse(evidence["effect_verified"])
+        self.assertNotIn("containment_scope_empty_observed", shell_jobs._remote_cancel_evidence(11))
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

@@ -442,7 +442,27 @@ def _systemd_cancel(argv, job_id):
         '[[ "$load" = loaded ]] || exit 13; '
         'desc=$(systemctl show --property=Description --value "$unit") || exit 12; '
         '[[ "$id" = "$unit" && "$desc" = ' + shlex.quote(description) + ' ]] || exit 12; '
+        'transient=$(systemctl show --property=Transient --value "$unit") || exit 12; '
+        'mode=$(systemctl show --property=KillMode --value "$unit") || exit 12; '
+        '[[ "$transient" = yes && "$mode" = control-group ]] || exit 12; '
+        'invocation=$(systemctl show --property=InvocationID --value "$unit") || exit 12; '
+        '[[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || exit 12; '
+        'cg=$(systemctl show --property=ControlGroup --value "$unit") || exit 12; '
+        # Only inspect the exact default system.slice unit on cgroup v2.
+        # Pin the original events inode before stop. Missing, removed or
+        # unreadable cgroups are not evidence of an empty subtree.
+        'observable=0; '
+        'if [[ "$cg" = "/system.slice/$unit" ]] && '
+        '[[ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ]]; then '
+        'events="/sys/fs/cgroup$cg/cgroup.events"; '
+        'if [[ -f "$events" && ! -L "$events" ]] && { exec 9< "$events"; } 2>/dev/null; then observable=1; fi; fi; '
+        'current=$(systemctl show --property=InvocationID --value "$unit") || exit 12; '
+        '[[ "$current" = "$invocation" ]] || exit 12; '
         'systemctl stop "$unit" >/dev/null 2>&1 || exit 12; '
+        '[[ "$observable" = 1 ]] || exit 11; '
+        'contents=$(cat <&9 2>/dev/null) || exit 11; '
+        'if grep -qx "populated 0" <<< "$contents" && ! grep -qx "populated 1" <<< "$contents"; then exit 14; fi; '
+        'if grep -qx "populated 1" <<< "$contents" && ! grep -qx "populated 0" <<< "$contents"; then exit 15; fi; '
         'exit 11'
     )
     return argv[:-1] + ["bash -lc " + shlex.quote(script)]
@@ -1204,6 +1224,10 @@ def _remote_cancel_evidence(returncode):
         observation = "SYSTEMD_UNIT_IDENTITY_OR_STOP_UNCONFIRMED"
     elif returncode == 13:
         observation = "SYSTEMD_UNIT_NOT_LOADED"
+    elif returncode == 14:
+        observation = "SYSTEMD_CGROUP_EMPTY_OBSERVED"
+    elif returncode == 15:
+        observation = "SYSTEMD_CGROUP_POPULATED_AFTER_STOP"
     elif returncode == 8:
         observation = "PROCESS_GROUP_STILL_OBSERVED"
     elif returncode == 9:
@@ -1222,6 +1246,8 @@ def _remote_cancel_evidence(returncode):
         "contract": "registry.remote-cancel-observation.v1",
         "observation": observation,
         "remote_exit_code": returncode,
+        **({"containment_scope_empty_observed": returncode == 14}
+           if returncode in (14, 15) else {}),
         "remote_process_tree_verified": False,
         "effect_verified": False,
     }
@@ -1306,7 +1332,7 @@ def cancel(job_id):
                                     "remote_cancel_observation": _remote_cancel_evidence(remote.returncode),
                                     "remote_process_tree_verified": False})
         return status(job_id)
-    if remote.returncode not in ((11,) if payload.get("containment_backend") == "systemd" else (0, 10)):
+    if remote.returncode not in ((11, 14) if payload.get("containment_backend") == "systemd" else (0, 10)):
         return {**status(job_id), "cancel_error": "remote_process_not_confirmed",
                 "remote_exit_code": remote.returncode,
                 "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)}
@@ -1501,7 +1527,7 @@ def recover_active_jobs():
             remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
             _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
-            if remote.returncode in ((11,) if payload.get("containment_backend") == "systemd" else (0, 10)):
+            if remote.returncode in ((11, 14) if payload.get("containment_backend") == "systemd" else (0, 10)):
                 outcome = {"state": "interrupted", "remote_cancel_reported": True}
                 recovered += 1
             elif remote.returncode == 6:
