@@ -327,6 +327,79 @@ def diagnose_job_records(directory, data, receipt_present):
     }
 
 
+def local_health_summary():
+    """Aggregate local job evidence without returning commands or log contents.
+
+    A missing root is not proof of readiness. Concurrent changes make this
+    an observational snapshot rather than an admission or verification grant.
+    """
+    from collections import Counter
+    states, issues = Counter(), Counter()
+    report = {
+        "contract": "registry.shell-job-health.v1",
+        "scope": "local_records_only",
+        "remote_effect_verified": False,
+        "mutation_performed": False,
+        "jobs_seen": 0,
+        "jobs_with_evidence_gaps": 0,
+        "state_counts": {},
+        "issue_counts": {},
+        "capacity": None,
+    }
+    if not ROOT.is_dir():
+        report.update(health="unavailable", reason="job_store_missing")
+        return report
+    try:
+        report["capacity"] = resource_status()
+        for directory in ROOT.iterdir():
+            try:
+                if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                    continue
+            except (ValueError, FileNotFoundError):
+                continue
+            report["jobs_seen"] += 1
+            record_issues = []
+            try:
+                data = json.loads((directory / "status.json").read_text())
+                if not isinstance(data, dict):
+                    raise ValueError("invalid_status")
+            except (OSError, ValueError):
+                states["unknown"] += 1
+                issues["STATUS_RECORD_UNREADABLE"] += 1
+                report["jobs_with_evidence_gaps"] += 1
+                continue
+            receipt_present = False
+            try:
+                receipt = json.loads((directory / "result.json").read_text())
+                receipt_present = True
+                if not isinstance(receipt, dict):
+                    raise ValueError("invalid_receipt")
+                data.update(receipt)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                receipt_present = True
+                data["state"] = "recovery_required"
+                record_issues.append("FINAL_RECEIPT_UNREADABLE")
+            data["local_drain"] = _local_drain_evidence(directory)
+            state = data.get("state")
+            known = ("queued", "running", "completed", "failed", "timed_out",
+                     "cancelled", "interrupted", "recovery_required")
+            states[state if state in known else "unknown"] += 1
+            record_issues.extend(diagnose_job_records(directory, data, receipt_present)["issues"])
+            if record_issues:
+                report["jobs_with_evidence_gaps"] += 1
+                issues.update(set(record_issues))
+    except OSError:
+        report.update(health="unavailable", reason="job_store_unreadable")
+    else:
+        report["health"] = ("attention_required" if issues or not report["capacity"]["capacity_available"]
+                            else "no_local_record_issues_observed")
+    report["state_counts"] = dict(states)
+    report["issue_counts"] = dict(issues)
+    return report
+
+
 def status(job_id):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
