@@ -1,5 +1,6 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import json
+import fcntl
 import tempfile
 import os
 from pathlib import Path
@@ -36,10 +37,42 @@ def resource_status():
     disk = os.statvfs(ROOT)
     free = disk.f_bavail * disk.f_frsize
     # Include both streams and transient replacement files.
-    needed = MIN_FREE_BYTES + 4 * MAX_LOG_BYTES
+    per_job = 4 * MAX_LOG_BYTES
+    reserved = 0
+    pending = 0
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+        except (ValueError, FileNotFoundError):
+            continue
+        try:
+            receipt = json.loads((directory / "result.json").read_text())
+            if (isinstance(receipt, dict)
+                    and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
+                    and (directory / "status.json").is_file()):
+                continue
+        except (OSError, ValueError):
+            pass
+        # Missing or uncertain receipts retain a conservative budget. Do not
+        # assume that a lost SSH connection proves the worker has stopped.
+        budget = per_job
+        try:
+            metadata = json.loads((directory / "status.json").read_text())
+            recorded = metadata.get("storage_reservation_bytes")
+            if type(recorded) is int and recorded > 0:
+                budget = max(budget, recorded)
+        except (OSError, ValueError, AttributeError):
+            pass
+        reserved += budget
+        pending += 1
+    needed = MIN_FREE_BYTES + reserved + per_job
     return {
         "free_bytes": free,
         "required_free_bytes": needed,
+        "pending_reservation_count": pending,
+        "reserved_bytes": reserved,
+        "new_job_reservation_bytes": per_job,
         "capacity_available": free >= needed,
         "response_bytes": MAX_BYTES,
         "log_bytes_per_stream": MAX_LOG_BYTES,
@@ -131,6 +164,17 @@ def _remote_cancel(argv, job_id):
 
 def start(argv, timeout_seconds, key_name):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Serialize admission across processes sharing this job volume. The
+    # directory inode is stable and flock releases automatically on exit.
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _start_locked(argv, timeout_seconds, key_name)
+    finally:
+        os.close(fd)
+
+
+def _start_locked(argv, timeout_seconds, key_name):
     _prune()
     capacity = resource_status()
     if not capacity["capacity_available"]:
@@ -143,7 +187,8 @@ def start(argv, timeout_seconds, key_name):
     payload = {"argv": argv, "timeout": timeout}
     (directory / "input.json").write_text(json.dumps(payload))
     _write(directory / "status.json", {"job_id": job_id, "state": "queued", "key_name": key_name,
-                                       "created_at": datetime.now(timezone.utc).isoformat()})
+                                       "created_at": datetime.now(timezone.utc).isoformat(),
+                                       "storage_reservation_bytes": capacity["new_job_reservation_bytes"]})
     worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True,
