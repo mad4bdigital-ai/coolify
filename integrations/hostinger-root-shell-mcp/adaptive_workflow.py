@@ -1106,9 +1106,22 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             keys = _observation_requests(record, submit_native)
         from remote_resources import dispatch_limit
         for target_id, scope_id in keys:
-            observation = await observe_remote(target_id, scope_id)
+            try:
+                observation = await observe_remote(target_id, scope_id)
+                if not isinstance(observation, dict) or observation.get("state") not in ("OBSERVED", "UNAVAILABLE"):
+                    raise ValueError("invalid_resource_observation")
+                if (observation.get("target_id", target_id) != target_id
+                        or observation.get("scope_id", scope_id) != scope_id):
+                    raise ValueError("resource_observation_identity_mismatch")
+                limit = dispatch_limit(observation)
+            except (OSError, ValueError, TypeError, KeyError, TimeoutError):
+                # A failed observation is not a failed execution. Keep the
+                # affected scope deferred without losing unrelated observations.
+                observation = {"state": "UNAVAILABLE", "target_id": target_id,
+                               "scope_id": scope_id, "reason": "resource_probe_failed"}
+                limit = 0
             observations[(target_id, scope_id)] = {**observation,
-                "dispatch_limit": dispatch_limit(observation)}
+                "dispatch_limit": limit}
     with _lock() as coordinator_fd:
         record = _load(directory)
         if autonomous and not record.get("autorun", {}).get("enabled"):
@@ -1198,6 +1211,10 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                     deferred[name] = "resource_observation_required"
                     continue
                 observation = observations[key]
+                if observation.get("reason") == "resource_probe_failed":
+                    _count("defer_observation")
+                    deferred[name] = "remote_capacity_unverified"
+                    continue
                 limit = dispatch_limit(observation, mutation=kind == "native")
                 resource_group = resolve_identity(target_id)
                 if target_counts[resource_group] >= limit:
