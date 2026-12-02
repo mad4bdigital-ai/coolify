@@ -955,15 +955,23 @@ def start_batch(batch_id, jobs):
     finally:
         os.close(fd)
     for job_id, job in zip(identifiers, jobs):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            result = _admit_job(**job, job_id=job_id)
-            admission = {"state": "rejected" if result.get("state") == "rejected" else "submitted"}
-            if admission["state"] == "rejected":
-                admission["error"] = result.get("error", "admission_rejected")
-        except Exception:
-            # Admission may have started a worker before raising.
-            admission = {"state": "unknown", "error": "admission_unconfirmed"}
-        _write(directory / (job_id + ".json"), admission)
+            # Cancellation and admission share the batch lock.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if (directory / "cancel-request.json").exists():
+                admission = {"state": "rejected", "error": "batch_cancel_requested"}
+            else:
+                try:
+                    result = _admit_job(**job, job_id=job_id)
+                    admission = {"state": "rejected" if result.get("state") == "rejected" else "submitted"}
+                    if admission["state"] == "rejected":
+                        admission["error"] = result.get("error", "admission_rejected")
+                except Exception:
+                    admission = {"state": "unknown", "error": "admission_unconfirmed"}
+            _write(directory / (job_id + ".json"), admission)
+        finally:
+            os.close(fd)
     return batch_status(batch_id)
 
 
@@ -1003,7 +1011,39 @@ def batch_status(batch_id):
     return {"contract": "registry.durable-job-batch.v1", "batch_id": batch_id,
             "items": items, "submission_counts": counts,
             "summary": summarize_execution_observations(observations),
-            "automatic_retry": False}
+            "automatic_retry": False,
+            "cancellation_requested": (directory / "cancel-request.json").exists()}
+
+
+def cancel_batch(batch_id):
+    """Stop further admissions and delegate cancellation of active members."""
+    directory = _batch_path(batch_id)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        report = batch_status(batch_id)
+        marker = directory / "cancel-request.json"
+        if not marker.exists():
+            _write(marker, {"batch_id": batch_id,
+                            "requested_at": datetime.now(timezone.utc).isoformat()})
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    # Do not hold the admission lock during remote cancellation.
+    results = []
+    for item in report["items"]:
+        job_id = item["job_id"]
+        evidence = item["execution_evidence"]
+        if not evidence or evidence.get("execution_state") not in ("ACCEPTED", "RUNNING_REPORTED"):
+            continue
+        try:
+            result = cancel(job_id)
+            results.append({"job_id": job_id,
+                            "execution_evidence": result.get("execution_evidence"),
+                            "cancel_error": result.get("cancel_error")})
+        except (OSError, ValueError, KeyError, TypeError):
+            results.append({"job_id": job_id, "cancel_error": "cancellation_unconfirmed"})
+    return {**batch_status(batch_id), "cancellation_attempts": results}
 
 
 if __name__ == "__main__":

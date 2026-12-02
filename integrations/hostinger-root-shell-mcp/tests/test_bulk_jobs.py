@@ -101,3 +101,38 @@ class BulkJobTests(unittest.TestCase):
             shell_jobs.start_batch(self.batch_id, self.jobs[:1])
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertEqual((root / "_batches").stat().st_mode & 0o777, 0o700)
+
+    def test_cancel_batch_preserves_completed_and_delegates_active_members(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        completed, active = [shell_jobs.ROOT / item["job_id"] for item in report["items"]]
+        (completed / "result.json").write_text(json.dumps({"job_id": completed.name, "state": "completed", "exit_code": 0}))
+        (active / "worker.pid").unlink()
+        with patch.object(shell_jobs, "cancel", return_value={"cancel_error": "remote_state_unconfirmed"}) as cancel:
+            report = shell_jobs.cancel_batch(self.batch_id)
+        cancel.assert_called_once_with(active.name)
+        self.assertTrue(report["cancellation_requested"])
+        self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
+        self.assertEqual(report["cancellation_attempts"][0]["cancel_error"], "remote_state_unconfirmed")
+
+    def test_persisted_cancel_request_blocks_remaining_admissions(self):
+        def admit(**kwargs):
+            marker = shell_jobs._batch_path(self.batch_id) / "cancel-request.json"
+            shell_jobs._write(marker, {"batch_id": self.batch_id})
+            return {"state": "rejected", "error": "fixture"}
+        with patch.object(shell_jobs, "_admit_job", side_effect=admit) as admission:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        admission.assert_called_once()
+        self.assertEqual(report["items"][1]["admission"]["error"], "batch_cancel_requested")
+        self.assertTrue(report["cancellation_requested"])
+
+    def test_cancel_batch_does_not_dispatch_missing_members(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "status.json").unlink()
+        with patch.object(shell_jobs, "cancel") as cancel:
+            report = shell_jobs.cancel_batch(self.batch_id)
+        cancel.assert_not_called()
+        self.assertTrue(report["cancellation_requested"])
+        self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
