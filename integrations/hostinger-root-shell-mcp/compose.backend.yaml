@@ -1,0 +1,96 @@
+# Opt-in standalone backend project. Not a live deployment configuration.
+# Use the original durable volume and exactly one active owner.
+services:
+  shell-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: "${REGISTRY_BACKEND_STOP_GRACE:-45s}"
+    environment:
+      SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
+      SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
+      INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
+      MIGRATION_CHUNK_WORKSPACE: "/run/mad4b/migration-chunks"
+      SHELL_JOB_LOG_BYTES: "${SHELL_JOB_LOG_BYTES:-2097152}"
+      SHELL_JOB_RESPONSE_BYTES: "${SHELL_JOB_RESPONSE_BYTES:-262144}"
+      SHELL_JOB_HISTORY_TARGET: "${SHELL_JOB_HISTORY_TARGET:-500}"
+      SHELL_JOB_MIN_FREE_BYTES: "${SHELL_JOB_MIN_FREE_BYTES:-67108864}"
+      SHELL_SHUTDOWN_WORKER_GRACE_SECONDS: "${SHELL_SHUTDOWN_WORKER_GRACE_SECONDS:-5}"
+      SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS: "${SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS:-300}"
+      SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS: "${SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS:-86400}"
+      SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK: "${SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK:-16}"
+      SHELL_RECEIPT_RECOVERY_INTERVAL_SECONDS: "${SHELL_RECEIPT_RECOVERY_INTERVAL_SECONDS:-30}"
+      SHELL_RECEIPT_RECOVERY_READS_PER_TICK: "${SHELL_RECEIPT_RECOVERY_READS_PER_TICK:-4}"
+      SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS: "${SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS:-60}"
+      SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS: "${SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS:-3600}"
+    volumes:
+      # Long-form binds prevent Coolify from interpreting placeholder text as
+      # Docker's short source:target:mode syntax. No auto-created key paths.
+      - type: bind
+        source: "${SHELL_KEY_DIRECTORY:-/opt/hostinger-shell-mcp/ssh-keys}"
+        target: /run/secrets/ssh-keys
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${ROOT_SSH_KNOWN_HOSTS_PATH:-/opt/hostinger-shell-mcp/known_hosts}"
+        target: /run/secrets/hostinger_known_hosts
+        read_only: true
+        bind:
+          create_host_path: false
+      - /opt/hostinger-shell-mcp/hpanel-tokens:/run/secrets/hostinger-accounts:ro
+      # Prepared per-target identities remain separate from VPS root SSH keys.
+      # Read-only status inspection only: host_keys_candidate is NOT trusted.
+      - type: bind
+        source: "${INFRA_SSH_BINDINGS_SOURCE:-/opt/hostinger-shell-mcp/external-targets}"
+        target: /run/secrets/external-targets
+        read_only: true
+        bind:
+          create_host_path: false
+      # Operator-owned inventory is separate from the image; directory mount
+      # preserves atomic file replacement. No enrollment is inferred.
+      - type: bind
+        source: "${INFRA_REGISTRY_CONFIG_SOURCE:-/opt/hostinger-shell-mcp/registry-config}"
+        target: /run/mad4b/registry
+        read_only: true
+        bind:
+          create_host_path: false
+      # Persistent private chunk staging for resumable artifact transport.
+      - type: volume
+        source: migration-chunks
+        target: /run/mad4b/migration-chunks
+      # Private SQL artifacts; no write enrollment is created by mounting them.
+      - type: bind
+        source: "${MIGRATION_SQL_ARTIFACTS_SOURCE:-/opt/hostinger-shell-mcp/staging-sql-artifacts}"
+        target: /run/mad4b/sql-artifacts
+        read_only: true
+        bind:
+          create_host_path: false
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:8000/healthz\u0027, timeout=2); assert r.status == 200"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    networks:
+      shell-private:
+        aliases: [registry-backend-active]
+      default: {}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+volumes:
+  migration-chunks:
+    external: true
+    name: "${REGISTRY_EXISTING_JOB_VOLUME:?Existing durable job volume required}"
+networks:
+  shell-private:
+    external: true
+    name: "${REGISTRY_PRIVATE_NETWORK:?Existing private internal network required}"

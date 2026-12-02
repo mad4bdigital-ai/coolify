@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Validate opt-in split topology via Compose rendering, without deployment."""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+env = {**os.environ, "SHELL_SSH_HOST": "192.0.2.1",
+       "SHELL_OIDC_CLIENT_ID": "fixture-only", "SHELL_OIDC_CLIENT_SECRET": "fixture-only",
+       "SHELL_PROXY_BASE_URL": "https://registry.example.invalid",
+       "SHELL_TOKEN_SIGNING_SECRET": "fixture-only",
+       "REGISTRY_EXISTING_JOB_VOLUME": "fixture-job-volume",
+       "REGISTRY_OAUTH_STATE_VOLUME": "fixture-auth-volume",
+       "REGISTRY_PRIVATE_NETWORK": "fixture-private-network"}
+
+
+def render(path, project):
+    return json.loads(subprocess.check_output(
+        ["docker", "compose", "--project-name", project, "-f", str(ROOT / path),
+         "config", "--format", "json"], env=env, text=True))
+
+
+def main():
+    original = render("compose.yaml", "registry-baseline")
+    backend = render("compose.backend.yaml", "registry-backend-fixture")
+    gateway = render("compose.gateway.yaml", "registry-gateway-fixture")
+    assert set(backend["services"]) == {"shell-mcp"}
+    assert set(gateway["services"]) == {"shell-oauth", "oauth-redis"}
+    old = original["services"]
+    mcp = backend["services"]["shell-mcp"]
+    oauth = gateway["services"]["shell-oauth"]
+    redis = gateway["services"]["oauth-redis"]
+    assert mcp["environment"] == old["shell-mcp"]["environment"]
+    assert mcp["volumes"] == old["shell-mcp"]["volumes"]
+    assert mcp["read_only"] is True and mcp["cap_drop"] == old["shell-mcp"]["cap_drop"]
+    assert mcp["healthcheck"] == old["shell-mcp"]["healthcheck"]
+    assert "registry-backend-active" in mcp["networks"]["shell-private"]["aliases"]
+    assert backend["volumes"]["migration-chunks"]["external"] is True
+    assert backend["volumes"]["migration-chunks"]["name"] == env["REGISTRY_EXISTING_JOB_VOLUME"]
+    for project in (backend, gateway):
+        network = project["networks"]["shell-private"]
+        assert network["external"] is True and network["name"] == env["REGISTRY_PRIVATE_NETWORK"]
+        assert all(not service.get("ports") for service in project["services"].values())
+    assert oauth["image"] == old["shell-oauth"]["image"]
+    assert {k: v for k, v in oauth["environment"].items() if k != "UPSTREAM_MCP_URL"} == {
+        k: v for k, v in old["shell-oauth"]["environment"].items() if k != "UPSTREAM_MCP_URL"}
+    assert oauth["environment"]["UPSTREAM_MCP_URL"] == "http://registry-backend-active:8000/mcp"
+    assert set(oauth["depends_on"]) == {"oauth-redis"}
+    assert oauth["depends_on"]["oauth-redis"]["condition"] == "service_healthy"
+    assert set(redis["networks"]) == {"oauth-private"}
+    assert gateway["networks"]["oauth-private"]["internal"] is True
+    assert gateway["volumes"]["oauth-state"]["external"] is True
+    assert gateway["volumes"]["oauth-state"]["name"] == env["REGISTRY_OAUTH_STATE_VOLUME"]
+    assert redis["command"] == ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "always"]
+    assert redis["volumes"][0]["target"] == "/data"
+    print("split_topology: separate_projects=true existing_job_volume=true private_network=true no_published_ports=true auth_config_preserved=true")
+
+
+if __name__ == "__main__":
+    main()

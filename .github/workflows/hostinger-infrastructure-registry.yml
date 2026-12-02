@@ -73,3 +73,5 @@ jobs:
         run: bash tests/container_replacement_smoke.sh registry-ci-smoke
       - name: Verify isolated Redis replacement durability
         run: bash tests/redis_replacement_smoke.sh redis:7-alpine
+      - name: Validate opt-in split Registry topology
+        run: python tests/split_topology_smoke.py
