@@ -35,8 +35,11 @@ async def smoke():
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
                             "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
-                            "recheck_adaptive_workflow_verifier"}
+                            "recheck_adaptive_workflow_verifier", "get_root_containment_capabilities"}
                 assert required <= tools.keys(), required - tools.keys()
+                containment = response(await session.call_tool("get_root_containment_capabilities",
+                    {"key_name": "unmounted-fixture"}))
+                assert containment["state"] == "UNAVAILABLE" and containment["containment_verified"] is False
                 remote_capacity = response(await session.call_tool("get_remote_resource_capacity", {"target_id": "fixture", "scope_id": "unknown"}))
                 assert remote_capacity["state"] == "UNAVAILABLE" and remote_capacity["quota_verified"] is False
                 adapters = response(await session.call_tool("get_adaptive_workflow_operation_catalog", {}))

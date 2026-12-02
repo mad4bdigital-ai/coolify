@@ -63,3 +63,36 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(rr, "registered_target", side_effect=ValueError("not enrolled")):
             self.assertEqual(rr.resource_identity("a"), "target:a")
             self.assertNotEqual(rr.resource_identity("a"), rr.resource_identity("b"))
+
+    async def test_containment_probe_reuses_root_authority_and_redacts_output(self):
+        execute = AsyncMock(return_value={"state": "completed", "exit_code": 0,
+                            "output_state": "available", "stdout_truncated": False,
+                            "execution_evidence": {"execution_state": "COMPLETED"},
+                            "stdout": "MAD4B_CONTAINMENT_V1 1 1 0 1 1 1",
+                            "stderr": "private fixture", "request_id": "a"*32})
+        got = await rr.observe_root_containment(execute, "fixture", "a"*32)
+        execute.assert_awaited_once_with(rr._CONTAINMENT_COMMAND, "fixture", 20, "a"*32)
+        self.assertEqual(got["candidate_backends"], ["cgroup_v2", "systemd"])
+        self.assertFalse(got["containment_verified"])
+        self.assertFalse(got["delegation_verified"])
+        self.assertEqual(got["active_backend"], "legacy_process_group")
+        self.assertNotIn("private fixture", str(got))
+
+    async def test_containment_unconfirmed_or_malformed_is_not_capability(self):
+        base = {"state": "completed", "exit_code": 0, "output_state": "available",
+                "stdout_truncated": False, "execution_evidence": {"execution_state": "COMPLETED"},
+                "stdout": "MAD4B_CONTAINMENT_V1 1 1 0 1 1 1"}
+        for changes in ({"stdout": "unexpected banner"}, {"stdout_truncated": True},
+                        {"execution_evidence": {"execution_state": "UNKNOWN"}}, {"exit_code": 255}):
+            result = await rr.observe_root_containment(AsyncMock(return_value={**base, **changes}))
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            self.assertNotIn("candidate_backends", result)
+
+    def test_fixed_containment_command_runs_without_mutation(self):
+        import subprocess
+        result = subprocess.run(["bash", "-c", rr._CONTAINMENT_COMMAND],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observed = rr.parse_containment_observation(result.stdout)
+        self.assertEqual(set(observed), set(rr._CONTAINMENT_FIELDS))
+        self.assertTrue(all(type(v) is bool for v in observed.values()))

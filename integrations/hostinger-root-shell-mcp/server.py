@@ -930,6 +930,17 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
         return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
 
 
+@server.tool()
+async def get_root_containment_capabilities(key_name: str = "", request_id: str = "") -> dict:
+    """Read Linux containment hints through the existing root SSH authority.
+
+    No cgroup creation, scope creation, or change of execution backend.
+    A supplied request ID can recover the same probe without redispatch.
+    """
+    from remote_resources import observe_root_containment
+    return await observe_root_containment(exec_root_shell, key_name, request_id)
+
+
 async def run_registry_service(transport="streamable-http"):
     """Own the coordinator in the server process, not in an HTTP request."""
     from adaptive_workflow import autonomous_loop

@@ -116,3 +116,60 @@ async def observe(target_id, scope_id):
                 if not _LOCKS[stale].locked():
                     _LOCKS.pop(stale, None)
         return {**result, "age_seconds": 0, "cached": False}
+
+
+# Fixed read-only observation; no paths, service names or commands are
+# supplied by the caller. Presence is not permission to create containment.
+_CONTAINMENT_COMMAND = (
+    "LC_ALL=C; export LC_ALL; "
+    'flag() { if "$@" >/dev/null 2>&1; then printf "1 "; else printf "0 "; fi; }; '
+    'printf "MAD4B_CONTAINMENT_V1 "; '
+    'flag test -r /sys/fs/cgroup/cgroup.controllers; '
+    "flag grep -q '^0::' /proc/self/cgroup; "
+    'flag test -w /sys/fs/cgroup; '
+    'flag command -v systemd-run; '
+    'flag command -v systemctl; '
+    'flag systemctl show --property=Version --value; '
+    'printf "\\n"'
+)
+_CONTAINMENT_FIELDS = ("cgroup_v2_visible", "unified_membership_visible",
+                       "cgroup_mount_root_writable", "systemd_run_available",
+                       "systemctl_available", "systemd_manager_query_succeeded")
+
+
+def parse_containment_observation(raw):
+    if not isinstance(raw, str):
+        raise ValueError("invalid_containment_observation")
+    fields = raw.split()
+    if (len(fields) != len(_CONTAINMENT_FIELDS) + 1
+            or fields[0] != "MAD4B_CONTAINMENT_V1"
+            or any(v not in ("0", "1") for v in fields[1:])):
+        raise ValueError("invalid_containment_observation")
+    return dict(zip(_CONTAINMENT_FIELDS, (v == "1" for v in fields[1:])))
+
+
+async def observe_root_containment(execute, key_name="", request_id=""):
+    """Use the existing root-shell authority and durable request lifecycle."""
+    result = await execute(_CONTAINMENT_COMMAND, key_name, 20, request_id)
+    base = {"contract": "registry.containment-capabilities.v1",
+            "state": "UNAVAILABLE", "containment_verified": False,
+            "delegation_verified": False, "remote_application_mutation_performed": False,
+            "automatic_retry": False}
+    for field in ("request_id", "job_id", "selection_required", "choices"):
+        if field in result:
+            base[field] = result[field]
+    if (result.get("state") != "completed" or type(result.get("exit_code")) is not int
+            or result["exit_code"] != 0 or result.get("output_state") != "available"
+            or result.get("stdout_truncated") is not False
+            or result.get("execution_evidence", {}).get("execution_state") != "COMPLETED"):
+        return {**base, "reason": "probe_execution_unconfirmed"}
+    try:
+        observed = parse_containment_observation(result.get("stdout"))
+    except ValueError:
+        return {**base, "reason": "invalid_probe_output"}
+    return {**base, "state": "OBSERVED", "capabilities": observed,
+            "candidate_backends": [name for name, available in (
+                ("cgroup_v2", observed["cgroup_v2_visible"] and observed["unified_membership_visible"]),
+                ("systemd", observed["systemd_run_available"] and observed["systemctl_available"]
+                 and observed["systemd_manager_query_succeeded"])) if available],
+            "active_backend": "legacy_process_group"}
