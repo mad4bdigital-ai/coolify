@@ -62,6 +62,35 @@ class BulkJobTests(unittest.TestCase):
                              first["items"][0]["job_id"])
         self.assertEqual(spawn.call_count, 1)
 
+    def test_prepared_operation_token_reconnects_without_allocating_replacement(self):
+        token = "1"*32
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            first = shell_jobs.prepare_shell_request_identity("printf private", "fixture", 60, operation_id=token)
+            self.assertEqual(first["state"], "UNCLAIMED")
+            self.assertFalse(first["reservation_created"])
+            self.assertFalse(first["execution_dispatched"])
+            self.assertEqual(list(shell_jobs.ROOT.iterdir()), [])
+            self.assertEqual(first, shell_jobs.prepare_shell_request_identity("printf private", "fixture", 60,
+                                                                            operation_id=token))
+            self.assertNotIn("printf private", str(first))
+            spawn.assert_not_called()
+            batch_id = first["request_id"]
+            original = shell_jobs.start_batch(batch_id, self.jobs[:1],
+                request_identity=shell_jobs.shell_request_identity("printf private", "fixture", 60))
+            exact = shell_jobs.prepare_shell_request_identity("printf private", "fixture", 60, operation_id=token)
+            self.assertEqual(exact["state"], "EXISTING_EXACT_REQUEST")
+            self.assertEqual(exact["existing_job_id"], original["items"][0]["job_id"])
+            conflict = shell_jobs.prepare_shell_request_identity("printf changed", "fixture", 60, operation_id=token)
+            self.assertEqual(conflict["state"], "IDENTITY_CONFLICT")
+            self.assertEqual(conflict["request_id"], batch_id)
+            self.assertFalse(conflict["conflicting_request_dispatched"])
+            other = shell_jobs.prepare_shell_request_identity("printf changed", "fixture", 60, operation_id="2"*32)
+            self.assertNotEqual(other["request_id"], batch_id)
+            self.assertEqual(other["state"], "UNCLAIMED")
+            cross_mode = shell_jobs.prepare_shell_request_identity("printf private", "fixture", 60, "async", token)
+            self.assertEqual(cross_mode["state"], "IDENTITY_CONFLICT")
+        self.assertEqual(spawn.call_count, 1)
+
     def test_storage_rejection_is_per_item_and_persisted(self):
         disk = type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()
         with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(shell_jobs.subprocess, "Popen") as spawn:

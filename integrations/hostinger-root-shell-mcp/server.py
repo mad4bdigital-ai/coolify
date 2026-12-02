@@ -363,6 +363,27 @@ def _root_shell_argv(command, key_path):
 
 
 @server.tool()
+def prepare_shell_request_identity(command: str, key_name: str, timeout_seconds: int = 60,
+                                   mode: str = "direct", operation_id: str = "") -> dict:
+    """Prepare an optional stable request ID before a new logical shell operation.
+
+    Omit operation_id for a fresh logical operation, or persist and reuse an
+    existing token to inspect the exact same intent. Save the returned ID before
+    dispatch. An UNCLAIMED observation is not proof of non-execution of another
+    request and does not reserve an ID. An existing exact request must be read
+    back, not replaced. No commands run and no keys are accessed by this tool.
+    """
+    from shell_jobs import prepare_shell_request_identity as prepare, BatchError
+    try:
+        return prepare(command, key_name, timeout_seconds, mode, operation_id)
+    except BatchError as exc:
+        return {"error": str(exc), "execution_dispatched": False, "automatic_retry": False}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "request_identity_preparation_unavailable",
+                "execution_dispatched": False, "automatic_retry": False}
+
+
+@server.tool()
 def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600,
                     request_id: str = "") -> dict:
     """Start a durable root SSH job without waiting for completion.
@@ -372,7 +393,7 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
     Omitting it retains the legacy standalone job contract.
     """
     import re
-    from shell_jobs import start, start_batch, replay_batch, recover_single_request, BatchConflict
+    from shell_jobs import start, start_batch, replay_batch, recover_single_request, BatchConflict, shell_request_identity
     if not command or not command.strip():
         return {"error": "command is empty"}
     if "\x00" in command:
@@ -386,9 +407,8 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
         return {"error": "invalid_request_id"}
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
         return {"error": "invalid_shell_timeout"}
-    identity = {"contract": "registry.async-root-shell.v1", "command": command,
-                "key_name": key_name, "timeout_seconds": timeout_seconds}
     try:
+        identity = shell_request_identity(command, key_name, timeout_seconds, "async")
         existing = replay_batch(request_id, identity, page_limit=1)
         if existing is None:
             keys = available_keys()
@@ -1061,7 +1081,7 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
     """
     import uuid
     import time
-    from shell_jobs import replay_batch, start_batch, direct_result, BatchConflict
+    from shell_jobs import replay_batch, start_batch, direct_result, BatchConflict, shell_request_identity
     if not command or not command.strip():
         return {"error": "command is empty"}
     if "\x00" in command:
@@ -1070,11 +1090,10 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
     if request_id and not re.fullmatch(r"[0-9a-f]{32}", request_id):
         return {"error": "invalid_request_id"}
     request_id = request_id or uuid.uuid4().hex
-    identity = {"contract": "registry.direct-root-shell.v1", "command": command,
-                "key_name": key_name, "timeout_seconds": timeout}
     logger = logging.getLogger(__name__)
     stage = "admission"
     try:
+        identity = shell_request_identity(command, key_name, timeout, "direct")
         report = await asyncio.to_thread(replay_batch, request_id, identity, page_limit=1)
         if report is None:
             keys = available_keys()

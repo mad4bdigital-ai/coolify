@@ -2883,6 +2883,55 @@ def _batch_request_digest(request):
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def shell_request_identity(command, key_name, timeout_seconds, mode="direct"):
+    """Canonical identity shared by preflight and both single-shell entry points."""
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise ValueError("invalid_shell_command")
+    if not isinstance(key_name, str):
+        raise ValueError("invalid_shell_key_name")
+    if mode == "direct":
+        timeout = min(max(int(timeout_seconds), 1), 300)
+        contract = "registry.direct-root-shell.v1"
+    elif mode == "async":
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
+            raise ValueError("invalid_shell_timeout")
+        timeout = timeout_seconds
+        contract = "registry.async-root-shell.v1"
+    else:
+        raise ValueError("invalid_shell_request_mode")
+    return {"contract": contract, "command": command, "key_name": key_name,
+            "timeout_seconds": timeout}
+
+
+def prepare_shell_request_identity(command, key_name, timeout_seconds, mode="direct", operation_id=""):
+    """Optional pre-dispatch identity preparation. No job, reservation or SSH call.
+
+    Persist the returned operation_id and request_id before submission. The
+    identity is bound to the logical operation token, not its mutable content.
+    Changed intent with the same token must conflict rather than silently replay.
+    """
+    identity = shell_request_identity(command, key_name, timeout_seconds, mode)
+    operation_id = operation_id or uuid.uuid4().hex
+    _batch_path(operation_id)  # validate the opaque client token
+    request_id = _batch_request_digest(["registry.client-operation.v1", operation_id])[:32]
+    base = {"contract": "registry.shell-request-preparation.v1",
+            "operation_id": operation_id, "request_id": request_id,
+            "mode": mode, "effective_timeout_seconds": identity["timeout_seconds"],
+            "execution_dispatched": False, "reservation_created": False,
+            "automatic_retry": False}
+    try:
+        manifest = _load_batch_manifest(request_id)
+    except BatchError as exc:
+        if str(exc) == "batch_not_found":
+            return {**base, "state": "UNCLAIMED", "next_tool": "exec_root_shell" if mode == "direct" else "start_shell_job"}
+        raise
+    if manifest["request_sha256"] != _batch_request_digest(identity):
+        return {**base, **BatchConflict(manifest, identity).response(),
+                "state": "IDENTITY_CONFLICT"}
+    return {**base, "state": "EXISTING_EXACT_REQUEST", "next_tool": "get_shell_request",
+            "existing_job_id": manifest["job_ids"][0] if len(manifest["job_ids"]) == 1 else None}
+
+
 def replay_batch(batch_id, request_identity, *, page_limit=None):
     """Return an existing batch for the same request without dispatch or preflight."""
     try:
