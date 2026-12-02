@@ -1,5 +1,8 @@
 """Verify native operation contracts using real local chunk assembly and mocked transport."""
 import hashlib
+import asyncio
+import json
+import shell_jobs as jobs
 import os
 import tempfile
 import unittest
@@ -47,3 +50,36 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
                         {**REQUEST, "operation": "arbitrary"}, {**REQUEST, "filename": "../fixture.zip"}):
             with self.assertRaises(ValueError):
                 native.validate(request)
+
+
+    async def test_native_worker_receipt_not_process_exit(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(jobs, "ROOT", Path(tmp)):
+            jid = "a" * 32
+            directory = Path(tmp) / jid
+            directory.mkdir()
+            (directory / "status.json").write_text(json.dumps({"job_id": jid, "state": "running",
+                "job_kind": "native", "native_request": REQUEST}))
+            receipt = {"contract": native.CONTRACT, "state": "VERIFIED",
+                       **{k: REQUEST[k] for k in ("operation", "target_id", "scope_id", "filename")},
+                       "expected_sha256": DIGEST, "observed_sha256": DIGEST}
+            with patch.object(native, "execute", new=AsyncMock(return_value=receipt)):
+                await asyncio.to_thread(jobs._run_native_worker, directory, {"native": REQUEST, "timeout": 5})
+            data = jobs.status(jid, include_logs=False)
+            self.assertEqual(data["execution_evidence"]["execution_state"], "COMPLETED")
+            self.assertEqual(data["execution_evidence"]["application_effect_state"], "VERIFIED")
+            self.assertFalse(data["outcome"]["process_exit_observed"])
+            self.assertNotIn("exit_code", data)
+
+    async def test_native_restart_and_cancel_do_not_send_unrelated_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(jobs, "ROOT", Path(tmp)):
+            jid = "b" * 32
+            directory = Path(tmp) / jid
+            directory.mkdir()
+            (directory / "status.json").write_text(json.dumps({"job_id": jid, "state": "queued",
+                "job_kind": "native", "native_request": REQUEST}))
+            (directory / "input.json").write_text(json.dumps({"native": REQUEST, "timeout": 5}))
+            with patch.object(jobs.subprocess, "run") as run:
+                self.assertEqual(jobs.cancel(jid)["cancel_error"], "native_cancellation_not_verified")
+                self.assertEqual(jobs.recover_active_jobs()["uncertain"], 1)
+                run.assert_not_called()
+            self.assertEqual(jobs.status(jid, include_logs=False)["execution_evidence"]["execution_state"], "UNKNOWN")

@@ -269,3 +269,22 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         found, count = w._external_activity()
         self.assertEqual(found, [{"job_id": active.name, "kind": "shell"}])
         self.assertEqual(count, 1)
+
+
+    async def test_native_workflow_verifies_receipt_not_exit_code(self):
+        from native_operations import CONTRACT
+        args = {"operation": "artifact_delivery", "target_id": "fixture", "scope_id": "fixture:site",
+                "artifact_sha256": DIGEST, "chunk_count": 1, "filename": "fixture.zip"}
+        self.create([{"id": "delivery", "kind": "native", "args": args}, read("after", ["delivery"])])
+        self.assertEqual((await self.advance())["dispatch"]["deferred"]["delivery"], "native_adapter_unavailable")
+        await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.finish(self.calls[0])
+        evidence = self.records[self.calls[0]]["items"][0]["execution_evidence"]
+        evidence.update(application_effect_state="VERIFIED", native_receipt={
+            "contract": CONTRACT, "state": "VERIFIED", "operation": args["operation"],
+            "target_id": args["target_id"], "scope_id": args["scope_id"], "filename": args["filename"],
+            "expected_sha256": DIGEST, "observed_sha256": DIGEST})
+        state = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(state["nodes"]["delivery"]["state"], "verified")
+        self.assertEqual(state["dispatch"]["submitted_intents"], ["after"])
+        self.assertEqual(len(self.calls), 2)

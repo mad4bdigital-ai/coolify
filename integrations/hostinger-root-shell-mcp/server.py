@@ -550,13 +550,34 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
 
 
 
+async def _submit_native_workflow_batch(batch_id, operations):
+    from native_operations import validate
+    from shell_jobs import replay_batch, start_batch
+    identity = {"contract": "registry.native-workflow-batch.v1", "operations": operations}
+    existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=1)
+    if existing is not None:
+        return existing
+    prepared = []
+    for item in operations:
+        try:
+            request = {k: v for k, v in item.items() if k != "timeout_seconds"}
+            validate(request)
+            timeout = item.get("timeout_seconds", 3600)
+            if type(timeout) is not int or not 1 <= timeout <= 86400:
+                raise ValueError("invalid_native_timeout")
+            prepared.append({"native": request, "timeout_seconds": timeout, "key_name": request["target_id"]})
+        except ValueError:
+            prepared.append({"rejection": "invalid_native_operation"})
+    return await asyncio.to_thread(start_batch, batch_id, prepared, request_identity=identity, page_limit=1)
+
+
 @server.tool()
 def get_adaptive_workflow_operation_catalog() -> dict:
     """Discover executable workflow kinds and native adapter readiness."""
     from native_operations import catalog
     from remote_transport import list_readback_operations
     return {"contract": "registry.workflow-operation-catalog.v1",
-            "native_adapters": [{**spec, "workflow_dispatch_supported": False}
+            "native_adapters": [{**spec, "workflow_dispatch_supported": True}
                                 for spec in catalog().values()],
             "readback": list_readback_operations(),
             "shell": {"kind": "shell", "independent_readback_required": True},
@@ -568,7 +589,7 @@ def create_adaptive_workflow(plan_id: str, tasks: list[dict], max_parallel: int 
                              readback_retries: int = 1) -> dict:
     """Persist an immutable DAG of registered readbacks and authorized root shell steps.
 
-    Each task has id, kind ('readback' or 'shell'), args, optional depends_on.
+    Each task has id, kind ('readback', 'shell' or registered 'native'), args, optional depends_on.
     A shell task requires verification: {args: registered readback arguments,
     expected_stdout_sha256: exact expected digest}. Readback tasks may specify
     expected_stdout_sha256. Use a stable 32-hex plan_id. Creation never executes.
@@ -605,7 +626,7 @@ async def advance_adaptive_workflow(plan_id: str) -> dict:
     """
     from adaptive_workflow import advance
     try:
-        return await advance(plan_id, start_shell_batch, start_readback_batch)
+        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch)
     except ValueError as exc:
         return {"error": str(exc)}
     except (OSError, KeyError, TypeError):
@@ -736,7 +757,7 @@ async def run_registry_service(transport="streamable-http"):
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
-    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds))
+    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch))
     try:
         if transport == "stdio":
             await server.run_stdio_async()

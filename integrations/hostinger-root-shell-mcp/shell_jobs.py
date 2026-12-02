@@ -166,7 +166,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                              and receipt.get("state") in JOB_STATES
                              and receipt.get("state") not in ("queued", "running"))
             if receipt_valid and receipt.get("state") == "completed":
-                receipt_valid = type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
+                receipt_valid = (_verified_native({**metadata, **receipt}) if status_valid and metadata.get("job_kind") == "native"
+                                 else type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0)
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
@@ -382,19 +383,19 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     # No extra worker or authorization path. Coordinate only where a
     # workflow has an active claim; untouched legacy submissions use the
     # same existing admission contract.
@@ -428,7 +429,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
-    if inventory is not None:
+    if native is not None:
+        payload = {"native": native, "timeout": timeout}
+    elif inventory is not None:
         payload = {"inventory": inventory, "timeout": timeout}
     else:
         wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
@@ -449,6 +452,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             metadata["expected_payload_bytes"] = expected_payload_bytes
         if memory_reservation_bytes is not None:
             metadata["memory_reservation_bytes"] = memory_reservation_bytes
+    if native is not None:
+        metadata.update(job_kind="native", native_request=native)
     if private_home and inventory is None:
         metadata["job_kind"] = "scoped_readback"
     if capture_prefix:
@@ -518,6 +523,11 @@ def direct_result(job_id):
     return result
 
 
+def _verified_native(data):
+    from native_operations import verified_receipt
+    return verified_receipt(data.get("native_request"), data.get("native_receipt"))
+
+
 def classify_job_outcome(data):
     """Describe observed process evidence, never infer mutation success or permission.
 
@@ -529,7 +539,9 @@ def classify_job_outcome(data):
     code = data.get("exit_code")
     if state in ("queued", "running"):
         category = "IN_PROGRESS"
-    elif state == "completed" and type(code) is int and code == 0:
+    elif state == "completed" and data.get("job_kind") == "native" and _verified_native(data):
+        category = "NATIVE_EFFECT_VERIFIED"
+    elif state == "completed" and type(code) is int and code == 0 and data.get("job_kind") != "native":
         category = "PROCESS_EXIT_SUCCESS"
     elif state == "failed" and type(code) is int and code == 255:
         category = "SSH_EXIT_UNCERTAIN"
@@ -549,8 +561,8 @@ def classify_job_outcome(data):
         "contract": "registry.shell-job-outcome.v1",
         "category": category,
         "process_exit_observed": category in ("PROCESS_EXIT_SUCCESS", "PROCESS_EXIT_FAILURE"),
-        "effect_verified": False,
-        "independent_readback_required": category != "IN_PROGRESS",
+        "effect_verified": category == "NATIVE_EFFECT_VERIFIED",
+        "independent_readback_required": category not in ("IN_PROGRESS", "NATIVE_EFFECT_VERIFIED"),
         "automatic_retry": False,
     }
 
@@ -592,8 +604,8 @@ def diagnose_job_records(directory, data, receipt_present):
         issues.append("FINAL_RECEIPT_MISSING")
     if receipt_present and state in ("queued", "running"):
         issues.append("RECEIPT_STATE_CONFLICT")
-    if state == "completed" and (type(data.get("exit_code")) is not int
-                                or data["exit_code"] != 0):
+    if state == "completed" and ((data.get("job_kind") == "native" and not _verified_native(data))
+                                or (data.get("job_kind") != "native" and (type(data.get("exit_code")) is not int or data["exit_code"] != 0))):
         issues.append("COMPLETION_EXIT_CODE_INVALID")
     if (directory / "local-drain.json").exists() and not data.get("local_drain"):
         issues.append("LOCAL_DRAIN_INVALID")
@@ -683,7 +695,7 @@ def project_execution_evidence(data, receipt_present, issues):
         execution = "ACCEPTED"
     elif state == "running" and not receipt_present:
         execution = "RUNNING_REPORTED"
-    elif receipt_present and category == "PROCESS_EXIT_SUCCESS":
+    elif receipt_present and category in ("PROCESS_EXIT_SUCCESS", "NATIVE_EFFECT_VERIFIED"):
         execution = "COMPLETED"
     elif receipt_present and category in ("PROCESS_EXIT_FAILURE", "WORKER_SPAWN_FAILURE"):
         execution = "FAILED_REPORTED"
@@ -698,7 +710,8 @@ def project_execution_evidence(data, receipt_present, issues):
         "failure_observation": _failure_observation(execution, receipt_state, category, issues),
         "client_connection_state": "UNOBSERVED",
         "receipt_state": receipt_state,
-        "application_effect_state": "UNKNOWN",
+        "application_effect_state": "VERIFIED" if execution == "COMPLETED" and category == "NATIVE_EFFECT_VERIFIED" else "UNKNOWN",
+        **({"native_receipt": data["native_receipt"]} if execution == "COMPLETED" and category == "NATIVE_EFFECT_VERIFIED" else {}),
         "worker_identity_observed": data.get("local_worker_identity_observed") is True,
         "local_streams_drained": bool(data.get("local_drain")),
         "automatic_retry": False,
@@ -1081,12 +1094,30 @@ def _run_inventory_worker(directory, payload):
     _publish_result(directory, result)
 
 
+def _run_native_worker(directory, payload):
+    from native_operations import execute, verified_receipt
+    try:
+        receipt = asyncio.run(asyncio.wait_for(execute(payload["native"]), timeout=payload["timeout"]))
+        accepted = verified_receipt(payload["native"], receipt)
+        result = {"state": "completed" if accepted else "recovery_required",
+                  "native_receipt": receipt, "remote_process_tree_verified": False}
+        if not accepted:
+            result["local_worker_exit_verified"] = False
+    except Exception as exc:
+        result = {"state": "timed_out" if isinstance(exc, TimeoutError) else "recovery_required",
+                  "error": type(exc).__name__, "local_worker_exit_verified": False,
+                  "remote_process_tree_verified": False}
+    _publish_result(directory, result)
+
+
 def cancel(job_id):
     directory = _path(job_id)
     state = status(job_id)
     if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
         return state
     payload = json.loads((directory / "input.json").read_text())
+    if "native" in payload:
+        return {**state, "cancel_error": "native_cancellation_not_verified", "remote_process_tree_verified": False}
     if "inventory" in payload:
         _request_inventory_stop(directory)
         return {**status(job_id), "inventory_stop_requested": True,
@@ -1134,6 +1165,9 @@ def run_worker(job_id):
         # Identity evidence is diagnostic only; its absence is reported on read.
         pass
     _write(directory / "status.json", metadata)
+    if "native" in payload:
+        _run_native_worker(directory, payload)
+        return
     if "inventory" in payload:
         _run_inventory_worker(directory, payload)
         return
@@ -1249,6 +1283,11 @@ def recover_active_jobs():
                 continue
             scanned += 1
             payload = json.loads(input_file.read_text())
+            if "native" in payload:
+                _publish_result(directory, {"state": "recovery_required", "recovery_error": "native_interrupted",
+                                            "local_worker_exit_verified": False, "remote_process_tree_verified": False})
+                uncertain += 1
+                continue
             if "inventory" in payload:
                 _request_inventory_stop(directory)
                 # Never replay or infer remote termination from local restart.
@@ -1411,6 +1450,12 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
         raise ValueError("empty_or_invalid_batch")
     for job in jobs:
         if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
+            continue
+        if isinstance(job, dict) and set(job) == {"native", "timeout_seconds", "key_name"}:
+            from native_operations import validate
+            validate(job["native"])
+            if type(job["timeout_seconds"]) is not int or not 1 <= job["timeout_seconds"] <= 86400 or not isinstance(job["key_name"], str):
+                raise ValueError("invalid_prepared_job")
             continue
         if (isinstance(job, dict) and {"inventory", "timeout_seconds", "key_name"} <= set(job)
                 and set(job) <= {"inventory", "timeout_seconds", "key_name",

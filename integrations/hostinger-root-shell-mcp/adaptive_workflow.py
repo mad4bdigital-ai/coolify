@@ -115,6 +115,15 @@ def _validate(tasks, max_parallel, readback_retries, catalog):
             expected = verification["expected_stdout_sha256"]
             if "expected_stdout_sha256" in task:
                 raise ValueError("invalid_shell_acceptance")
+        elif kind == "native":
+            from native_operations import validate
+            if not isinstance(args, dict) or "verification" in task or "expected_stdout_sha256" in task:
+                raise ValueError("invalid_native_task")
+            validate({k: v for k, v in args.items() if k != "timeout_seconds"})
+            timeout = args.get("timeout_seconds", 3600)
+            if type(timeout) is not int or not 1 <= timeout <= 86400:
+                raise ValueError("invalid_native_timeout")
+            expected = None
         elif kind == "readback":
             _readback_args(args, catalog)
             if "verification" in task:
@@ -222,6 +231,8 @@ def _batch_identity(kind, args):
     if kind == "shell":
         return {"contract": "registry.root-shell-batch.v1", "jobs": [args],
                 "default_key_name": "", "default_timeout_seconds": None}
+    if kind == "native":
+        return {"contract": "registry.native-workflow-batch.v1", "operations": [args]}
     return {"contract": "registry.scoped-readback-batch.v1", "operations": [args]}
 
 
@@ -248,6 +259,14 @@ def _observe(attempt, task, phase):
             return "failed", "process_failure_reported"
         if state != "COMPLETED" or receipt != "AVAILABLE":
             return "unknown", "execution_outcome_unconfirmed"
+        if kind == "native":
+            from native_operations import verified_receipt
+            request = {k: v for k, v in args.items() if k != "timeout_seconds"}
+            native = evidence.get("native_receipt")
+            if evidence.get("application_effect_state") != "VERIFIED" or not verified_receipt(request, native):
+                return "unknown", "native_acceptance_unconfirmed"
+            attempt["acceptance"] = native
+            return "verified", None
         # Readback comparison is against exact retained bytes, not decoded
         # output. A full-sized tail may have discarded earlier bytes.
         expected = (task["verification"]["expected_stdout_sha256"] if phase == "verify"
@@ -324,7 +343,7 @@ def admission_conflict(batch_id, readback, request_digest=None):
             task = tasks[name]
             kind, args = _operation(task, node["phase"])
             active = node["state"] in ACTIVE
-            opaque_claim = (task["kind"] == "shell" and (
+            opaque_claim = (task["kind"] == "native" and node["state"] in ACTIVE | {"failed"}) or (task["kind"] == "shell" and (
                 (node["phase"] == "verify" and node["state"] not in SUCCESS)
                 or (node["phase"] == "execute" and node["state"] in ACTIVE | {"failed"})))
             if not active and not opaque_claim:
@@ -341,7 +360,7 @@ def admission_conflict(batch_id, readback, request_digest=None):
             # writes. Opaque admissions cannot overlap held write claims or
             # active coordinated readbacks. During actual opaque dispatch/
             # execution, also defer durable reads to avoid inconsistent data.
-            if not readback or (opaque_claim and kind == "shell" and active):
+            if not readback or (opaque_claim and kind != "readback" and active):
                 return True
     return False
 
@@ -403,7 +422,7 @@ def _reserve_dispatch(directory, record, name, node, attempt, kind):
     # validates its own batch and remains the sole worker creation path.
     with _admission_lock():
         active, unresolved = _external_activity()
-        if any(kind == "shell" or item["kind"] == "shell" for item in active):
+        if any(kind != "readback" or item["kind"] == "shell" for item in active):
             return False, len(active), unresolved
         node["attempts"].append(attempt)
         node.update(state="dispatching", reason=None)
@@ -432,12 +451,12 @@ def _active_claims():
             # Keep the opaque write claim through its independent readback.
             if task["kind"] == "shell" and node["phase"] == "verify" and node["state"] not in SUCCESS:
                 active.append((record["plan_id"], name, "shell_claim", node["state"]))
-            if task["kind"] == "shell" and node["phase"] == "execute" and node["state"] == "failed":
+            if task["kind"] in ("shell", "native") and node["phase"] == "execute" and node["state"] == "failed":
                 active.append((record["plan_id"], name, "shell_claim", node["state"]))
     return active
 
 
-async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
+async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None):
     directory = _directory(plan_id)
     with _lock():
         record = _load(directory)
@@ -483,11 +502,14 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
             other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.
-            if kind == "shell" and other_claims:
+            if kind != "readback" and other_claims:
                 deferred[name] = "coordinated_execution_conflict"
                 continue
-            if kind == "readback" and any(c[2] in ("shell", "shell_claim") for c in other_claims):
+            if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):
                 deferred[name] = "opaque_write_claim"
+                continue
+            if kind == "native" and submit_native is None:
+                deferred[name] = "native_adapter_unavailable"
                 continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
@@ -498,7 +520,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
                 deferred[name] = "external_durable_execution_conflict"
                 continue
             try:
-                submit = submit_shell if kind == "shell" else submit_readback
+                submit = {"shell": submit_shell, "readback": submit_readback, "native": submit_native}[kind]
                 await submit(attempt["batch_id"], [args])
             except Exception:
                 # Lost submission response is not a failed command.
@@ -555,7 +577,7 @@ def set_autorun(plan_id, enabled):
         return _view(record)
 
 
-async def autonomous_tick(submit_shell, submit_readback):
+async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None):
     """One service-owned scan; only explicitly enabled immutable plans dispatch."""
     base = jobs.ROOT / "_workflows"
     if not base.is_dir():
@@ -572,19 +594,19 @@ async def autonomous_tick(submit_shell, submit_readback):
             record = _load(directory)
             if not record.get("autorun", {}).get("enabled"):
                 continue
-            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True))
+            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
     return reports
 
 
-async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0):
+async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None):
     """Run in the existing MCP service lifetime, never in the request lifetime."""
     if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
     while True:
         try:
-            await autonomous_tick(submit_shell, submit_readback)
+            await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
         await asyncio.sleep(poll_seconds)
