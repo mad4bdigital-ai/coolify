@@ -264,10 +264,39 @@ def observe():
                          **({"Name": mount.get("Name")} if mount["Type"] == "volume" else {})}
                         for mount in row["Mounts"]]} for row in rows]
 
+import time
+
+started = time.time_ns()
 first = observe()
 second = observe()
+finished = time.time_ns()
+# Historical events are advisory only: daemon retention, clock changes and
+# missing history cannot establish that no resource changed.
+events = {"state": "UNAVAILABLE", "items": []}
+try:
+    if finished < started:
+        raise ValueError("clock_changed")
+    raw = subprocess.check_output([
+        "curl", "--silent", "--show-error", "--fail", "--max-time", "3",
+        "--max-filesize", "262144", "--unix-socket", "/var/run/docker.sock",
+        "--get", "--data-urlencode", "since=" + str(started // 1000000000),
+        "--data-urlencode", "until=" + str(finished // 1000000000 + 1),
+        "--data-urlencode", 'filters={"type":["container","volume"]}',
+        "http://localhost/events"])
+    items = []
+    for line in raw.splitlines():
+        event = json.loads(line)
+        stamp = event["timeNano"]
+        if type(stamp) is not int:
+            raise ValueError("invalid_event_time")
+        if started <= stamp <= finished:
+            items.append({"type": event["Type"], "id": event["Actor"]["ID"],
+                          "action": event["Action"], "time_ns": stamp})
+    events = {"state": "OBSERVED", "items": items}
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    pass
 print(json.dumps({"contract": "registry.docker-projection-pair.v1",
-                  "first": first, "second": second}, separators=(",", ":")))
+                  "first": first, "second": second, "events": events}, separators=(",", ":")))
 """)
 
 def parse_docker_inventory(raw):
@@ -408,6 +437,38 @@ async def observe_root_docker_inventory(execute, key_name="", request_id="", *, 
     return _parse_docker_projection_pair(result.get("stdout"), base, paths, volume_names)
 
 
+
+
+def _docker_event_hints(events, first, second):
+    """Normalize bounded positive change evidence, never certify event coverage."""
+    base = {"state": "UNAVAILABLE", "event_count": 0, "container_ids": [],
+            "volume_names": [], "unresolved_container_event": False,
+            "coverage_verified": False}
+    if not isinstance(events, dict) or events.get("state") != "OBSERVED":
+        return base
+    try:
+        rows = events["items"]
+        if not isinstance(rows, list):
+            raise ValueError("invalid_event_rows")
+        identities = set()
+        for row in rows:
+            kind, identity, action, stamp = (row[key] for key in ("type", "id", "action", "time_ns"))
+            pattern = r"[0-9a-f]{64}" if kind == "container" else r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+            if (kind not in ("container", "volume") or not isinstance(identity, str)
+                    or not re.fullmatch(pattern, identity) or not isinstance(action, str)
+                    or not action or type(stamp) is not int or stamp <= 0):
+                raise ValueError("invalid_event")
+            identities.add((kind, identity, action, stamp))
+        containers = {identity for kind, identity, _, _ in identities if kind == "container"}
+        volumes = {identity for kind, identity, _, _ in identities if kind == "volume"}
+        known = {row["id"] for row in first + second}
+        return {**base, "state": "OBSERVED", "event_count": len(identities),
+                "container_ids": sorted(containers), "volume_names": sorted(volumes),
+                "unresolved_container_event": bool(containers - known)}
+    except (ValueError, KeyError, TypeError):
+        return base
+
+
 def _parse_docker_projection_pair(raw, base, paths, volume_names):
     import json
     try:
@@ -419,11 +480,19 @@ def _parse_docker_projection_pair(raw, base, paths, volume_names):
         containers = parse_docker_inventory(json.dumps(pair["second"]))
     except (ValueError, TypeError):
         return {**base, "reason": "invalid_docker_inventory"}
+    hints = _docker_event_hints(pair.get("events"), first, containers)
+    base["event_hints"] = hints
     if paths or volume_names:
         base["dependency_observations"] = docker_dependency_observations(first, containers, paths, volume_names)
+        for row in base["dependency_observations"]:
+            matched = {item["id"] for item in row["first_matches"] + row["second_matches"]}
+            if (matched.intersection(hints["container_ids"])
+                    or (row["kind"] == "volume" and row["value"] in hints["volume_names"])):
+                row["state"] = "CHANGED"
+                row["event_change_observed"] = True
         base["dependency_path_matching"] = "lexical_only_no_symlink_resolution"
-    if first != containers:
-        return {**base, "state": "SNAPSHOT_UNSTABLE", "reason": "docker_projection_changed",
+    if first != containers or hints["event_count"]:
+        return {**base, "state": "SNAPSHOT_UNSTABLE", "reason": "docker_projection_changed" if first != containers else "docker_event_observed",
                 "delta": docker_projection_delta(first, containers)}
     digest = hashlib.sha256(json.dumps(containers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {**base, "state": "OBSERVED", "snapshot_consistent": True, "containers": containers,
