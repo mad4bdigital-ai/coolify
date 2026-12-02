@@ -1452,6 +1452,56 @@ def replay_batch(batch_id, request_identity, *, page_limit=None):
     return batch_status(batch_id, limit=page_limit)
 
 
+
+def recover_single_request(request_id, *, include_output=False):
+    """Read a single-member request using the existing durable batch evidence."""
+    try:
+        directory = _batch_path(request_id)
+    except ValueError:
+        raise ValueError("invalid_request_id") from None
+    base = {"contract": "registry.single-request-recovery.v1", "request_id": request_id,
+            "batch_id": request_id, "automatic_retry": False}
+    if not directory.exists():
+        # Absence of a local record is not proof of non-execution.
+        return {**base, "state": "request_not_observed", "execution_evidence": None}
+    report = batch_status(request_id, limit=1)
+    if report["pagination"]["total"] != 1:
+        raise ValueError("request_not_single_member")
+    member = report["items"][0]
+    job_id, admission = member["job_id"], member["admission"]
+    evidence = member.get("execution_evidence")
+    observed = evidence.get("execution_state") if evidence else None
+    states = {"ACCEPTED": "queued", "RUNNING_REPORTED": "running", "COMPLETED": "completed",
+              "FAILED_REPORTED": "failed", "CANCELLATION_REPORTED": "cancelled"}
+    state = "rejected" if admission["state"] == "rejected" else states.get(observed, "execution_state_unconfirmed")
+    result = {**base, "job_id": job_id, "state": state,
+              "admission": admission, "execution_evidence": evidence,
+              "output_state": "not_requested"}
+    if not include_output:
+        return result
+    # Do not mask corrupt live evidence or infer an exit from an unknown state.
+    result["output_state"] = "unavailable"
+    if state in ("rejected", "execution_state_unconfirmed"):
+        return result
+    try:
+        data = status(job_id, include_logs=False)
+        if data.get("job_kind") == "direct_shell":
+            direct = direct_result(job_id)
+            # A racing receipt may change the state; only expose output when
+            # its execution evidence remains consistent with this observation.
+            if direct.get("execution_evidence") == evidence:
+                for field in ("stdout", "stderr", "stdout_truncated", "stderr_truncated",
+                              "output_state", "exit_code", "timed_out", "max_output_bytes", "timeout_observation"):
+                    if field in direct:
+                        result[field] = direct[field]
+        elif data.get("job_kind") in (None, "scoped_readback"):
+            result["output_state"] = "available_via_job_log"
+    except (OSError, ValueError, KeyError, TypeError):
+        if evidence and evidence.get("execution_state") == "COMPLETED" and not _path(job_id).exists():
+            result["output_state"] = "expired_or_unavailable"
+    return result
+
+
 def readback_duration_history(*, include_volume=False):
     """One local pass over settled receipts; no remote work or new storage."""
     history = {}

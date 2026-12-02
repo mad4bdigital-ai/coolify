@@ -307,6 +307,10 @@ server.server.run(transport="streamable-http")
                             assert time.monotonic() < deadline, batch
                             await asyncio.sleep(.2)
                         job_id = batch["items"][0]["job_id"]
+                        recovered = response(await session.call_tool("get_shell_request",
+                            {"request_id": request_id, "include_output": True}))
+                        assert recovered["job_id"] == job_id and recovered["state"] == "completed", recovered
+                        assert recovered["stdout"] == "disconnect_result\n", recovered
                         replay = response(await session.call_tool("exec_root_shell", arguments))
                         assert replay["job_id"] == job_id and replay["stdout"] == "disconnect_result\n"
                         conflict = response(await session.call_tool("exec_root_shell",

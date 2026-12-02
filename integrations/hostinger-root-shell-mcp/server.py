@@ -349,15 +349,46 @@ def _root_shell_argv(command, key_path):
 
 
 @server.tool()
-def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600) -> dict:
-    """Start a durable root SSH job and return its ID without waiting for completion."""
+def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600,
+                    request_id: str = "") -> dict:
+    """Start a durable root SSH job without waiting for completion.
+
+    Supply a unique 32-character lowercase hexadecimal request_id before
+    submission to recover lost responses and prevent duplicate dispatch.
+    Omitting it retains the legacy standalone job contract.
+    """
+    import re
+    from shell_jobs import start, start_batch, replay_batch, recover_single_request
     if not command or not command.strip():
         return {"error": "command is empty"}
-    keys = available_keys()
-    if key_name not in keys:
-        return {"selection_required": True, "choices": list(keys)}
-    from shell_jobs import start
-    return start(_root_shell_argv(command, keys[key_name]), timeout_seconds, key_name)
+    if "\x00" in command:
+        return {"error": "invalid_shell_command"}
+    if not request_id:
+        keys = available_keys()
+        if key_name not in keys:
+            return {"selection_required": True, "choices": list(keys)}
+        return start(_root_shell_argv(command, keys[key_name]), timeout_seconds, key_name)
+    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return {"error": "invalid_request_id"}
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
+        return {"error": "invalid_shell_timeout"}
+    identity = {"contract": "registry.async-root-shell.v1", "command": command,
+                "key_name": key_name, "timeout_seconds": timeout_seconds}
+    try:
+        existing = replay_batch(request_id, identity, page_limit=1)
+        if existing is None:
+            keys = available_keys()
+            if key_name not in keys:
+                return {"selection_required": True, "choices": list(keys), "request_id": request_id}
+            job = {"argv": _root_shell_argv(command, keys[key_name]),
+                   "timeout_seconds": timeout_seconds, "key_name": key_name}
+            start_batch(request_id, [job], request_identity=identity, page_limit=1)
+        return recover_single_request(request_id)
+    except ValueError as exc:
+        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "execution_state_unconfirmed",
+                "request_id": request_id, "automatic_retry": False}
+    except (OSError, KeyError, TypeError, IndexError):
+        return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
 
 
 @server.tool()
@@ -465,6 +496,24 @@ def get_shell_job(job_id: str, stream: str = "", offset: int = 0,
         return {"error": "job_not_found"}
     except OSError:
         return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+def get_shell_request(request_id: str, include_output: bool = False) -> dict:
+    """Recover a single-member durable request without resending its command.
+
+    The request ID is the batch ID. Returns existing admission and execution
+    evidence, with optional retained direct-shell output. No dispatch or retry.
+    For ordinary async shell logs use get_shell_job with the returned job ID.
+    """
+    from shell_jobs import recover_single_request
+    try:
+        return recover_single_request(request_id, include_output=include_output)
+    except ValueError as exc:
+        return {"error": str(exc) if str(exc) in ("invalid_request_id", "request_not_single_member") else "request_state_unconfirmed",
+                "request_id": request_id, "automatic_retry": False}
+    except (OSError, KeyError, TypeError, IndexError):
+        return {"error": "request_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
 
 
 @server.tool()

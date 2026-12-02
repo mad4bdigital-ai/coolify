@@ -225,6 +225,37 @@ class BulkJobTests(unittest.TestCase):
         shell_jobs._write(archive, record)
         self.assertIsNone(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"])
 
+    def test_single_request_recovery_without_original_command(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+            job = shell_jobs.ROOT / report["items"][0]["job_id"]
+            shell_jobs._write(job / "result.json", {"state": "completed", "exit_code": 0})
+            recovered = shell_jobs.recover_single_request(self.batch_id, include_output=True)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(recovered["job_id"], job.name)
+        self.assertEqual(recovered["state"], "completed")
+        self.assertEqual(recovered["output_state"], "available_via_job_log")
+        self.assertFalse(recovered["automatic_retry"])
+
+    def test_single_request_absence_and_multi_member_are_not_execution(self):
+        self.assertEqual(shell_jobs.recover_single_request(self.batch_id)["state"], "request_not_observed")
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            shell_jobs.start_batch(self.batch_id, self.jobs)
+        with self.assertRaisesRegex(ValueError, "request_not_single_member"):
+            shell_jobs.recover_single_request(self.batch_id)
+
+    def test_single_request_recovers_archived_evidence_without_output(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        shell_jobs._write(job / "result.json", {"state": "completed", "exit_code": 0})
+        with patch.object(shell_jobs, "MAX_JOBS", 0):
+            shell_jobs._prune()
+        self.assertFalse(job.exists())
+        recovered = shell_jobs.recover_single_request(self.batch_id, include_output=True)
+        self.assertEqual(recovered["state"], "completed")
+        self.assertEqual(recovered["output_state"], "expired_or_unavailable")
+
     def test_failed_archive_retains_live_job(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
             report = shell_jobs.start_batch(self.batch_id, self.jobs)

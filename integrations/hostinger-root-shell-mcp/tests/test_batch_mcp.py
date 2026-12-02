@@ -347,6 +347,32 @@ class RootShellBatchMCPTests(unittest.IsolatedAsyncioTestCase):
                              {"error": "invalid_readback_timeout"})
         start.assert_not_called()
 
+    async def test_async_single_request_replays_before_key_lookup(self):
+        call = self.root_handler("start_shell_job")
+        call.__globals__["available_keys"] = lambda: self.fail("unexpected key lookup")
+        recovered = {"state": "running", "request_id": "a"*32}
+        with patch.object(shell_jobs, "replay_batch", return_value={"existing": True}) as replay, \
+                patch.object(shell_jobs, "start_batch") as start, \
+                patch.object(shell_jobs, "recover_single_request", return_value=recovered):
+            self.assertEqual(call("true", "fixture", 120, request_id="a"*32), recovered)
+        self.assertEqual(replay.call_args.args[1]["contract"], "registry.async-root-shell.v1")
+        start.assert_not_called()
+
+    async def test_async_single_request_admits_once_and_conflict_never_dispatches(self):
+        call = self.root_handler("start_shell_job")
+        recovered = {"state": "queued", "request_id": "a"*32}
+        with patch.object(shell_jobs, "replay_batch", return_value=None), \
+                patch.object(shell_jobs, "start_batch") as start, \
+                patch.object(shell_jobs, "recover_single_request", return_value=recovered):
+            self.assertEqual(call("true", "fixture", 120, request_id="a"*32), recovered)
+            self.assertEqual(start.call_args.args[0], "a"*32)
+            self.assertEqual(len(start.call_args.args[1]), 1)
+        with patch.object(shell_jobs, "replay_batch", side_effect=ValueError("batch_id_conflict")), \
+                patch.object(shell_jobs, "start_batch") as start:
+            self.assertEqual(call("changed", "fixture", 120, request_id="a"*32)["error"], "batch_id_conflict")
+            start.assert_not_called()
+        self.assertEqual(call("true", "fixture", 120, request_id="bad")["error"], "invalid_request_id")
+
     async def test_root_batch_uses_same_real_argv_builder_as_single_job(self):
         single = self.root_handler("start_shell_job")
         bulk = self.root_handler("start_shell_batch")
