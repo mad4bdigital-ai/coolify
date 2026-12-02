@@ -185,3 +185,39 @@ class InventoryTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(large, 610)
         self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {}, observations=samples,
                          expected_payload_bytes=1000000, requested=200), 200)
+
+
+class InventoryBudgetBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_identity_checks_share_monotonic_budget(self):
+        import remote_transport
+        scope = {"root": "/fixture/site", "origin": "https://example.invalid", "environment": "production"}
+        with patch("remote_transport.time.monotonic", side_effect=[10, 20, 30]), patch(
+                "remote_transport.ssh", new=AsyncMock(side_effect=[
+                    "/fixture/site/wp-content/uploads", "https://example.invalid", "production"])) as ssh:
+            root = await remote_transport.assert_scope({}, scope, deadline=60)
+        self.assertEqual(root, scope["root"])
+        self.assertEqual([call.kwargs["timeout_seconds"] for call in ssh.await_args_list], [50, 40, 30])
+
+    async def test_expired_budget_never_dispatches_next_identity_probe(self):
+        import remote_transport
+        scope = {"root": "/fixture/site", "origin": "https://example.invalid", "environment": "production"}
+        with patch("remote_transport.time.monotonic", side_effect=[10, 61]), patch(
+                "remote_transport.ssh", new=AsyncMock(return_value="/fixture/site/wp-content/uploads")) as ssh:
+            with self.assertRaises(TimeoutError):
+                await remote_transport.assert_scope({}, scope, deadline=60)
+        self.assertEqual(ssh.await_count, 1)
+
+    async def test_scope_mismatch_remains_denied_under_dynamic_budget(self):
+        import remote_transport
+        scope = {"root": "/fixture/site", "origin": "https://example.invalid", "environment": "production"}
+        with patch("remote_transport.time.monotonic", return_value=10), patch(
+                "remote_transport.ssh", new=AsyncMock(side_effect=[
+                    "/fixture/site/wp-content/uploads", "https://other.invalid", "production"])):
+            with self.assertRaisesRegex(ValueError, "site_scope_mismatch"):
+                await remote_transport.assert_scope({}, scope, deadline=60)
+
+    def test_extreme_expected_volume_saturates_without_float_overflow(self):
+        import remote_transport
+        samples = [{"elapsed_seconds": 30, "payload_bytes": 100000}] * 3
+        self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {},
+                         observations=samples, expected_payload_bytes=10**500), 86400)

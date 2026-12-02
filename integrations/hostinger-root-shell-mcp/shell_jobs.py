@@ -759,7 +759,15 @@ async def execute_inventory_readback(job_id, request, *, stop_check=None, deadli
     disk = os.statvfs(directory)
     if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES + len(encoded):
         raise OSError("insufficient_inventory_result_storage")
+    if stop_check is not None:
+        stop_check()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("inventory_deadline_exhausted")
     _write(directory / "inventory-result.json", result)
+    if deadline is not None and time.monotonic() >= deadline:
+        # A complete artifact may be available, but do not report an
+        # on-budget completion after synchronous persistence exceeded it.
+        raise TimeoutError("inventory_deadline_exhausted")
     return result["state"] == "VERIFIED"
 
 

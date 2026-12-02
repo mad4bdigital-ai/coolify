@@ -156,9 +156,17 @@ def upload_dir(scope):
     return scope["root"] + "/wp-content/uploads/mad4b-central-transport"
 
 
-async def assert_scope(target, scope):
+async def assert_scope(target, scope, *, deadline=None, stop_check=None):
+    async def check(command):
+        if stop_check is not None:
+            stop_check()
+        options = {}
+        if deadline is not None:
+            options["timeout_seconds"] = remaining_readback_budget(deadline)
+        return await ssh(target, command, **options)
+
     root = scope["root"]
-    actual = await ssh(target, "realpath " + shlex.quote(root + "/wp-content/uploads"))
+    actual = await check("realpath " + shlex.quote(root + "/wp-content/uploads"))
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
     expected_origin = scope.get("staging_origin") or scope.get("origin")
@@ -166,8 +174,8 @@ async def assert_scope(target, scope):
     if not expected_origin:
         raise ValueError("site_identity_not_enrolled")
     wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-    origin = await ssh(target, wp + " option get home")
-    environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
+    origin = await check(wp + " option get home")
+    environment = await check(wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
     if origin.rstrip("/") != expected_origin or environment != expected_environment:
         raise ValueError("site_scope_mismatch")
     return root
@@ -342,8 +350,13 @@ def resolve_readback_timeout(operation, policy, *, requested=None, batch_default
                 volume = expected_payload_bytes or max(sample["payload_bytes"] for sample in measured)
                 # Conservative empirical cost per byte includes repeated WP-CLI
                 # startup, network transfer and fragment processing.
-                estimate = max(estimate, volume * max(
-                    sample["elapsed_seconds"] / sample["payload_bytes"] for sample in measured))
+                cost_per_byte = max(sample["elapsed_seconds"] / sample["payload_bytes"]
+                                    for sample in measured)
+                # Saturate before multiplying unbounded integer hints by a
+                # float. The admitted worker budget is finite.
+                if cost_per_byte > 0 and volume >= 86400 / cost_per_byte:
+                    return 86400
+                estimate = max(estimate, volume * cost_per_byte)
             elif expected_payload_bytes is not None:
                 # No verified throughput yet; do not shrink a cold-start budget.
                 estimate = max(estimate, (fallback - 10) / 2)
@@ -351,10 +364,15 @@ def resolve_readback_timeout(operation, policy, *, requested=None, batch_default
     return fallback
 
 
-def inventory_fragment_timeout(deadline, *, total=None, offset=0, chunk_bytes=49152, observed_max=0):
+def remaining_readback_budget(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("inventory_deadline_exhausted")
+    return remaining
+
+
+def inventory_fragment_timeout(deadline, *, total=None, offset=0, chunk_bytes=49152, observed_max=0):
+    remaining = remaining_readback_budget(deadline)
     if total is None:
         # First response announces the actual payload size. Its server-side
         # generation cost is not yet known; allow the remaining job budget.
@@ -681,7 +699,14 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
         if operation in WPCLI_READBACK_OPERATIONS:
             _validate_wpcli_readback(operation, post_id)
         target, scope = scope_for(target_id, scope_id, managed=True)
-        root = await assert_scope(target, scope)
+        scope_options = {}
+        if deadline is not None:
+            scope_options["deadline"] = deadline
+        if stop_check is not None:
+            scope_options["stop_check"] = stop_check
+        scope_started = time.monotonic()
+        root = await assert_scope(target, scope, **scope_options)
+        scope_seconds = time.monotonic() - scope_started
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         if operation == "core_version":
             result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
@@ -754,6 +779,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                 raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
             if measurement is not None:
                 measurement.update(payload_bytes=expected_total, fragment_count=fragment_count,
+                                   scope_check_seconds=scope_seconds,
                                    max_fragment_seconds=fragment_max_seconds,
                                    transfer_seconds=time.monotonic() - transfer_started,
                                    inventory_total=result["inventory_total"],
