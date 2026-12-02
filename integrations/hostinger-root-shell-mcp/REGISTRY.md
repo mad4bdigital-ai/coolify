@@ -238,3 +238,17 @@ or response error must not be interpreted as permission to use another
 channel. Application-specific postconditions remain the responsibility of
 the authorized application engine. Health and provenance observations are
 diagnostic, not substitutes for authentication or authorization.
+
+### Execution evidence projection
+
+Existing job status includes an additive execution_evidence object using
+registry.execution-evidence.v1. It separates the observed execution state,
+receipt availability, client connectivity, local worker identity and
+application effects. Connectivity is UNOBSERVED because local receipts do
+not establish whether a client is connected. Application effects remain
+UNKNOWN until an independent application-specific verification exists.
+
+Local health aggregation uses the same projection for execution_state_counts
+and receipt_state_counts. Unreadable legacy status records count as UNKNOWN
+execution and UNOBSERVED receipt state. These counts are observational and
+do not change job admission, routing, recovery actions or permissions.
