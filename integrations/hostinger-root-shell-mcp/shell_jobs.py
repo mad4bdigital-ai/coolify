@@ -97,6 +97,41 @@ def start(argv, timeout_seconds, key_name):
     (directory / "worker.pid").write_text(str(worker.pid))
     return {"job_id": job_id, "state": "queued"}
 
+def classify_job_outcome(data):
+    """Describe observed process evidence, never infer mutation success or permission.
+
+    SSH exit 255 is ambiguous (transport error or a remote exit status).
+    A timeout, interruption or missing receipt also cannot prove that a
+    remote operation did not take effect. This contract never retries.
+    """
+    state = data.get("state")
+    code = data.get("exit_code")
+    if state in ("queued", "running"):
+        category = "IN_PROGRESS"
+    elif state == "completed" and code == 0:
+        category = "PROCESS_EXIT_SUCCESS"
+    elif state == "failed" and code == 255:
+        category = "SSH_EXIT_UNCERTAIN"
+    elif state == "failed" and isinstance(code, int) and not isinstance(code, bool) and 0 < code < 255:
+        category = "PROCESS_EXIT_FAILURE"
+    elif state == "timed_out":
+        category = "EXECUTION_TIMEOUT"
+    elif state == "cancelled" and data.get("remote_cancel_confirmed") is True:
+        category = "REMOTE_CANCELLATION_REPORTED"
+    elif state == "failed" and data.get("error"):
+        category = "WORKER_FAILURE"
+    else:
+        category = "UNKNOWN_EXECUTION_STATE"
+    return {
+        "contract": "registry.shell-job-outcome.v1",
+        "category": category,
+        "process_exit_observed": category in ("PROCESS_EXIT_SUCCESS", "PROCESS_EXIT_FAILURE"),
+        "effect_verified": False,
+        "independent_readback_required": category != "IN_PROGRESS",
+        "automatic_retry": False,
+    }
+
+
 def status(job_id):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
@@ -130,6 +165,7 @@ def status(job_id):
             data[stream] = ""
             data[stream + "_retained_bytes"] = 0
             data[stream + "_response_truncated"] = False
+    data["outcome"] = classify_job_outcome(data)
     return data
 
 def cancel(job_id):
