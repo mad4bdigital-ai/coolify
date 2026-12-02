@@ -130,3 +130,36 @@ class DurableJobTests(unittest.TestCase):
             with patch.object(shell_jobs.subprocess, "run", side_effect=finish):
                 shell_jobs.recover_active_jobs()
             self.assertEqual(json.loads((job / "result.json").read_text()), receipt)
+
+    def test_job_outcome_does_not_claim_remote_mutation_verified(self):
+        cases = [
+            ({"state": "queued"}, "IN_PROGRESS", False),
+            ({"state": "running"}, "IN_PROGRESS", False),
+            ({"state": "completed", "exit_code": 0}, "PROCESS_EXIT_SUCCESS", True),
+            ({"state": "failed", "exit_code": 1}, "PROCESS_EXIT_FAILURE", True),
+            ({"state": "failed", "exit_code": 255}, "SSH_EXIT_UNCERTAIN", False),
+            ({"state": "timed_out", "exit_code": -9}, "EXECUTION_TIMEOUT", False),
+            ({"state": "cancelled", "remote_cancel_confirmed": True}, "REMOTE_CANCELLATION_REPORTED", False),
+            ({"state": "failed", "error": "OSError"}, "WORKER_FAILURE", False),
+            ({"state": "interrupted"}, "UNKNOWN_EXECUTION_STATE", False),
+            ({"state": "recovery_required"}, "UNKNOWN_EXECUTION_STATE", False),
+            ({"state": "completed"}, "UNKNOWN_EXECUTION_STATE", False),
+        ]
+        for data, expected, observed in cases:
+            with self.subTest(data=data):
+                outcome = shell_jobs.classify_job_outcome(data)
+                self.assertEqual(outcome["category"], expected)
+                self.assertEqual(outcome["process_exit_observed"], observed)
+                self.assertFalse(outcome["effect_verified"])
+                self.assertFalse(outcome["automatic_retry"])
+                self.assertEqual(outcome["independent_readback_required"], expected != "IN_PROGRESS")
+
+    def test_status_exposes_outcome_for_persisted_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("e" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "result.json").write_text(json.dumps({"state": "failed", "exit_code": 255}))
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["outcome"]["category"], "SSH_EXIT_UNCERTAIN")
+            self.assertTrue(result["outcome"]["independent_readback_required"])
