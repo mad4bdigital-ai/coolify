@@ -239,10 +239,18 @@ def _start_locked(argv, timeout_seconds, key_name):
     _write(directory / "status.json", {"job_id": job_id, "state": "queued", "key_name": key_name,
                                        "created_at": datetime.now(timezone.utc).isoformat(),
                                        "storage_reservation_bytes": capacity["new_job_reservation_bytes"]})
-    worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, start_new_session=True,
-                              close_fds=True, env={**os.environ, "SHELL_JOB_DIRECTORY": str(ROOT)})
+    try:
+        worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True,
+                                  close_fds=True, env={**os.environ, "SHELL_JOB_DIRECTORY": str(ROOT)})
+    except OSError as exc:
+        # Popen did not return a worker. Preserve a diagnostic receipt instead
+        # of leaving a queued record that appears to reserve storage forever.
+        _publish_result(directory, {"state": "failed", "error": type(exc).__name__,
+                                    "failure_stage": "worker_spawn",
+                                    "worker_spawn_reported": False})
+        return {"job_id": job_id, "state": "failed", "error": "worker_spawn_failed"}
     (directory / "worker.pid").write_text(str(worker.pid))
     return {"job_id": job_id, "state": "queued"}
 
@@ -267,6 +275,8 @@ def classify_job_outcome(data):
         category = "EXECUTION_TIMEOUT"
     elif state == "cancelled" and data.get("remote_cancel_confirmed") is True:
         category = "REMOTE_CANCELLATION_REPORTED"
+    elif state == "failed" and data.get("failure_stage") == "worker_spawn":
+        category = "WORKER_SPAWN_FAILURE"
     elif state == "failed" and data.get("error"):
         category = "WORKER_FAILURE"
     else:
@@ -498,7 +508,11 @@ def run_worker(job_id):
                   "exit_code": proc.returncode}
         _publish_result(directory, result)
     except Exception as exc:
-        _publish_result(directory, {"state": "failed", "error": type(exc).__name__})
+        # A worker exception does not establish that its subprocess exited
+        # or that all local output has been published.
+        _publish_result(directory, {"state": "failed", "error": type(exc).__name__,
+                                    "failure_stage": "worker_runtime",
+                                    "local_worker_exit_verified": False})
 
 def recover_active_jobs():
     """Fail closed after MCP restart: terminate orphaned remote jobs and persist outcome."""
