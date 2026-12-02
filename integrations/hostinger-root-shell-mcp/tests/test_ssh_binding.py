@@ -203,5 +203,53 @@ class AuthenticationProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("PRIVATE_DIAGNOSTIC", str(result))
 
 
+class GenericSshTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pinned_readback_uses_application_independent_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "fixture"
+            directory.mkdir()
+            pin = directory / "known_hosts_verified"
+            pin.write_text("[example.invalid]:65002 ssh-ed25519 AAAATEST\n")
+            pin.chmod(0o600)
+            target = {"id": "fixture", "username": "operator", "host": "example.invalid", "port": 65002}
+            with patch.object(ssh_binding, "BINDING_DIRECTORY", root), \
+                 patch.object(ssh_binding, "call", new=AsyncMock(return_value="result")) as execute:
+                result = await ssh_binding.ssh(target, "printf fixture", max_output=64, timeout_seconds=3)
+                self.assertEqual(result, "result")
+                argv = execute.await_args.args[0]
+                self.assertEqual(argv[:6], ["ssh", "-F", "/dev/null", "-T", "-p", "65002"])
+                self.assertIn("StrictHostKeyChecking=yes", argv)
+                self.assertIn("UserKnownHostsFile=" + str(pin), argv)
+                self.assertEqual(argv[-2:], ["operator@example.invalid", "printf fixture"])
+                self.assertEqual(execute.await_args.kwargs, {"max_output": 64, "timeout_seconds": 3})
+                pin.write_text("[other.invalid]:65002 ssh-ed25519 AAAATEST\n")
+                with self.assertRaisesRegex(ValueError, "host_key_pin_mismatch"):
+                    await ssh_binding.ssh(target, "printf fixture")
+                self.assertEqual(execute.await_count, 1)
+
+    async def test_generic_call_bounds_output_and_reports_process_failure(self):
+        import sys
+        result = await ssh_binding.call([sys.executable, "-c", "print('fixture')"], max_output=8)
+        self.assertEqual(result, "fixture")
+        with self.assertRaisesRegex(ValueError, "remote_output_limit_exceeded"):
+            await ssh_binding.call([sys.executable, "-c", "print('fixture')"], max_output=2)
+        with self.assertRaisesRegex(ValueError, "remote_execution_failed"):
+            await ssh_binding.call([sys.executable, "-c", "raise SystemExit(9)"])
+        with self.assertRaisesRegex(ValueError, "remote_timeout"):
+            await ssh_binding.call([sys.executable, "-c", "import time; time.sleep(5)"], timeout_seconds=.05)
+
+    def test_generic_transport_has_no_application_imports(self):
+        import ast
+        source = ast.parse(Path(ssh_binding.__file__).read_text())
+        imported = set()
+        for node in ast.walk(source):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add((node.module or "").split(".")[0])
+        self.assertTrue(imported <= {"os", "stat", "asyncio", "hashlib", "json", "pathlib", "providers"}, imported)
+
+
 if __name__ == "__main__":
     unittest.main()

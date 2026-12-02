@@ -21,7 +21,7 @@ import uuid
 from providers import registered_target
 from chunk_transport import (resume_transfer_command as _resume_transfer_command,
                              hash_prefix as _hash_prefix, resume_verified_stream)
-from ssh_binding import BINDING_DIRECTORY, summarize_ssh_binding
+from ssh_binding import (REMOTE_SECONDS, summarize_ssh_binding, ssh_args, call, ssh, ssh_write_input)
 
 # Scope roots MUST correspond to independently enrolled WordPress site profiles.
 SCOPES = {
@@ -54,7 +54,6 @@ PRODUCTION_READ_SCOPES = {
 FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 MAX_BYTES = 5 * 1024 * 1024
-REMOTE_SECONDS = 25
 BACKUP_SECONDS = 300
 BACKUP_MAX_BYTES = 4 * 1024**3
 BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/migration-backups"))
@@ -100,58 +99,6 @@ def scope_for(target_id, scope_id, *, readback=False, managed=False):
     if not target.get("username"):
         raise ValueError("ssh_username_not_enrolled")
     return target, scope
-
-
-def ssh_args(target):
-    directory = BINDING_DIRECTORY / target["id"]
-    pin = directory / "known_hosts_verified"
-    if pin.is_symlink() or not pin.is_file() or (pin.stat().st_mode & 0o077):
-        raise ValueError("host_key_pin_invalid")
-    host_key_id = f'[{target["host"]}]:{target["port"] or 22}'
-    lines = pin.read_text(encoding="ascii").splitlines()
-    if not any(host_key_id in line.split()[0].split(",") for line in lines if line.strip() and not line.startswith("#")):
-        raise ValueError("host_key_pin_mismatch")
-    opts = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
-            "-o", "HostKeyAlgorithms=ssh-ed25519",
-            "-o", "UserKnownHostsFile=" + str(pin),
-            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
-            "-i", str(directory / "id_ed25519")]
-    destination = target["username"] + "@" + target["host"]
-    return opts, destination
-
-
-async def call(argv, *, max_output=8192, timeout_seconds=None):
-    proc = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS if timeout_seconds is None else timeout_seconds)
-    except asyncio.TimeoutError:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
-        raise ValueError("remote_timeout")
-    except asyncio.CancelledError:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
-        raise
-    if proc.returncode != 0:
-        raise ValueError("remote_execution_failed")
-    if len(out) > max_output:
-        raise ValueError("remote_output_limit_exceeded")
-    return out.decode("utf-8", "replace").strip()
-
-
-async def ssh(target, cmd, *, max_output=8192, timeout_seconds=None):
-    opts, destination = ssh_args(target)
-    options = {"max_output": max_output}
-    if timeout_seconds is not None:
-        options["timeout_seconds"] = timeout_seconds
-    return await call(["ssh", "-F", "/dev/null", "-T", "-p",
-                       str(target["port"] or 22), *opts, destination, cmd], **options)
 
 
 def upload_dir(scope):
@@ -841,23 +788,6 @@ async def database_identity(target, scope, root):
     if not configured or hashlib.sha256(configured.encode()).hexdigest() != actual_hash:
         raise ValueError("database_identity_unverified")
     return wp, actual_hash
-
-
-async def ssh_write_input(target, cmd, payload, max_output=128):
-    opts, destination = ssh_args(target)
-    proc = await asyncio.create_subprocess_exec(
-        "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22), *opts,
-        destination, cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(input=payload), timeout=REMOTE_SECONDS)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.communicate()
-        return "OUTCOME_UNKNOWN"
-    if proc.returncode != 0 or len(out) > max_output:
-        return "OUTCOME_UNKNOWN"
-    return out.decode("ascii", "replace").strip()
 
 
 async def remote_database_write(target_id: str, scope_id: str, post_id: int,

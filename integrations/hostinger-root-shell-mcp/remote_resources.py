@@ -8,7 +8,8 @@ import shlex
 import re
 import time
 
-from remote_transport import scope_for, scope_identity_guard, ssh
+from remote_transport import scope_for, scope_identity_guard
+from ssh_binding import ssh
 from providers import registered_target
 
 CONTRACT = "registry.remote-resource-observation.v1"

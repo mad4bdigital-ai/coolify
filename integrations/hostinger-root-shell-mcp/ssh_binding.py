@@ -1,4 +1,4 @@
-"""Read-only status of explicitly prepared per-target SSH identities.
+"""Transport primitives and status of explicitly prepared per-target SSH identities.
 
 Do not parse or return private key material, use host_keys_candidate as trust,
 or infer that an authorized_keys copy proves live SSH authentication.
@@ -23,6 +23,78 @@ def _regular_file(path: Path, private: bool = False) -> bool:
     if private and (stat.S_IMODE(info.st_mode) & 0o077):
         return False
     return True
+
+
+REMOTE_SECONDS = 25
+
+
+def ssh_args(target):
+    directory = BINDING_DIRECTORY / target["id"]
+    pin = directory / "known_hosts_verified"
+    if pin.is_symlink() or not pin.is_file() or (pin.stat().st_mode & 0o077):
+        raise ValueError("host_key_pin_invalid")
+    host_key_id = f'[{target["host"]}]:{target["port"] or 22}'
+    lines = pin.read_text(encoding="ascii").splitlines()
+    if not any(host_key_id in line.split()[0].split(",") for line in lines if line.strip() and not line.startswith("#")):
+        raise ValueError("host_key_pin_mismatch")
+    opts = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+            "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", "UserKnownHostsFile=" + str(pin),
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
+            "-i", str(directory / "id_ed25519")]
+    destination = target["username"] + "@" + target["host"]
+    return opts, destination
+
+
+async def call(argv, *, max_output=8192, timeout_seconds=None):
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS if timeout_seconds is None else timeout_seconds)
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise ValueError("remote_timeout")
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise
+    if proc.returncode != 0:
+        raise ValueError("remote_execution_failed")
+    if len(out) > max_output:
+        raise ValueError("remote_output_limit_exceeded")
+    return out.decode("utf-8", "replace").strip()
+
+
+async def ssh(target, cmd, *, max_output=8192, timeout_seconds=None):
+    opts, destination = ssh_args(target)
+    options = {"max_output": max_output}
+    if timeout_seconds is not None:
+        options["timeout_seconds"] = timeout_seconds
+    return await call(["ssh", "-F", "/dev/null", "-T", "-p",
+                       str(target["port"] or 22), *opts, destination, cmd], **options)
+
+
+async def ssh_write_input(target, cmd, payload, max_output=128):
+    opts, destination = ssh_args(target)
+    proc = await asyncio.create_subprocess_exec(
+        "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22), *opts,
+        destination, cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(input=payload), timeout=REMOTE_SECONDS)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        return "OUTCOME_UNKNOWN"
+    if proc.returncode != 0 or len(out) > max_output:
+        return "OUTCOME_UNKNOWN"
+    return out.decode("ascii", "replace").strip()
 
 
 def pooled_worker_argv(argv):
