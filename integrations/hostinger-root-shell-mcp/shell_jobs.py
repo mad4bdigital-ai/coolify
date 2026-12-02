@@ -1,5 +1,6 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import json
+import tempfile
 import os
 from pathlib import Path
 import signal
@@ -22,9 +23,20 @@ def _path(job_id):
     return ROOT / job_id
 
 def _write(path, data):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data))
-    os.replace(temp, path)
+    # Unique temporary files prevent concurrent status writers sharing an inode.
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 def _prune():
     entries = sorted((p for p in ROOT.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
@@ -106,12 +118,18 @@ def status(job_id):
                 data["state"] = "interrupted"
     for stream in ("stdout", "stderr"):
         path = directory / (stream + ".log")
-        if path.exists():
+        try:
             with path.open("rb") as handle:
-                handle.seek(max(0, path.stat().st_size - MAX_BYTES))
-                data[stream] = handle.read().decode("utf-8", "replace")
-        else:
+                # Measure the same inode we read, even during atomic log rotation.
+                size = os.fstat(handle.fileno()).st_size
+                handle.seek(max(0, size - MAX_BYTES))
+                data[stream] = handle.read(MAX_BYTES).decode("utf-8", "replace")
+                data[stream + "_retained_bytes"] = size
+                data[stream + "_response_truncated"] = size > MAX_BYTES
+        except FileNotFoundError:
             data[stream] = ""
+            data[stream + "_retained_bytes"] = 0
+            data[stream + "_response_truncated"] = False
     return data
 
 def cancel(job_id):
@@ -145,8 +163,9 @@ def cancel(job_id):
 def run_worker(job_id):
     directory = _path(job_id)
     payload = json.loads((directory / "input.json").read_text())
-    _write(directory / "status.json", {"job_id": job_id, "state": "running",
-                                        "started_at": datetime.now(timezone.utc).isoformat()})
+    metadata = json.loads((directory / "status.json").read_text())
+    metadata.update(state="running", started_at=datetime.now(timezone.utc).isoformat())
+    _write(directory / "status.json", metadata)
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
@@ -211,6 +230,10 @@ def recover_active_jobs():
         input_file = directory / "input.json"
         if not status_file.exists() or not input_file.exists():
             continue
+        # result.json is authoritative; status.json can still say running after
+        # normal completion. Never cancel or replace an already recorded result.
+        if (directory / "result.json").exists():
+            continue
         try:
             current = json.loads(status_file.read_text())
             if current.get("state") not in ("queued", "running"):
@@ -231,13 +254,15 @@ def recover_active_jobs():
                            "remote_exit_code": remote.returncode}
                 uncertain += 1
             outcome["finished_at"] = datetime.now(timezone.utc).isoformat()
-            _write(directory / "result.json", outcome)
+            if not (directory / "result.json").exists():
+                _write(directory / "result.json", outcome)
         except Exception as exc:
             uncertain += 1
-            _write(directory / "result.json", {
-                "state": "recovery_required", "recovery_error": type(exc).__name__,
-                "finished_at": datetime.now(timezone.utc).isoformat()
-            })
+            if not (directory / "result.json").exists():
+                _write(directory / "result.json", {
+                    "state": "recovery_required", "recovery_error": type(exc).__name__,
+                    "finished_at": datetime.now(timezone.utc).isoformat()
+                })
     return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
 
 
