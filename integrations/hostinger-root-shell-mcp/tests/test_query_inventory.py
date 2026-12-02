@@ -12,7 +12,9 @@ def fragments(payload, chunk_size=3072):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
 
-    async def responder(_target, command):
+    async def responder(_target, command, *, max_output):
+        if max_output != 131072:
+            raise AssertionError("unexpected inventory fragment output bound")
         offset = int(command.split("MAD4B_INVENTORY_OFFSET=")[1].split(" ", 1)[0])
         return json.dumps({
             "offset": offset, "total": len(data), "sha256": digest,
@@ -49,10 +51,10 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         payload = {"kind": "queries", "inventory_total": 3, "items": [{"id": 1, "name": "Y" * 5000}], "next_cursor": 1}
         responder = fragments(payload)
         calls = 0
-        async def changed(target, command):
+        async def changed(target, command, *, max_output):
             nonlocal calls
             calls += 1
-            part = json.loads(await responder(target, command))
+            part = json.loads(await responder(target, command, max_output=max_output))
             if calls > 1:
                 part["sha256"] = "0" * 64
             return json.dumps(part)
