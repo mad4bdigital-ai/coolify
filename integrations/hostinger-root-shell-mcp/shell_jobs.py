@@ -279,19 +279,19 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None):
     _prune()
     capacity = resource_status()
     if not capacity["capacity_available"]:
@@ -315,6 +315,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
     if inventory is not None:
         metadata["job_kind"] = "inventory"
+    if timing_context is not None:
+        metadata["readback_timing_context"] = timing_context
+        metadata["timeout_seconds"] = timeout
     if batch_id is not None:
         metadata["batch_id"] = batch_id
     _write(directory / "status.json", metadata)
@@ -1119,7 +1122,45 @@ def replay_batch(batch_id, request_identity, *, page_limit=None):
     return batch_status(batch_id, limit=page_limit)
 
 
-def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None):
+def readback_duration_history():
+    """One local pass over settled receipts; no remote work or new storage."""
+    history = {}
+    if not ROOT.is_dir():
+        return history
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            metadata = json.loads((directory / "status.json").read_text())
+            receipt = json.loads((directory / "result.json").read_text())
+            context = metadata["readback_timing_context"]
+            if (metadata.get("job_id") != directory.name
+                    or receipt.get("job_id", directory.name) != directory.name
+                    or receipt.get("state") != "completed"
+                    or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+                    or receipt.get("local_worker_exit_verified") is False
+                    or (metadata.get("job_kind") == "inventory"
+                        and receipt.get("inventory_result_state") != "VERIFIED")):
+                continue
+            key = tuple(context[k] for k in ("target_id", "scope_id", "operation"))
+            if not all(isinstance(k, str) and k for k in key):
+                continue
+            begun = datetime.fromisoformat(metadata["started_at"])
+            ended = datetime.fromisoformat(receipt["finished_at"])
+            elapsed = (ended - begun).total_seconds()
+            if not 0 < elapsed <= 86400 + 20:
+                continue
+            # Keep only recent samples per comparable operation and scope.
+            samples = history.setdefault(key, [])
+            samples.append((ended.timestamp(), elapsed))
+            samples.sort(reverse=True)
+            del samples[10:]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return {key: [elapsed for _, elapsed in samples] for key, samples in history.items()}
+
+
+def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timing_contexts=None):
     """Internal admission for already-authorized, prepared job arguments.
 
     A caller must apply the existing operation authorization before calling.
@@ -1147,6 +1188,8 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None):
                 or not isinstance(job["key_name"], str)
                 or type(job.get("private_home", False)) is not bool):
             raise ValueError("invalid_prepared_job")
+    if timing_contexts is not None and (not isinstance(timing_contexts, list) or len(timing_contexts) != len(jobs)):
+        raise ValueError("invalid_timing_contexts")
     digest = _batch_request_digest(jobs if request_identity is None else request_identity)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.parent.mkdir(mode=0o700, exist_ok=True)
@@ -1176,7 +1219,7 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None):
             os.close(manifest_fd)
     finally:
         os.close(fd)
-    for job_id, job in zip(identifiers, jobs):
+    for index, (job_id, job) in enumerate(zip(identifiers, jobs)):
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             # Cancellation and admission share the batch lock.
@@ -1187,7 +1230,10 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None):
                 admission = {"state": "rejected", "error": job["rejection"]}
             else:
                 try:
-                    result = _admit_job(**job, job_id=job_id, batch_id=batch_id)
+                    options = {}
+                    if timing_contexts is not None:
+                        options["timing_context"] = timing_contexts[index]
+                    result = _admit_job(**job, job_id=job_id, batch_id=batch_id, **options)
                     admission = {"state": "rejected" if result.get("state") == "rejected" else "submitted"}
                     if admission["state"] == "rejected":
                         admission["error"] = result.get("error", "admission_rejected")

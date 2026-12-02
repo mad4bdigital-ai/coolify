@@ -379,3 +379,21 @@ class BulkJobTests(unittest.TestCase):
         remote.assert_not_called()
         self.assertEqual(recovered["uncertain"], 1)
         self.assertEqual(shell_jobs.status(job_id)["state"], "recovery_required")
+
+    def test_duration_history_only_uses_comparable_successful_receipts(self):
+        from datetime import datetime, timezone, timedelta
+        begun = datetime.now(timezone.utc) - timedelta(seconds=200)
+        contexts = [{"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory"}] * 3
+        for index, (elapsed, valid) in enumerate(((20, True), (50, True), (100, False))):
+            job_id = format(index, "032x")
+            directory = shell_jobs.ROOT / job_id
+            directory.mkdir()
+            (directory / "status.json").write_text(json.dumps({
+                "job_id": job_id, "job_kind": "inventory", "started_at": begun.isoformat(),
+                "readback_timing_context": contexts[index]}))
+            (directory / "result.json").write_text(json.dumps({
+                "state": "completed" if valid else "failed", "exit_code": 0 if valid else 1,
+                "inventory_result_state": "VERIFIED" if valid else "DENIED",
+                "finished_at": (begun + timedelta(seconds=elapsed)).isoformat()}))
+        history = shell_jobs.readback_duration_history()
+        self.assertEqual(history[("fixture", "fixture:site", "query_inventory")], [50, 20])

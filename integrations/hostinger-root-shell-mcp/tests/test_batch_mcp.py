@@ -191,3 +191,37 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
             actual = await handler("start_readback_batch")("a" * 32, [{"operation": "site_root"}])
         self.assertEqual(actual, expected)
         policy.assert_not_called()
+
+    async def test_registered_builder_is_used_by_native_and_durable_preparation(self):
+        from unittest.mock import AsyncMock, Mock
+        import remote_transport
+        original = remote_transport.READBACK_OPERATION_REGISTRY["site_root"]
+        builder = Mock(return_value="fixture-command")
+        target = {"port": 22}
+        scope = {"root": "/fixture/site"}
+        with patch.dict(remote_transport.READBACK_OPERATION_REGISTRY,
+                        {"site_root": {**original, "handler": builder}}), patch.object(
+                remote_transport, "scope_for", return_value=(target, scope)), patch.object(
+                remote_transport, "assert_scope", new=AsyncMock(return_value=scope["root"])), patch.object(
+                remote_transport, "ssh_args", return_value=([], "fixture@example.invalid")), patch.object(
+                remote_transport, "ssh", new=AsyncMock(return_value=scope["root"])) as ssh:
+            prepared = await remote_transport.prepare_durable_readback("fixture", "fixture:site", "site_root")
+            await remote_transport.remote_exec("fixture", "fixture:site", "site_root")
+        self.assertEqual(builder.call_count, 2)
+        self.assertEqual(prepared["argv"][-1], ssh.await_args.args[1])
+
+    async def test_adaptive_timeout_uses_scope_history_only_without_explicit_policy(self):
+        import remote_transport
+        item = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory"}
+        history = {("fixture", "fixture:site", "query_inventory"): [50, 100, 80],
+                   ("fixture", "other:site", "query_inventory"): [5000, 5000, 5000]}
+        with patch("registry.load_registry", return_value={}), patch.object(
+                shell_jobs, "readback_duration_history", return_value=history), patch.object(
+                shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            await handler("start_readback_batch")("a" * 32, [item])
+        self.assertEqual(start.call_args.args[1][0]["timeout_seconds"], 210)
+        self.assertEqual(start.call_args.kwargs["timing_contexts"], [item])
+        self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {}, observations=[50, 100]), 3600)
+        self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {"adaptive": False}, observations=[50,100,80]), 3600)
+        self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {"default": 400}, observations=[50,100,80]), 400)

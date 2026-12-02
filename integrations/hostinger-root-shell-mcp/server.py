@@ -334,7 +334,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
-    from shell_jobs import replay_batch, start_batch
+    from shell_jobs import replay_batch, start_batch, readback_duration_history
     from remote_transport import (readback_operation_spec, readback_timeout_policy,
                                   resolve_readback_timeout, validate_readback_timeout,
                                   prepare_durable_readback, validate_inventory_operation)
@@ -361,6 +361,8 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
             policy = readback_timeout_policy()
         except (OSError, ValueError):
             return {"error": "invalid_readback_timeout_policy"}
+        history = (await asyncio.to_thread(readback_duration_history)
+                   if policy.get("adaptive", True) and default_timeout_seconds is None else {})
         jobs = []
         required = {"target_id", "scope_id", "operation"}
         for item in operations:
@@ -377,7 +379,8 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                 continue
             try:
                 timeout = resolve_readback_timeout(item["operation"], policy,
-                    requested=item.get("timeout_seconds"), batch_default=default_timeout_seconds)
+                    requested=item.get("timeout_seconds"), batch_default=default_timeout_seconds,
+                    observations=history.get((item["target_id"], item["scope_id"], item["operation"]), ()))
             except ValueError:
                 jobs.append({"rejection": "invalid_readback_timeout"})
                 continue
@@ -395,7 +398,10 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                 jobs.append({**job, "timeout_seconds": timeout})
             except (OSError, ValueError, KeyError, IndexError):
                 jobs.append({"rejection": "readback_preflight_denied"})
-        return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity, page_limit=page_size)
+        contexts = [{key: item[key] for key in required} if "rejection" not in job else None
+                    for item, job in zip(operations, jobs)]
+        return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity,
+                                       page_limit=page_size, timing_contexts=contexts)
     except ValueError as exc:
         return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
     except OSError:

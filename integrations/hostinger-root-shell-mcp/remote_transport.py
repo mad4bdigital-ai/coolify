@@ -210,32 +210,68 @@ async def save_database_backup(target, wp, scope_id):
             temp_path.unlink(missing_ok=True)
 
 
+# Native readback registrations: command construction and discovery share
+# the same entry. Configuration cannot register executable handlers.
+READBACK_OPERATION_REGISTRY = {}
+
+
+def register_readback(name, family, parameters=(), *, kind=None):
+    def register(handler):
+        if name in READBACK_OPERATION_REGISTRY:
+            raise ValueError("duplicate_readback_operation")
+        READBACK_OPERATION_REGISTRY[name] = {
+            "family": family, "parameters": parameters, "handler": handler, "kind": kind,
+        }
+        return handler
+    return register
+
+
+@register_readback("site_root", "simple")
+def _site_root_command(scope, root, filename):
+    return "realpath " + shlex.quote(root)
+
+
+@register_readback("wp_cli_version", "simple")
+def _wp_cli_version_command(scope, root, filename):
+    return "wp --version"
+
+
+@register_readback("file_sha256", "simple", ("filename",))
+def _file_sha256_command(scope, root, filename):
+    if not FILENAME.fullmatch(filename):
+        raise ValueError("invalid_filename")
+    return "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename)
+
+
+@register_readback("core_version", "wpcli")
+def _core_version_command(wp, post_id):
+    return wp + " core version"
+
+
+@register_readback("template_meta_sha256", "wpcli", ("post_id",))
+def _template_meta_command(wp, post_id):
+    return "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP)
+
+
+# The native inventory kinds use one fragment assembler. Each registered
+# kind derives the public operation name from the native implementation.
+def _inventory_kind(kind):
+    return kind
+
+
+for _operation_name, _kind in (("query", "queries"), ("listing", "listings"),
+                               ("filter", "filters"), ("elementor", "elementor")):
+    register_readback(_operation_name + "_inventory", "inventory", ("post_id",),
+                      kind=_kind)(_inventory_kind)
+
+
 def _simple_readback_command(scope, root, operation, filename):
-    """Build only the existing bounded readback operations."""
-    if operation == "site_root":
-        return "realpath " + shlex.quote(root)
-    if operation == "wp_cli_version":
-        return "wp --version"
-    if operation == "file_sha256":
-        if not FILENAME.fullmatch(filename):
-            raise ValueError("invalid_filename")
-        return "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename)
-    raise ValueError("operation_not_allowed")
+    spec = readback_operation_spec(operation)
+    if spec["family"] != "simple":
+        raise ValueError("operation_not_allowed")
+    return spec["handler"](scope, root, filename)
 
 
-# The registered native implementations define capabilities, not caller input.
-# Configuration tunes timing; it cannot register a shell command or grant scope.
-READBACK_OPERATION_REGISTRY = {
-    "site_root": {"family": "simple", "parameters": ()},
-    "wp_cli_version": {"family": "simple", "parameters": ()},
-    "file_sha256": {"family": "simple", "parameters": ("filename",)},
-    "core_version": {"family": "wpcli", "parameters": ()},
-    "template_meta_sha256": {"family": "wpcli", "parameters": ("post_id",)},
-    "query_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "queries"},
-    "listing_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "listings"},
-    "filter_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "filters"},
-    "elementor_inventory": {"family": "inventory", "parameters": ("post_id",), "kind": "elementor"},
-}
 SIMPLE_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
                                       if spec["family"] == "simple")
 WPCLI_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
@@ -263,10 +299,12 @@ def validate_readback_timeout(value):
 def readback_timeout_policy():
     from registry import load_registry
     policy = load_registry().get("bulk_readback_timeouts", {})
-    if not isinstance(policy, dict) or set(policy) - {"default", "families", "operations"}:
+    if not isinstance(policy, dict) or set(policy) - {"default", "families", "operations", "adaptive"}:
         raise ValueError("invalid_readback_timeout_policy")
     if "default" in policy:
         validate_readback_timeout(policy["default"])
+    if type(policy.get("adaptive", True)) is not bool:
+        raise ValueError("invalid_readback_timeout_policy")
     families = {spec["family"] for spec in READBACK_OPERATION_REGISTRY.values()}
     for field, allowed in (("families", families), ("operations", READBACK_OPERATION_REGISTRY)):
         values = policy.get(field, {})
@@ -277,16 +315,21 @@ def readback_timeout_policy():
     return policy
 
 
-def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None):
+def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None, observations=()):
     family = readback_operation_spec(operation)["family"]
     fallback = 3600 if family == "inventory" else REMOTE_SECONDS
-    value = policy.get("operations", {}).get(operation,
-            policy.get("families", {}).get(family, policy.get("default", fallback)))
-    if batch_default is not None:
-        value = batch_default
-    if requested is not None:
-        value = requested
-    return validate_readback_timeout(value)
+    for value in (requested, batch_default, policy.get("operations", {}).get(operation),
+                  policy.get("families", {}).get(family), policy.get("default")):
+        if value is not None:
+            return validate_readback_timeout(value)
+    # Only use comparable successful local duration observations. The
+    # compatibility defaults remain the cold-start fallback. A conservative
+    # margin covers ordinary variation; this is not a workload guarantee.
+    if policy.get("adaptive", True) and len(observations) >= 3:
+        import math
+        floor = 120 if family == "inventory" else REMOTE_SECONDS
+        return min(86400, max(floor, math.ceil(max(observations) * 2 + 10)))
+    return fallback
 
 
 def list_readback_operations():
@@ -298,6 +341,8 @@ def list_readback_operations():
                             "default_timeout_seconds": resolve_readback_timeout(name, policy)}
                            for name, spec in sorted(READBACK_OPERATION_REGISTRY.items())],
             "timeout_range_seconds": {"min": 1, "max": 86400},
+            "adaptive_defaults_enabled": policy.get("adaptive", True),
+            "catalog_timeouts_without_scope_history": True,
             "mutation_performed": False}
 
 
@@ -309,11 +354,10 @@ def _validate_wpcli_readback(operation, post_id):
 
 
 def _wpcli_readback_command(wp, operation, post_id):
-    if operation == "core_version":
-        return wp + " core version"
-    if operation == "template_meta_sha256":
-        return "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP)
-    raise ValueError("operation_not_allowed")
+    spec = readback_operation_spec(operation)
+    if spec["family"] != "wpcli":
+        raise ValueError("operation_not_allowed")
+    return spec["handler"](wp, post_id)
 
 
 async def prepare_durable_readback(target_id, scope_id, operation, filename="", post_id=0):
