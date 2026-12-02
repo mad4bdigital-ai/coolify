@@ -9,6 +9,13 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap cleanup EXIT
+mkdir "$work/bin"
+cat > "$work/bin/ssh" <<'SH'
+#!/bin/sh
+printf 1 >> /fixture/starts
+sleep 90
+SH
+chmod 700 "$work/bin/ssh"
 cat > "$work/fixture.py" <<'PY'
 import hashlib, json, os, subprocess, sys, time
 from pathlib import Path
@@ -24,9 +31,10 @@ if sys.argv[1] == "start":
     job.mkdir(parents=True)
     j._write(job / "status.json", {"job_id": job_id, "state": "queued", **ident})
     j._write(job / "input.json", {**ident, "timeout": 120,
-             "argv": [sys.executable, "-c", "from pathlib import Path; import time; Path('/fixture/starts').open('a').write('1'); time.sleep(90)"]})
+             "argv": ["ssh", "root@example.invalid", "never replay"]})
     child = subprocess.Popen([sys.executable, "/app/shell_jobs.py", job_id],
-                             start_new_session=True)
+                             start_new_session=True,
+                             env={**os.environ, "PATH": "/fixture/bin:" + os.environ["PATH"]})
     (job / "worker.pid").write_text(str(child.pid))
     deadline = time.monotonic() + 10
     while not Path("/fixture/starts").exists():
@@ -44,9 +52,7 @@ elif sys.argv[1] == "recover":
     assert j.status(job_id, include_logs=False)["execution_evidence"]["execution_state"] == "UNKNOWN"
     # Inject a separate, exact receipt fixture, not an actual remote SSH exit.
     # Verify the replacement can consume evidence without dispatching a command.
-    payload = json.loads(before)
-    payload["argv"] = ["ssh", "root@example.invalid", "never replay"]
-    j._write(job / "input.json", payload)
+    assert (job / "input.json").read_bytes() == before
     raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job_id + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
     with patch.object(j.subprocess, "run",
                       return_value=subprocess.CompletedProcess([], 0, raw, b"")) as read:
@@ -58,6 +64,7 @@ elif sys.argv[1] == "recover":
     assert evidence["application_effect_state"] == "UNKNOWN"
     assert evidence["local_streams_drained"] is False
     assert not (job / "result.json").exists()
+    assert (job / "input.json").read_bytes() == before
     assert Path("/fixture/starts").read_text() == "1"
     print("container_replacement: orphan_preserved=true receipt_fixture_reconciled=true execution_count=1 remote_calls=0")
 PY
