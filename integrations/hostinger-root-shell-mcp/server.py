@@ -1246,8 +1246,19 @@ async def run_registry_service(transport="streamable-http"):
         await stop_background()
 
 
+def main():
+    # Hold ownership through recovery, HTTP service, scheduler shutdown and
+    # asyncio.run's default-executor shutdown. A contender never runs recovery.
+    from shell_jobs import recover_active_jobs, service_store_owner, ServiceOwnershipError
+    try:
+        with service_store_owner():
+            recovery = recover_active_jobs()
+            print("shell_job_recovery=" + repr(recovery), flush=True)
+            asyncio.run(run_registry_service())
+    except ServiceOwnershipError as exc:
+        logging.getLogger(__name__).error("registry_service_ownership %s", exc)
+        raise SystemExit(1) from None
+
+
 if __name__ == "__main__":
-    from shell_jobs import recover_active_jobs
-    recovery = recover_active_jobs()
-    print("shell_job_recovery=" + repr(recovery), flush=True)
-    asyncio.run(run_registry_service())
+    main()

@@ -11,6 +11,48 @@ import shell_jobs
 
 
 class DurableJobTests(unittest.TestCase):
+    def test_service_store_owner_excludes_process_and_preserves_lock_inode(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            child_code = ("import shell_jobs as j; "
+                          "from pathlib import Path; "
+                          "assert j.ROOT == Path(" + repr(tmp) + "); "
+                          "with_owner = j.service_store_owner(); "
+                          "with_owner.__enter__(); with_owner.__exit__(None,None,None)")
+            env = {**os.environ, "SHELL_JOB_DIRECTORY": tmp}
+            lock = Path(tmp) / "_service-owner.lock"
+            with shell_jobs.service_store_owner():
+                inode = lock.stat().st_ino
+                child = subprocess.run([sys.executable, "-c", child_code], env=env,
+                                       capture_output=True, timeout=10)
+                self.assertNotEqual(child.returncode, 0)
+                self.assertIn(b"service_store_already_owned", child.stderr)
+                with self.assertRaisesRegex(shell_jobs.ServiceOwnershipError, "service_store_already_owned"):
+                    with shell_jobs.service_store_owner():
+                        self.fail("second owner admitted")
+            self.assertEqual(lock.stat().st_ino, inode)
+            child = subprocess.run([sys.executable, "-c", child_code], env=env,
+                                   capture_output=True, timeout=10)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(lock.stat().st_ino, inode)
+
+    def test_service_store_owner_rejects_symlink_and_releases_on_exception(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            lock = Path(tmp) / "_service-owner.lock"
+            target = Path(tmp) / "target"
+            target.write_text("fixture")
+            lock.symlink_to(target)
+            with self.assertRaises(OSError):
+                with shell_jobs.service_store_owner():
+                    self.fail("symlink accepted")
+            self.assertEqual(target.read_text(), "fixture")
+            lock.unlink()
+            with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                with shell_jobs.service_store_owner():
+                    raise RuntimeError("fixture failure")
+            with shell_jobs.service_store_owner():
+                self.assertTrue(lock.is_file())
+
     def test_shutdown_worker_drain_observes_owned_workers_without_signals(self):
         import asyncio
         owned = {object()}

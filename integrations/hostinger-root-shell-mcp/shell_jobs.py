@@ -20,6 +20,7 @@ import uuid
 import time
 import threading
 from datetime import datetime, timezone
+from contextlib import contextmanager
 
 # Retain only children actually spawned by this process. A single lazy
 # reaper collects their exit status without waiting in the admission path.
@@ -75,6 +76,48 @@ async def wait_owned_workers(grace_seconds):
 
 
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
+
+
+class ServiceOwnershipError(RuntimeError):
+    """The cooperating service could not own the durable job store."""
+
+
+@contextmanager
+def service_store_owner():
+    """Hold a stable non-inherited advisory fence for a server process lifetime.
+
+    Every participating server acquires it before startup recovery. This
+    serializes service owners on one local shared filesystem, not remote
+    workers or arbitrary writers. Never unlink the lock inode on release.
+    """
+    ROOT.mkdir(parents=True, exist_ok=True)
+    root_fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = None
+    try:
+        name = "_service-owner.lock"
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     0o600, dir_fd=root_fd)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.geteuid()
+                or opened.st_nlink != 1 or opened.st_mode & 0o077):
+            raise ServiceOwnershipError("invalid_service_owner_lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ServiceOwnershipError("service_store_already_owned") from None
+        current = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        root_current = ROOT.lstat()
+        root_open = os.fstat(root_fd)
+        if ((opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+                or (root_open.st_dev, root_open.st_ino) != (root_current.st_dev, root_current.st_ino)):
+            raise ServiceOwnershipError("service_store_identity_changed")
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(root_fd)
+
+
 def _resource_setting(name, default, minimum, maximum):
     """Operator-owned configuration; reject invalid values at service startup."""
     raw = os.environ.get(name, str(default))
