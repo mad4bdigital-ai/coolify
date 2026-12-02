@@ -252,3 +252,12 @@ Local health aggregation uses the same projection for execution_state_counts
 and receipt_state_counts. Unreadable legacy status records count as UNKNOWN
 execution and UNOBSERVED receipt state. These counts are observational and
 do not change job admission, routing, recovery actions or permissions.
+
+### Worker source observation
+
+New worker records include a SHA-256 observation of the on-disk shell_jobs.py
+module at worker startup when readable. Status reports MATCH, DIFFERENT or
+UNOBSERVED relative to the current on-disk module. DIFFERENT is expected
+across upgrades; this comparison is diagnostic only. Older records remain
+readable. It neither proves the loaded code or container image identity nor
+attests a deployment or modifies any existing authorization policy.
