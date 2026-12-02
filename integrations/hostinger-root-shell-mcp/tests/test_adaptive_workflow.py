@@ -442,6 +442,81 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
 
 
+    async def test_slow_submission_keeps_claim_without_blocking_independent_plan(self):
+        import asyncio
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(bid, args):
+            entered.set()
+            await release.wait()
+            await self.submit(bid, args)
+
+        pending = asyncio.create_task(w.advance(self.id, slow, slow))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "dispatching")
+            report = await self.advance(other)
+            self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+            self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "dispatching")
+            again = await self.advance()
+            self.assertEqual(again["dispatch"]["submitted_intents"], [])
+            self.assertEqual(len(self.calls), 1)
+        finally:
+            release.set()
+            first = await asyncio.wait_for(pending, 2)
+        self.assertEqual(first["nodes"]["a"]["state"], "running")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_submission_receipt_merges_into_concurrent_extension_and_pause(self):
+        import asyncio
+        self.create([read("a"), read("b")])
+        w.set_autorun(self.id, True)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(bid, args):
+            entered.set()
+            await release.wait()
+            await self.submit(bid, args)
+
+        pending = asyncio.create_task(w.advance(self.id, slow, slow, autonomous=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            paused = w.set_autorun(self.id, False)
+            extended = w.extend(self.id, "b"*32, paused["revision"], [read("c")], CATALOG)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result["autorun"]["state"], "paused")
+        self.assertGreater(result["revision"], extended["revision"])
+        self.assertEqual(result["nodes"]["a"]["state"], "running")
+        self.assertEqual(result["nodes"]["b"]["state"], "pending")
+        self.assertEqual(result["nodes"]["c"]["state"], "pending")
+        self.assertEqual(result["dispatch"]["deferred"]["workflow"], "revision_changed_during_submission")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_cancelled_submission_retains_claim_and_never_replays(self):
+        import asyncio
+        self.create([write("a")])
+        entered = asyncio.Event()
+
+        async def lost(bid, args):
+            self.calls.append(bid)
+            entered.set()
+            await asyncio.Event().wait()
+
+        pending = asyncio.create_task(w.advance(self.id, lost, self.submit))
+        await asyncio.wait_for(entered.wait(), 2)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "dispatching")
+        result = await self.advance()
+        self.assertEqual(result["nodes"]["a"]["state"], "unknown")
+        self.assertEqual(len(self.calls), 1)
+
     async def test_slow_resource_observation_does_not_lock_independent_workflow(self):
         import asyncio
         other = "b"*32

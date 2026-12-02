@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from collections import Counter
 from contextlib import contextmanager
@@ -44,7 +45,55 @@ def _lock():
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("workflow_coordinator_busy") from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _relock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError("workflow_coordinator_busy") from None
+
+
+def _fence_fd(directory, attempt, *, create=False):
+    path = directory / ("dispatch-" + attempt["batch_id"] + ".lock")
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        os.close(fd)
+        raise ValueError("invalid_dispatch_fence")
+    return fd
+
+
+@contextmanager
+def _dispatch_fence(directory, attempt):
+    fd = _fence_fd(directory, attempt, create=True)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+    finally:
+        os.close(fd)
+
+
+def _dispatch_inflight(record, attempt):
+    if attempt.get("claim_revision") is None or attempt["state"] != "dispatching":
+        return False
+    try:
+        fd = _fence_fd(_directory(record["plan_id"]), attempt)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
     finally:
         os.close(fd)
 
@@ -439,6 +488,10 @@ def _refresh(record):
             continue
         before = _digest(node)
         attempt = node["attempts"][-1]
+        # The live submitting coordinator owns this attempt until it
+        # publishes its observation or loses the per-attempt lock.
+        if _dispatch_inflight(record, attempt):
+            continue
         state, reason = _observe(attempt, tasks[name], node["phase"])
         attempt.update(state=state, reason=reason)
         node.update(state=state, reason=reason)
@@ -598,6 +651,7 @@ def _reserve_dispatch(directory, record, name, node, attempt, kind):
         active, unresolved = _external_activity()
         if any(kind != "readback" or item["kind"] == "shell" for item in active):
             return False, len(active), unresolved
+        attempt["claim_revision"] = record["revision"] + 1
         node["attempts"].append(attempt)
         node.update(state="dispatching", reason=None)
         record["revision"] += 1
@@ -718,7 +772,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             observation = await observe_remote(target_id, scope_id)
             observations[(target_id, scope_id)] = {**observation,
                 "dispatch_limit": dispatch_limit(observation)}
-    with _lock():
+    with _lock() as coordinator_fd:
         record = _load(directory)
         if autonomous and not record.get("autorun", {}).get("enabled"):
             return _view(record)
@@ -798,38 +852,67 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                        "state": "dispatching"}
             if resource_group is not None:
                 attempt["resource_group"] = resource_group
-            reserved, observed_active, observed_unresolved = _reserve_dispatch(
-                directory, record, name, node, attempt, kind)
-            if not reserved:
-                deferred[name] = "external_durable_execution_conflict"
-                continue
-            try:
-                submit = {"shell": submit_shell, "readback": submit_readback, "native": submit_native}[kind]
-                await submit(attempt["batch_id"], [args])
-            except Exception:
-                # Lost submission response is not a failed command.
-                pass
-            state, reason = _observe(attempt, task, node["phase"])
-            attempt.update(state=state, reason=reason)
-            node.update(state=state, reason=reason)
-            if state == "completed" and kind == "shell":
-                node.update(state="pending", phase="verify", reason=None)
-            elif state == "failed" and kind == "readback":
-                same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
-                if len(same_phase) <= record["intent"]["readback_retries"]:
-                    node.update(state="pending", reason="eligible_readback_retry")
-            elif state == "rejected" and reason in RESOURCE_REJECTIONS:
-                # Explicit pre-dispatch rejection establishes no worker
-                # admission; wait for a fresh resource observation next tick.
-                node.update(state="pending", reason="resource_deferred")
-            record["revision"] += 1
-            _save(directory, record)
+            with _dispatch_fence(directory, attempt):
+                reserved, observed_active, observed_unresolved = _reserve_dispatch(
+                    directory, record, name, node, attempt, kind)
+                if not reserved:
+                    deferred[name] = "external_durable_execution_conflict"
+                    continue
+                claim_revision = attempt["claim_revision"]
+                batch_id = attempt["batch_id"]
+                # Persisted claim remains visible to both the workflow
+                # coordinator and the existing standalone admission guard.
+                fcntl.flock(coordinator_fd, fcntl.LOCK_UN)
+                try:
+                    submit = {"shell": submit_shell, "readback": submit_readback, "native": submit_native}[kind]
+                    await submit(batch_id, [args])
+                except Exception:
+                    # Lost submission response is not a failed command.
+                    pass
+                _relock(coordinator_fd)
+                record = _load(directory)
+                node = record["nodes"][name]
+                current = node["attempts"][-1] if node["attempts"] else {}
+                if (node["state"] != "dispatching" or current.get("state") != "dispatching"
+                        or current.get("batch_id") != batch_id
+                        or current.get("claim_revision") != claim_revision
+                        or current.get("phase") != node["phase"]):
+                    raise ValueError("workflow_dispatch_fence_conflict")
+                changed_during_submit = record["revision"] != claim_revision
+                # Merge only the owned attempt into the latest checkpoint,
+                # never replace an intervening pause or appended graph.
+                attempt = current
+                state, reason = _observe(attempt, task, node["phase"])
+                attempt.update(state=state, reason=reason)
+                node.update(state=state, reason=reason)
+                if state == "completed" and kind == "shell":
+                    node.update(state="pending", phase="verify", reason=None)
+                elif state == "failed" and kind == "readback":
+                    same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
+                    if len(same_phase) <= record["intent"]["readback_retries"]:
+                        node.update(state="pending", reason="eligible_readback_retry")
+                elif state == "rejected" and reason in RESOURCE_REJECTIONS:
+                    node.update(state="pending", reason="resource_deferred")
+                record["revision"] += 1
+                _save(directory, record)
             dispatched.append(name)
-            if resource_group is not None and node["state"] in ACTIVE:
-                target_counts[resource_group] += 1
             slots -= 1
+            if changed_during_submit:
+                deferred["workflow"] = "revision_changed_during_submission"
+                break
+            # Other plans may have admitted work while the lock was open.
+            # Recompute all shared budgets before claiming another task.
             claims = _active_claims()
-        if autonomous:
+            active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
+            external_active, external_unresolved = _external_activity()
+            budget, capacity = _capacity(None)
+            slots = max(0, min(slots, budget, capacity["local_concurrency_target"] - len(active))
+                        - len(external_active))
+            if plan_limit is not None:
+                slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
+            if observe_remote:
+                target_counts = _active_target_counts(resolve_identity, external_active)
+        if autonomous and record.get("autorun", {}).get("enabled"):
             control = record["autorun"]
             view = _view(record)
             if view["closure"] in ("CLOSED", "ATTENTION_REQUIRED"):
