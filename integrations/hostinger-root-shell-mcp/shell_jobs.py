@@ -282,7 +282,7 @@ def _prune():
             receipt = json.loads((directory / "result.json").read_text())
             # Do not discard uncertain outcomes, including SSH 255 and timeout.
             # A process exit alone is not proof of a verified remote mutation.
-            if receipt.get("state") != "completed" or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
+            if receipt.get("state") != "completed":
                 continue
             children = list(directory.iterdir())
             if any(child.is_symlink() or not child.is_file() for child in children):
@@ -301,7 +301,16 @@ def _prune():
                     or metadata.get("job_id", directory.name) != directory.name):
                 continue
             # Complete inventory artifacts are not disposable log history.
-            if metadata.get("job_kind") == "inventory":
+            kind = metadata.get("job_kind")
+            if kind == "inventory":
+                continue
+            if kind == "native":
+                # Native success has an effect receipt, not a process exit.
+                # A standalone receipt has no durable batch archive destination.
+                if ("batch_id" not in metadata or not _verified_native({**metadata, **receipt})
+                        or "exit_code" in receipt):
+                    continue
+            elif type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
                 continue
             if "batch_id" in metadata and not _archive_batch_completion(metadata["batch_id"], directory.name):
                 # A batch's reported completion must survive history pruning.
@@ -1341,14 +1350,22 @@ def _archive_batch_completion(batch_id, job_id):
                 or manifest.get("batch_id") != batch_id
                 or job_id not in manifest.get("job_ids", [])):
             return False
-        evidence = status(job_id, include_logs=False)["execution_evidence"]
-        if (evidence.get("execution_state") != "COMPLETED"
+        data = status(job_id, include_logs=False)
+        evidence = data["execution_evidence"]
+        if (data.get("batch_id") != batch_id or evidence.get("execution_state") != "COMPLETED"
                 or evidence.get("receipt_state") != "AVAILABLE"):
             return False
-        _write(directory / (job_id + ".archived.json"), {
-            "contract": "registry.batch-archived-evidence.v1",
-            "batch_id": batch_id, "job_id": job_id, "execution_evidence": evidence,
-        })
+        record = {"contract": "registry.batch-archived-evidence.v1",
+                  "batch_id": batch_id, "job_id": job_id, "execution_evidence": evidence}
+        if data.get("job_kind") == "native":
+            if (evidence.get("application_effect_state") != "VERIFIED"
+                    or not isinstance(evidence.get("native_receipt"), dict)):
+                return False
+            record["contract"] = "registry.batch-archived-evidence.v2"
+            record["evidence_sha256"] = _batch_request_digest(record)
+        elif evidence.get("application_effect_state") != "UNKNOWN":
+            return False
+        _write(directory / (job_id + ".archived.json"), record)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -1366,12 +1383,23 @@ def _archived_batch_completion(directory, batch_id, job_id):
     try:
         record = json.loads((directory / (job_id + ".archived.json")).read_text())
         evidence = record["execution_evidence"]
-        if (record.get("contract") == "registry.batch-archived-evidence.v1"
-                and record.get("batch_id") == batch_id and record.get("job_id") == job_id
-                and evidence.get("contract") == "registry.execution-evidence.v1"
-                and evidence.get("execution_state") == "COMPLETED"
-                and evidence.get("receipt_state") == "AVAILABLE"
-                and evidence.get("application_effect_state") == "UNKNOWN"):
+        if (record.get("batch_id") != batch_id or record.get("job_id") != job_id
+                or evidence.get("contract") != "registry.execution-evidence.v1"
+                or evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"):
+            return None
+        contract = record.get("contract")
+        if (contract == "registry.batch-archived-evidence.v1"
+                and evidence.get("application_effect_state") == "UNKNOWN"
+                and "native_receipt" not in evidence):
+            return evidence
+        if (contract == "registry.batch-archived-evidence.v2"
+                and set(record) == {"contract", "batch_id", "job_id", "execution_evidence", "evidence_sha256"}
+                and record["evidence_sha256"] == _batch_request_digest(
+                    {k: v for k, v in record.items() if k != "evidence_sha256"})
+                and evidence.get("application_effect_state") == "VERIFIED"
+                and isinstance(evidence.get("native_receipt"), dict)
+                and evidence["native_receipt"].get("state") == "VERIFIED"):
             return evidence
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass

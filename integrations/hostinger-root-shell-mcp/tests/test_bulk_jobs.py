@@ -151,6 +151,54 @@ class BulkJobTests(unittest.TestCase):
         self.assertNotIn("private fixture", json.dumps(report))
         self.assertFalse(report["summary"]["application_effect_verified"])
 
+    def _completed_native_batch(self, *, verified=True):
+        import native_operations as native
+        request = {"operation": "artifact_delivery", "target_id": "fixture",
+                   "scope_id": "fixture:site", "artifact_sha256": "1" * 64,
+                   "chunk_count": 1, "filename": "fixture.zip"}
+        receipt = {"contract": native.CONTRACT, "state": "VERIFIED",
+                   **{k: request[k] for k in ("operation", "target_id", "scope_id", "filename")},
+                   "expected_sha256": "1" * 64, "observed_sha256": ("1" if verified else "2") * 64}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        status = json.loads((job / "status.json").read_text())
+        status.update(job_kind="native", native_request=request)
+        shell_jobs._write(job / "status.json", status)
+        shell_jobs._write(job / "result.json", {"state": "completed", "native_receipt": receipt})
+        return job, receipt
+
+    def test_native_receipt_survives_history_pruning(self):
+        job, receipt = self._completed_native_batch()
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertFalse(job.exists())
+        report = shell_jobs.batch_status(self.batch_id)
+        evidence = report["items"][0]["execution_evidence"]
+        self.assertEqual(evidence["native_receipt"], receipt)
+        self.assertEqual(evidence["application_effect_state"], "VERIFIED")
+        archived = json.loads((shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")).read_text())
+        self.assertEqual(archived["contract"], "registry.batch-archived-evidence.v2")
+        self.assertNotIn("native_request", json.dumps(archived))
+        self.assertNotIn("chunk_count", json.dumps(archived))
+
+    def test_unverified_native_receipt_is_not_pruned(self):
+        job, _ = self._completed_native_batch(verified=False)
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertTrue(job.exists())
+        self.assertEqual(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"]["execution_state"], "UNKNOWN")
+
+    def test_corrupt_archived_native_evidence_is_not_accepted(self):
+        job, _ = self._completed_native_batch()
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        path = shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")
+        archived = json.loads(path.read_text())
+        archived["execution_evidence"]["native_receipt"]["observed_sha256"] = "2" * 64
+        shell_jobs._write(path, archived)
+        self.assertIsNone(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"])
+
     def test_failed_archive_retains_live_job(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
             report = shell_jobs.start_batch(self.batch_id, self.jobs)
