@@ -91,6 +91,21 @@ class BulkJobTests(unittest.TestCase):
             self.assertEqual(cross_mode["state"], "IDENTITY_CONFLICT")
         self.assertEqual(spawn.call_count, 1)
 
+    def test_batch_preparation_and_readback_share_worker_timeout_validation(self):
+        from remote_transport import validate_readback_timeout
+        items = [{"command": "printf fixture"}]
+        for value in (0, -1, 86401, True, 1.0, "60"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "invalid_readback_timeout"):
+                    validate_readback_timeout(value)
+                with self.assertRaisesRegex(ValueError, "invalid_readback_timeout"):
+                    shell_jobs.prepare_batch_request_identity("shell", items,
+                        default_timeout_seconds=value)
+        for value in (1, 86400):
+            self.assertEqual(validate_readback_timeout(value), value)
+            self.assertEqual(shell_jobs.prepare_batch_request_identity("shell", items,
+                default_timeout_seconds=value)["state"], "UNCLAIMED")
+
     def test_batch_identity_preserves_existing_manifest_digests(self):
         items = [{"operation": "fixture", "timeout_seconds": 20}]
         examples = (

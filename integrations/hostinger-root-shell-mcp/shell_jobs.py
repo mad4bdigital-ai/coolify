@@ -2954,6 +2954,13 @@ def prepare_shell_request_identity(command, key_name, timeout_seconds, mode="dir
                 "get_shell_request", single=True)}
 
 
+def validate_job_timeout(value):
+    """Validate the generic durable worker's explicit timeout contract."""
+    if type(value) is not int or not 1 <= value <= 86400:
+        raise ValueError("invalid_readback_timeout")
+    return value
+
+
 def prepare_batch_request_identity(kind, items, operation_id="", default_key_name="", default_timeout_seconds=None):
     """Prepare a root or scoped batch identifier with existing submission shape."""
     if kind not in ("shell", "readback"):
@@ -2972,8 +2979,7 @@ def prepare_batch_request_identity(kind, items, operation_id="", default_key_nam
     if not valid:
         raise ValueError("invalid_batch_shape")
     if default_timeout_seconds is not None:
-        from remote_transport import validate_readback_timeout
-        validate_readback_timeout(default_timeout_seconds)
+        validate_job_timeout(default_timeout_seconds)
     identity = batch_request_identity(kind, items, default_key_name, default_timeout_seconds)
     result = _prepare_operation_identity(identity, operation_id,
                  "start_shell_batch" if kind == "shell" else "start_readback_batch",

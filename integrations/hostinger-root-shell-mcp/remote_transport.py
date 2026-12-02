@@ -290,11 +290,10 @@ def readback_operation_spec(operation):
 
 
 def validate_readback_timeout(value):
-    # Match the current durable worker's supported timeout range, without
-    # silently clamping an explicitly requested or configured value.
-    if type(value) is not int or not 1 <= value <= 86400:
-        raise ValueError("invalid_readback_timeout")
-    return value
+    # The generic durable worker owns timeout validation; keep the public
+    # readback adapter's existing error and return contract.
+    from shell_jobs import validate_job_timeout
+    return validate_job_timeout(value)
 
 
 def readback_timeout_policy():
