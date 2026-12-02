@@ -871,15 +871,27 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
 
     def test_large_dual_stream_output_preserves_exact_bounded_tails(self):
-        limit = 65536
-        response_limit = 4096
+        # Exercise several valid operator budgets rather than relying on a
+        # single retention size. Fixture volume scales with each budget.
+        for limit, response_limit in (
+            (65536, 4096),
+            (131072, 16384),
+            (262144, 262144),
+        ):
+            with self.subTest(limit=limit, response_limit=response_limit):
+                self._assert_dual_stream_budget(limit, response_limit)
+
+    def _assert_dual_stream_budget(self, limit, response_limit):
+        block = 8192
+        repetitions = (16 * limit + block - 1) // block
         script = (
-            "import sys;"
-            "out=sys.stdout.buffer;err=sys.stderr.buffer;"
-            "exec('for _ in range(128):\\n out.write(b\"A\"*8192);out.flush();"
-            "err.write(b\"B\"*8192);err.flush()');"
-            "out.write(b'OUT_END');out.flush();"
-            "err.write(b'ERR_END');err.flush()"
+            "import sys\n"
+            "out=sys.stdout.buffer;err=sys.stderr.buffer\n"
+            f"for _ in range({repetitions}):\n"
+            f"    out.write(b'A'*{block});out.flush()\n"
+            f"    err.write(b'B'*{block});err.flush()\n"
+            "out.write(b'OUT_END');out.flush()\n"
+            "err.write(b'ERR_END');err.flush()\n"
         )
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(shell_jobs, "ROOT", Path(tmp)), \
@@ -904,5 +916,5 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual((job / (stream + ".log")).read_bytes(), expected)
                 self.assertEqual(result[stream].encode(), expected[-response_limit:])
                 self.assertEqual(result[stream + "_retained_bytes"], limit)
-                self.assertTrue(result[stream + "_response_truncated"])
+                self.assertEqual(result[stream + "_response_truncated"], response_limit < limit)
             self.assertFalse(result["outcome"]["effect_verified"])
