@@ -103,6 +103,32 @@ def _write(path, data):
     finally:
         temp.unlink(missing_ok=True)
 
+def _publish_result(directory, data):
+    """Atomically publish the first receipt; never replace a concurrent result."""
+    result = directory / "result.json"
+    if result.exists():
+        return False
+    record = dict(data)
+    record.setdefault("finished_at", datetime.now(timezone.utc).isoformat())
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(record, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        # A hard link is atomic and fails if another writer won the race.
+        os.link(temp, result)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _prune():
     """Retain unresolved execution evidence even when the history limit is reached."""
     entries = []
@@ -333,26 +359,27 @@ def cancel(job_id):
     if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
         return state
     payload = json.loads((directory / "input.json").read_text())
-    remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
+    try:
+        remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        current = status(job_id)
+        if (directory / "result.json").exists():
+            return status(job_id)
+        return {**current, "cancel_error": "remote_state_unconfirmed"}
+    # The worker may have completed while cancellation was in flight.
+    if (directory / "result.json").exists():
+        return status(job_id)
     if remote.returncode == 6:
         # PID/start-time mismatch means the original process is no longer alive.
         # Do not signal a reused PID; mark the job as interrupted, not cancelled.
-        _write(directory / "result.json", {"state": "interrupted",
-                                           "remote_process_gone": True,
-                                           "finished_at": datetime.now(timezone.utc).isoformat()})
+        _publish_result(directory, {"state": "interrupted", "remote_process_gone": True})
         return status(job_id)
     if remote.returncode != 0:
-        return {**state, "cancel_error": "remote_process_not_confirmed", "remote_exit_code": remote.returncode}
-    pid = int((directory / "worker.pid").read_text())
-    child = directory / "child.pid"
-    if child.exists():
-        try:
-            os.killpg(int(child.read_text()), signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    else:
-        os.killpg(pid, signal.SIGTERM)
-    _write(directory / "result.json", {"state": "cancelled", "remote_cancel_confirmed": True})
+        return {**status(job_id), "cancel_error": "remote_process_not_confirmed", "remote_exit_code": remote.returncode}
+    # Never signal a locally stored PID without proving its identity.
+    # The worker can drain the existing SSH stream and settle on its own.
+    _publish_result(directory, {"state": "cancelled", "remote_cancel_confirmed": True,
+                                "local_worker_exit_verified": False})
     return status(job_id)
 
 def run_worker(job_id):
@@ -406,12 +433,9 @@ def run_worker(job_id):
             selector.close()
         result = {"state": "timed_out" if timed_out else ("completed" if proc.returncode == 0 else "failed"),
                   "exit_code": proc.returncode}
-        if not (directory / "result.json").exists():
-            result["finished_at"] = datetime.now(timezone.utc).isoformat()
-            _write(directory / "result.json", result)
+        _publish_result(directory, result)
     except Exception as exc:
-        if not (directory / "result.json").exists():
-            _write(directory / "result.json", {"state": "failed", "error": type(exc).__name__})
+        _publish_result(directory, {"state": "failed", "error": type(exc).__name__})
 
 def recover_active_jobs():
     """Fail closed after MCP restart: terminate orphaned remote jobs and persist outcome."""
@@ -448,16 +472,12 @@ def recover_active_jobs():
                            "recovery_error": "remote_state_unconfirmed",
                            "remote_exit_code": remote.returncode}
                 uncertain += 1
-            outcome["finished_at"] = datetime.now(timezone.utc).isoformat()
-            if not (directory / "result.json").exists():
-                _write(directory / "result.json", outcome)
+            _publish_result(directory, outcome)
         except Exception as exc:
             uncertain += 1
-            if not (directory / "result.json").exists():
-                _write(directory / "result.json", {
-                    "state": "recovery_required", "recovery_error": type(exc).__name__,
-                    "finished_at": datetime.now(timezone.utc).isoformat()
-                })
+            _publish_result(directory, {
+                "state": "recovery_required", "recovery_error": type(exc).__name__
+            })
     return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
 
 
