@@ -104,6 +104,40 @@ class RegistryTests(unittest.TestCase):
         self.path.unlink()
         self.assertFalse(registry.list_targets()["configured"])
 
+    def test_invalid_registry_kind_is_classified_without_exposing_config(self):
+        for kind in ([], {}, None, 7):
+            self.write([self.entry(), self.entry(id="invalid_target", kind=kind)])
+            with self.subTest(kind=kind), self.assertLogs("registry", level="ERROR"):
+                response = registry.inventory_response()
+            self.assertEqual(response["error"], "registry_configuration_invalid")
+            self.assertFalse(response["inventory_complete"])
+            self.assertEqual(response["targets"], [])
+            with self.assertRaises(ValueError):
+                registry.load_registry()
+
+    def test_inventory_boundary_returns_redacted_failure_and_recovers(self):
+        self.write([self.entry()])
+        for exc, code in ((PermissionError("/private/registry.json"), "registry_storage_unavailable"),
+                          (RuntimeError("private-data"), "registry_inventory_unavailable")):
+            with patch.object(registry, "load_registry", side_effect=exc), self.assertLogs("registry", level="ERROR") as logs:
+                response = registry.inventory_response()
+            self.assertEqual(response["error"], code)
+            self.assertEqual(response["targets"], [])
+            self.assertIsNone(response["configured"])
+            self.assertNotIn("private", json.dumps(response) + str(logs.output))
+        self.assertEqual(registry.inventory_response()["count"], 1)
+
+    def test_optional_binding_failure_keeps_other_enrolled_targets_visible(self):
+        self.write([self.entry(), self.entry(id="second")])
+        with patch.object(registry, "summarize_ssh_binding", side_effect=[
+                PermissionError("/private/key"), {"status": "identity_directory_not_mounted"}]), self.assertLogs("registry", level="WARNING") as logs:
+            result = registry.inventory_response()
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["targets"][0]["ssh_binding"]["status"], "observation_unavailable")
+        self.assertFalse(result["targets"][0]["ssh_binding"]["authenticated"])
+        self.assertEqual(result["targets"][1]["ssh_binding"]["status"], "identity_directory_not_mounted")
+        self.assertNotIn("private", json.dumps(result) + str(logs.output))
+
     def test_duplicate_ids(self):
         self.write([self.entry(), self.entry()])
         with self.assertRaises(ValueError):

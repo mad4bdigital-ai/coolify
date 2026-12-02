@@ -13,7 +13,7 @@ import os
 import shlex
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
-from registry import list_targets
+from registry import inventory_response
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
@@ -64,10 +64,7 @@ server = FastMCP(
 @server.tool()
 def list_infrastructure_targets(environment: str = "", kind: str = "") -> dict:
     """Discover approved inventory entries; no scanning or network access."""
-    try:
-        return list_targets(environment=environment, kind=kind)
-    except (OSError, ValueError) as exc:
-        return {"error": str(exc), "targets": [], "secrets_included": False}
+    return inventory_response(environment=environment, kind=kind)
 
 @server.tool()
 async def probe_registered_target(target_id: str, timeout_seconds: int = 5) -> dict:

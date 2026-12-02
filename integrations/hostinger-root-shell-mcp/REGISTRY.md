@@ -684,3 +684,7 @@ Equivalent independently registered readbacks defer within a single plan as well
 ### Cross-process scheduler wake hints
 
 On Linux, a single nonblocking inotify descriptor watches the existing durable job store directory. Publishing the first result receipt, local drain evidence, remote state observation or recovered remote receipt touches the store directory to wake the coordinator. No job payload, additional service, socket, or execution authority is introduced. The event is only a hint to rescan the durable records under existing locks. Unavailable inotify, missing store, notification failure and watch invalidation fall back to periodic scans; the watcher is retried on subsequent scans and closed on cancellation. The process-local telemetry counter `scheduler_store_wakeup` records callbacks without request data.
+
+### Inventory failure isolation
+
+`list_infrastructure_targets` uses a redacted inventory boundary: invalid registry configuration, inaccessible storage and unexpected inventory failures return explicit unavailable states rather than uncaught exceptions or raw exception messages. The strict registry loader remains the authority for all target operations; malformed configuration never produces partial authorization or stale fallback. Optional per-target SSH binding observation failures are isolated and report `observation_unavailable` without implying authentication or data access. Existing successful list responses are unchanged.

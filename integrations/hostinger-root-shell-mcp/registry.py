@@ -4,6 +4,7 @@ No network scans, credential discovery, or calls to third-party systems.
 Registry file is an operator-maintained list of authorized targets.
 """
 import json
+import logging
 import os
 import re
 import ipaddress
@@ -164,7 +165,7 @@ def load_registry() -> dict:
         name, kind = item.get("id"), item.get("kind")
         if not isinstance(name, str) or not VALID_ID.fullmatch(name) or name in seen:
             raise ValueError("invalid or duplicate target id")
-        if kind not in SUPPORTED_KINDS:
+        if not isinstance(kind, str) or kind not in SUPPORTED_KINDS:
             raise ValueError("unsupported target kind")
         seen.add(name)
         # An explicit projection prevents future secret fields from leaking.
@@ -206,7 +207,37 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
         public["staging_sql_artifact_scope_enrolled"] = target.get("staging_sql_artifact_scope") is not None
         if target["kind"] == "ssh":
             public["readback_scope_ids"] = sorted(target["readback_sites"])
-            public["ssh_binding"] = summarize_ssh_binding(target)
+            try:
+                public["ssh_binding"] = summarize_ssh_binding(target)
+            except (OSError, ValueError) as exc:
+                # An optional local binding observation must not suppress the
+                # enrolled inventory or imply authentication succeeded.
+                logging.getLogger(__name__).warning(
+                    "inventory binding observation unavailable exception_type=%s", type(exc).__name__)
+                public["ssh_binding"] = {"status": "observation_unavailable",
+                                         "authenticated": False, "data_access_verified": False}
         presented.append(public)
     return {"configured": data["configured"], "count": len(presented),
             "targets": presented, "secrets_included": False}
+
+
+def inventory_response(environment: str = "", kind: str = "") -> dict:
+    """Tool boundary: stable diagnostics, no raw path or configuration leakage.
+
+    Invalid registry data is never partially admitted or replaced with stale
+    targets. Optional SSH binding observations are isolated in list_targets.
+    """
+    try:
+        return list_targets(environment=environment, kind=kind)
+    except Exception as exc:
+        if isinstance(exc, OSError):
+            reason = "registry_storage_unavailable"
+        elif isinstance(exc, (ValueError, TypeError)):
+            reason = "registry_configuration_invalid"
+        else:
+            reason = "registry_inventory_unavailable"
+        logging.getLogger(__name__).error(
+            "registry inventory failure reason=%s exception_type=%s", reason, type(exc).__name__)
+        return {"error": reason, "state": "UNAVAILABLE", "configured": None,
+                "count": 0, "targets": [], "secrets_included": False,
+                "inventory_complete": False}
