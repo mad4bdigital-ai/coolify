@@ -28,6 +28,9 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "completed")
             self.assertEqual(result["exit_code"], 0)
             self.assertIn("job-ready", result["stdout"])
+            self.assertEqual(result["key_name"], "test-key")
+            self.assertIn("created_at", result)
+            self.assertIn("started_at", result)
 
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
@@ -49,7 +52,11 @@ class DurableJobTests(unittest.TestCase):
             (directory / "status.json").write_text(json.dumps({"state": "completed"}))
             (directory / "result.json").write_text(json.dumps({"exit_code": 0}))
             (directory / "stdout.log").write_bytes(b"x" * (shell_jobs.MAX_BYTES + 100))
-            self.assertEqual(len(shell_jobs.status(job_id)["stdout"]), shell_jobs.MAX_BYTES)
+            result = shell_jobs.status(job_id)
+            self.assertEqual(len(result["stdout"]), shell_jobs.MAX_BYTES)
+            self.assertEqual(result["stdout_retained_bytes"], shell_jobs.MAX_BYTES + 100)
+            self.assertTrue(result["stdout_response_truncated"])
+            self.assertFalse(result["stderr_response_truncated"])
 
     def test_streaming_tail_keeps_latest_bytes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
@@ -94,3 +101,32 @@ class DurableJobTests(unittest.TestCase):
             state = json.loads((job / "result.json").read_text())
             self.assertEqual(result["uncertain"], 1)
             self.assertEqual(state["state"], "recovery_required")
+
+
+    def test_startup_recovery_preserves_completed_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("c" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            receipt = {"state": "completed", "exit_code": 0, "finished_at": "fixture"}
+            (job / "result.json").write_text(json.dumps(receipt))
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                result = shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
+            self.assertEqual(result["scanned"], 0)
+            self.assertEqual(json.loads((job / "result.json").read_text()), receipt)
+
+    def test_recovery_preserves_receipt_written_during_remote_call(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("d" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            receipt = {"state": "completed", "exit_code": 0}
+            def finish(*args, **kwargs):
+                (job / "result.json").write_text(json.dumps(receipt))
+                return type("R", (), {"returncode": 6})()
+            with patch.object(shell_jobs.subprocess, "run", side_effect=finish):
+                shell_jobs.recover_active_jobs()
+            self.assertEqual(json.loads((job / "result.json").read_text()), receipt)
