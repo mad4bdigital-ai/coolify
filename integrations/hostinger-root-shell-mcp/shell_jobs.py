@@ -390,6 +390,7 @@ def local_health_summary():
     """
     from collections import Counter
     states, issues = Counter(), Counter()
+    execution_states, receipt_states = Counter(), Counter()
     report = {
         "contract": "registry.shell-job-health.v1",
         "scope": "local_records_only",
@@ -399,6 +400,8 @@ def local_health_summary():
         "jobs_with_evidence_gaps": 0,
         "state_counts": {},
         "issue_counts": {},
+        "execution_state_counts": {},
+        "receipt_state_counts": {},
         "capacity": None,
     }
     if not ROOT.is_dir():
@@ -420,6 +423,8 @@ def local_health_summary():
             except (OSError, ValueError):
                 states["unknown"] += 1
                 issues["STATUS_RECORD_UNREADABLE"] += 1
+                execution_states["UNKNOWN"] += 1
+                receipt_states["UNOBSERVED"] += 1
                 report["jobs_with_evidence_gaps"] += 1
                 continue
             receipt_present, record_issues = _merge_job_receipt(directory, data)
@@ -427,6 +432,9 @@ def local_health_summary():
             state = data.get("state")
             states[state if state in JOB_STATES else "unknown"] += 1
             record_issues.extend(diagnose_job_records(directory, data, receipt_present)["issues"])
+            evidence = project_execution_evidence(data, receipt_present, record_issues)
+            execution_states[evidence["execution_state"]] += 1
+            receipt_states[evidence["receipt_state"]] += 1
             if record_issues:
                 report["jobs_with_evidence_gaps"] += 1
                 issues.update(set(record_issues))
@@ -437,6 +445,8 @@ def local_health_summary():
                             else "no_local_record_issues_observed")
     report["state_counts"] = dict(states)
     report["issue_counts"] = dict(issues)
+    report["execution_state_counts"] = dict(execution_states)
+    report["receipt_state_counts"] = dict(receipt_states)
     return report
 
 
