@@ -273,6 +273,44 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(parsed["remote_command_exit_code"], code)
                 self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
 
+    def test_receipt_recovery_tick_persists_backoff_and_skips_legacy_without_identity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char, identity in (("a", {"legacy_receipt_invocation": "1"*32,
+                   "remote_intent_sha256": "b"*64, "legacy_receipt_store": "private_home"}), ("b", {})):
+                job = Path(tmp) / (char*32)
+                job.mkdir()
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+                shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
+            capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+                        "host_load_1m": 1, "available_memory_bytes": 1024**3}}
+            with patch.object(shell_jobs, "resource_status", return_value=capacity), \
+                 patch.object(shell_jobs.time, "time", return_value=100), \
+                 patch.object(shell_jobs, "recover_remote_receipt",
+                              return_value={"state": "UNCONFIRMED", "reason": "remote_receipt_unavailable"}) as read:
+                first = shell_jobs.receipt_recovery_tick(4, 60, 3600)
+                second = shell_jobs.receipt_recovery_tick(4, 60, 3600)
+            self.assertEqual(first, [{"job_id": "a"*32, "state": "DEFERRED"}])
+            self.assertEqual(second, [])
+            read.assert_called_once_with("a"*32)
+            progress = json.loads((Path(tmp) / ("a"*32) / "receipt-recovery.json").read_text())
+            self.assertEqual(progress["next_due"], 160)
+            self.assertFalse(progress["automatic_command_retry"])
+            self.assertFalse((Path(tmp) / ("b"*32) / "receipt-recovery.json").exists())
+            with patch.object(shell_jobs, "resource_status", return_value=capacity), \
+                 patch.object(shell_jobs.time, "time", return_value=160), \
+                 patch.object(shell_jobs, "recover_remote_receipt",
+                              return_value={"state": "UNCONFIRMED", "reason": "remote_invocation_conflict"}) as read:
+                self.assertEqual(shell_jobs.receipt_recovery_tick(4, 60, 3600)[0]["state"], "IDENTITY_CONFLICT")
+                read.assert_called_once()
+            self.assertEqual(shell_jobs._receipt_recovery_candidates(100000), [])
+
+    def test_receipt_recovery_does_not_read_when_resources_unavailable(self):
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=[(0, "a"*32, 0)]), \
+             patch.object(shell_jobs, "resource_status", return_value={"capacity_available": False}), \
+             patch.object(shell_jobs, "recover_remote_receipt") as read:
+            self.assertEqual(shell_jobs.receipt_recovery_tick(4), [])
+            read.assert_not_called()
+
     def test_persistent_legacy_receipt_uses_private_home_and_exclusive_claim(self):
         import hashlib
         import subprocess

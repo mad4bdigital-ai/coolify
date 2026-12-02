@@ -359,7 +359,8 @@ def _prune():
                 continue
             # Complete inventory artifacts are not disposable log history.
             kind = metadata.get("job_kind")
-            if kind == "inventory" or metadata.get("containment_backend") == "systemd":
+            if (kind == "inventory" or metadata.get("containment_backend") == "systemd"
+                    or _legacy_receipt_enabled(metadata)):
                 # Remote readback still needs the persisted SSH intent.
                 # Do not prune until remote retention is coordinated.
                 continue
@@ -799,6 +800,153 @@ def recover_remote_receipt(job_id):
         return result
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _receipt_recovery_candidates(now):
+    """Discover only terminal or orphaned receipt-capable jobs, no remote calls."""
+    candidates = []
+    if not ROOT.is_dir():
+        return candidates
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            metadata = json.loads((directory / "status.json").read_text())
+            if (not isinstance(metadata, dict) or metadata.get("job_id") != directory.name
+                    or not (metadata.get("containment_backend") == "systemd" or _legacy_receipt_enabled(metadata))
+                    or not metadata.get("remote_intent_sha256")):
+                continue
+            receipt = directory / "remote-receipt.json"
+            if receipt.exists() or receipt.is_symlink():
+                continue
+            data = status(directory.name, include_logs=False)
+            evidence = data["execution_evidence"]
+            if (data.get("state") in ("queued", "running")
+                    or data.get("failure_stage") == "worker_spawn"
+                    or evidence.get("receipt_state") == "INVALID"
+                    or "JOB_ID_MISMATCH" in data["diagnostics"]["issues"]):
+                continue
+            marker = directory / "receipt-recovery.json"
+            if marker.is_symlink():
+                continue
+            try:
+                progress = json.loads(marker.read_text())
+            except FileNotFoundError:
+                progress = {"attempts": 0, "next_due": 0}
+            if (not isinstance(progress, dict)
+                    or type(progress.get("attempts")) is not int or progress["attempts"] < 0
+                    or type(progress.get("next_due")) not in (int, float)
+                    or not 0 <= progress["next_due"] < float("inf")
+                    or progress.get("state") == "IDENTITY_CONFLICT"):
+                continue
+            if progress["next_due"] <= now:
+                candidates.append((progress["next_due"], directory.name, progress["attempts"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return sorted(candidates)
+
+
+def _recover_receipt_once(job_id, now, base_delay, max_delay):
+    """A per-job process lock prevents duplicate concurrent recovery reads."""
+    directory = _path(job_id)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        # Refresh eligibility under the lock, not from a stale scan.
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        current = directory.stat()
+        opened = os.fstat(fd)
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            return None
+        receipt = directory / "remote-receipt.json"
+        if receipt.exists() or receipt.is_symlink():
+            return None
+        marker = directory / "receipt-recovery.json"
+        if marker.is_symlink():
+            return None
+        try:
+            previous = json.loads(marker.read_text())
+        except FileNotFoundError:
+            previous = {"attempts": 0, "next_due": 0}
+        if (not isinstance(previous, dict)
+                or type(previous.get("attempts")) is not int or previous["attempts"] < 0
+                or type(previous.get("next_due")) not in (int, float)
+                or not 0 <= previous["next_due"] <= now
+                or previous.get("state") == "IDENTITY_CONFLICT"):
+            return None
+        attempt = previous["attempts"] + 1
+        delay = min(max_delay, base_delay * (2 ** min(attempt - 1, 20)))
+        record = {"contract": "registry.receipt-recovery-progress.v1",
+                  "job_id": job_id, "attempts": attempt, "next_due": now + delay,
+                  "state": "READBACK_PENDING", "automatic_command_retry": False}
+        _write(marker, record)
+        # The readback is safe to repeat after service loss. No original
+        # command, cancellation, output cleanup or application effect check.
+        try:
+            result = recover_remote_receipt(job_id)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            result = {"state": "UNCONFIRMED", "reason": "receipt_readback_error"}
+        if result.get("state") == "REMOTE_EXIT_RECORDED":
+            state = "RECOVERED"
+        elif result.get("reason") in ("unsupported_or_conflicting_job_identity",
+                                      "remote_invocation_conflict", "remote_receipt_conflict"):
+            state = "IDENTITY_CONFLICT"
+        else:
+            state = "DEFERRED"
+        record["state"] = state
+        _write(marker, record)
+        return {"job_id": job_id, "state": state}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
+    """Readback-only recovery, bounded by operator budget and visible resources."""
+    from concurrent.futures import ThreadPoolExecutor
+    if (type(max_reads) is not int or max_reads < 1 or type(base_delay) is not int
+            or base_delay < 1 or type(max_delay) is not int or max_delay < base_delay):
+        raise ValueError("invalid_receipt_recovery_settings")
+    now = time.time()
+    candidates = _receipt_recovery_candidates(now)
+    if not candidates:
+        return []
+    capacity = resource_status(include_compute=True)
+    if not capacity.get("capacity_available"):
+        return []
+    compute = capacity.get("compute") or {}
+    cpu = compute.get("effective_cpu_count")
+    load = compute.get("host_load_1m")
+    available = compute.get("available_memory_bytes")
+    if not isinstance(cpu, (int, float)) or cpu < 1 or not isinstance(available, int) or available < 64 * 1024 * 1024:
+        return []
+    headroom = max(1, int(cpu - load)) if isinstance(load, (int, float)) else 1
+    workers = min(max_reads, headroom, available // (64 * 1024 * 1024), len(candidates))
+    # At most one wave per tick. Deferred reads back off persistently;
+    # unknown outcomes never become synthetic success.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        reports = list(pool.map(lambda item: _recover_receipt_once(item[1], now, base_delay, max_delay),
+                                candidates[:workers]))
+    return [report for report in reports if report is not None]
+
+
+async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay):
+    """Service-owned recovery; no independent daemon or queue."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(receipt_recovery_tick, max_reads, base_delay, max_delay)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("receipt recovery deferred exception_type=%s", type(exc).__name__)
 
 
 def _remote_output_argv(argv, job_id, stream, offset, limit, retained_limit):
