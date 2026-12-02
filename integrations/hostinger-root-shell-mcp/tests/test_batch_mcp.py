@@ -272,3 +272,88 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         job = start.call_args.args[1][0]
         self.assertEqual(job["memory_reservation_bytes"], 100000000)
         self.assertNotIn("memory_reservation_bytes", job["inventory"])
+
+
+class RootShellBatchMCPTests(unittest.IsolatedAsyncioTestCase):
+    def root_handler(self, name):
+        import hashlib
+        import shlex
+        source = Path(__file__).resolve().parents[1] / "server.py"
+        tree = ast.parse(source.read_text(), filename=str(source))
+        names = {"_root_shell_argv", name}
+        nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
+        for node in nodes:
+            node.decorator_list = []
+        namespace = {"asyncio": asyncio, "hashlib": hashlib, "shlex": shlex,
+                     "HOST": "example.invalid", "PORT": "22", "KNOWN_HOSTS": "/fixture/known_hosts",
+                     "available_keys": lambda: {"fixture": Path("/fixture/key"), "second": Path("/fixture/second")}}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
+        return namespace[name]
+
+    async def test_mixed_items_reuse_existing_pinned_root_ssh_admission(self):
+        import shlex
+        jobs = [{"command": "printf '%s' 'fixture'", "timeout_seconds": 90},
+                {"command": "true", "key_name": "second"},
+                {"command": "true", "key_name": "/unmounted/key"},
+                {"command": " "},
+                {"command": "true", "timeout_seconds": 0},
+                {"command": "true", "host": "elsewhere.invalid"}]
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value={"ok": True}) as start:
+            result = await self.root_handler("start_shell_batch")("a"*32, jobs, default_key_name="fixture",
+                                                                 default_timeout_seconds=120)
+        self.assertEqual(result, {"ok": True})
+        prepared = start.call_args.args[1]
+        self.assertEqual(prepared[0]["timeout_seconds"], 90)
+        self.assertEqual(prepared[1]["timeout_seconds"], 120)
+        self.assertEqual(prepared[1]["key_name"], "second")
+        self.assertIn("StrictHostKeyChecking=yes", prepared[0]["argv"])
+        self.assertIn("UserKnownHostsFile=/fixture/known_hosts", prepared[0]["argv"])
+        self.assertEqual(prepared[0]["argv"][-2:], ["root@example.invalid", "bash -lc " + shlex.quote(jobs[0]["command"])])
+        self.assertEqual(prepared[2:], [{"rejection": error} for error in (
+            "shell_key_selection_required", "invalid_shell_command", "invalid_readback_timeout", "invalid_shell_item")])
+        self.assertNotIn(jobs[0]["command"], str(start.call_args.kwargs["timing_contexts"]))
+        self.assertEqual(start.call_args.kwargs["request_identity"]["contract"], "registry.root-shell-batch.v1")
+
+    async def test_exact_replay_precedes_key_lookup_and_dispatch(self):
+        call = self.root_handler("start_shell_batch")
+        call.__globals__["available_keys"] = lambda: self.fail("unexpected key lookup")
+        previous = {"batch_id": "a"*32}
+        with patch.object(shell_jobs, "replay_batch", return_value=previous), patch.object(
+                shell_jobs, "start_batch") as start:
+            self.assertEqual(await call("a"*32, [{"command": "true"}]), previous)
+        start.assert_not_called()
+
+    async def test_history_uses_exact_command_host_and_key_with_explicit_precedence(self):
+        import hashlib
+        operation = "sha256:" + hashlib.sha256(b"true").hexdigest()
+        history = {("root-shell:example.invalid:22", "fixture", operation): [20, 30, 40]}
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "readback_duration_history", return_value=history), patch.object(
+                shell_jobs, "start_batch", return_value={}) as start:
+            await self.root_handler("start_shell_batch")("a"*32, [
+                {"command": "true"}, {"command": "true", "key_name": "second"},
+                {"command": "true", "timeout_seconds": 60}, {"command": "printf x"}],
+                default_key_name="fixture")
+        self.assertEqual([job["timeout_seconds"] for job in start.call_args.args[1]], [90, 3600, 60, 3600])
+
+    async def test_invalid_request_and_conflicting_replay_do_not_dispatch(self):
+        call = self.root_handler("start_shell_batch")
+        with patch.object(shell_jobs, "replay_batch", side_effect=ValueError("batch_id_conflict")), patch.object(
+                shell_jobs, "start_batch") as start:
+            self.assertEqual(await call("a"*32, [{"command": "true"}]), {"error": "batch_id_conflict"})
+            self.assertEqual(await call("a"*32, [], page_size=0), {"error": "invalid_batch_page"})
+            self.assertEqual(await call("a"*32, [{"command": "true"}], default_timeout_seconds=0),
+                             {"error": "invalid_readback_timeout"})
+        start.assert_not_called()
+
+    async def test_root_batch_uses_same_real_argv_builder_as_single_job(self):
+        single = self.root_handler("start_shell_job")
+        bulk = self.root_handler("start_shell_batch")
+        with patch.object(shell_jobs, "start", return_value={}) as start_one:
+            single("printf fixture", "fixture", 120)
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value={}) as start_many:
+            await bulk("a"*32, [{"command": "printf fixture", "key_name": "fixture", "timeout_seconds": 120}])
+        job = start_many.call_args.args[1][0]
+        self.assertEqual((job["argv"], job["timeout_seconds"], job["key_name"]), start_one.call_args.args)

@@ -33,7 +33,7 @@ async def smoke():
                 tools = {tool.name: tool for tool in listed.tools}
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
-                            "get_shell_job"}
+                            "get_shell_job", "start_shell_batch"}
                 assert required <= tools.keys(), required - tools.keys()
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}
@@ -61,7 +61,20 @@ async def smoke():
                 assert cancelled["cancellation_requested"] is True
                 assert cancelled["cancellation_attempt_count"] == 0
                 assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32)), "unexpected worker directory"
-                print(f"mcp_image_smoke: registered_tools={len(tools)} native_operations={len(operations)} rejected=2 remote_calls=0")
+                shell_id = uuid.uuid4().hex
+                shell_request = {"batch_id": shell_id, "jobs": [
+                    {"command": "true", "key_name": "unmounted-fixture"},
+                    {"command": " "}]}
+                shell_report = response(await session.call_tool("start_shell_batch", shell_request))
+                assert shell_report["submission_counts"] == {"submitted": 0, "rejected": 2, "unknown": 0}
+                assert [item["admission"]["error"] for item in shell_report["items"]] == [
+                    "shell_key_selection_required", "invalid_shell_command"]
+                shell_replay = response(await session.call_tool("start_shell_batch", shell_request))
+                assert [i["job_id"] for i in shell_replay["items"]] == [i["job_id"] for i in shell_report["items"]]
+                shell_cancel = response(await session.call_tool("cancel_job_batch", {"batch_id": shell_id}))
+                assert shell_cancel["cancellation_requested"] and shell_cancel["cancellation_attempt_count"] == 0
+                assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))
+                print(f"mcp_image_smoke: registered_tools={len(tools)} native_operations={len(operations)} rejected=4 remote_calls=0")
 
 
 if __name__ == "__main__":
