@@ -255,6 +255,64 @@ class DurableJobTests(unittest.TestCase):
                     base.replace(b"control-group", b"process"), b"banner\n", b"\xff"):
             self.assertEqual(shell_jobs._parse_systemd_state(raw, rid)["state"], "UNCONFIRMED")
 
+    def test_legacy_receipt_command_records_exit_in_existing_private_directory(self):
+        import hashlib
+        import subprocess
+        for code in (0, 9, 255):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                command = "printf fixture; exit " + str(code)
+                script = shell_jobs._legacy_receipt_command(command, "a"*32, "1"*32, root)
+                result = subprocess.run(["bash", "-c", script], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stdout, b"fixture")
+                receipt = root / "receipt"
+                parsed = shell_jobs._parse_remote_receipt(receipt.read_bytes(), "a"*32,
+                                                          hashlib.sha256(command.encode()).hexdigest())
+                self.assertEqual(parsed["invocation_id"], "1"*32)
+                self.assertEqual(parsed["remote_command_exit_code"], code)
+                self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+
+    def test_legacy_receipt_recovery_checks_persisted_invocation_without_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
+            before = (job / "result.json").read_bytes()
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\\n").encode()
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw.replace(b"1"*32, b"2"*32)})()):
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["reason"], "remote_invocation_conflict")
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as remote:
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["state"], "REMOTE_EXIT_RECORDED")
+                self.assertNotIn("private command", str(remote.call_args))
+                self.assertIn("/tmp/mad4b-shell-jobs", str(remote.call_args))
+            evidence = shell_jobs.status(job.name, include_logs=False)["execution_evidence"]
+            self.assertEqual(evidence["execution_state"], "COMPLETED")
+            self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+            self.assertFalse(evidence["local_streams_drained"])
+            self.assertEqual((job / "result.json").read_bytes(), before)
+
+    def test_legacy_receipt_restart_preserves_unknown_without_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                report = shell_jobs.recover_active_jobs()
+                remote.assert_not_called()
+            self.assertEqual(report["uncertain"], 1)
+            self.assertFalse((job / "result.json").exists())
+            self.assertEqual(shell_jobs.status(job.name, include_logs=False)["execution_evidence"]["execution_state"], "UNKNOWN")
+
     def test_remote_receipt_script_records_normal_exit_without_overwriting(self):
         import hashlib
         import subprocess

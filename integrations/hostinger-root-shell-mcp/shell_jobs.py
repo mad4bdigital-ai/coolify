@@ -394,7 +394,34 @@ def _private_marker_setup(create=False):
     )
 
 
-def _remote_wrapper(command, job_id, timeout, *, private_home=False):
+def _legacy_receipt_command(command, job_id, invocation, root):
+    """Run inside the tracked process group; record only an observed shell exit."""
+    _path(job_id)
+    if (not isinstance(invocation, str) or len(invocation) != 32
+            or invocation == "0"*32 or any(c not in "0123456789abcdef" for c in invocation)):
+        raise ValueError("invalid_receipt_invocation")
+    digest = hashlib.sha256(command.encode()).hexdigest()
+    return (
+        'set -eu; umask 077; root=' + shlex.quote(str(root)) + '; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 125; '
+        'if bash -lc ' + shlex.quote(command) + '; then rc=0; else rc=$?; fi; '
+        'tmp=$(mktemp "$root/receipt.XXXXXXXX"); '
+        'printf "MAD4B_REMOTE_RECEIPT_V1 %s %s %s %s\\n" '
+        + job_id + ' ' + digest + ' ' + invocation + ' "$rc" > "$tmp"; '
+        'ln -- "$tmp" "$root/receipt" || { rm -- "$tmp"; exit 125; }; '
+        'rm -- "$tmp"; exit "$rc"'
+    )
+
+
+def _legacy_receipt_enabled(data):
+    invocation = data.get("legacy_receipt_invocation")
+    return (data.get("containment_backend", "legacy_process_group") == "legacy_process_group"
+            and isinstance(invocation, str) and len(invocation) == 32
+            and invocation != "0"*32 and all(c in "0123456789abcdef" for c in invocation))
+
+
+def _remote_wrapper(command, job_id, timeout, *, private_home=False, receipt_invocation=None):
     _path(job_id)
     if private_home:
         # The enrolled noninteractive SSH environment already resolves the
@@ -410,6 +437,8 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
         )
         return "bash -c " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
+    if receipt_invocation is not None:
+        command = _legacy_receipt_command(command, job_id, receipt_invocation, root)
     script = (
         "set -eu; umask 077; mkdir -m 700 /tmp/mad4b-shell-jobs 2>/dev/null || :; "
         'test -d /tmp/mad4b-shell-jobs && test ! -L /tmp/mad4b-shell-jobs '
@@ -663,10 +692,13 @@ def observe_remote_job(job_id):
     return result
 
 
-def _remote_receipt_argv(argv, job_id):
+def _remote_receipt_argv(argv, job_id, *, legacy=False):
     _path(job_id)
+    prefix = ('base=/tmp/mad4b-shell-jobs; test -d "$base" && test ! -L "$base" '
+              '&& test -O "$base" && test "$(stat -c %a "$base")" = 700 || exit 4; '
+              if legacy else _private_marker_setup())
     script = (
-        "set -eu; " + _private_marker_setup()
+        "set -eu; " + prefix
         + 'root="$base/' + job_id + '"; '
         'test -d "$root" && test ! -L "$root" && test -O "$root" '
         '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
@@ -708,9 +740,11 @@ def recover_remote_receipt(job_id):
             "remote_process_tree_verified": False, "application_effect_verified": False}
     digest = payload.get("remote_intent_sha256")
     argv = payload.get("argv")
+    legacy = _legacy_receipt_enabled(metadata) and _legacy_receipt_enabled(payload)
+    systemd = metadata.get("containment_backend") == payload.get("containment_backend") == "systemd"
     if (metadata.get("job_id") != job_id
-            or metadata.get("containment_backend") != "systemd"
-            or payload.get("containment_backend") != "systemd"
+            or not (legacy or systemd)
+            or (legacy and metadata["legacy_receipt_invocation"] != payload["legacy_receipt_invocation"])
             or not isinstance(digest, str) or len(digest) != 64
             or any(ch not in "0123456789abcdef" for ch in digest)
             or metadata.get("remote_intent_sha256") != digest
@@ -719,12 +753,15 @@ def recover_remote_receipt(job_id):
             or argv[0] != "ssh" or not argv[-2].startswith("root@")):
         return {**base, "reason": "unsupported_or_conflicting_job_identity"}
     try:
-        remote = subprocess.run(_remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
+        remote = subprocess.run(_remote_receipt_argv(argv, job_id, legacy=True) if legacy
+                                else _remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
         parsed = _parse_remote_receipt(remote.stdout, job_id, digest) if remote.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         parsed = None
     if parsed is None:
         return {**base, "reason": "remote_receipt_unavailable"}
+    if legacy and parsed["invocation_id"] != payload["legacy_receipt_invocation"]:
+        return {**base, "reason": "remote_invocation_conflict"}
     # A previously observed unit incarnation must agree with the receipt.
     try:
         observation = json.loads((directory / "remote-state-observation.json").read_text())
@@ -1133,7 +1170,11 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
-    remote_intent_sha256 = hashlib.sha256(argv[-1].encode()).hexdigest() if proof_id is not None else None
+    legacy_invocation = (uuid.uuid4().hex if proof_id is None and native is None and inventory is None
+                         and not private_home and argv and argv[0] == "ssh" and len(argv) >= 3
+                         and argv[-2].startswith("root@") else None)
+    remote_intent_sha256 = (hashlib.sha256(argv[-1].encode()).hexdigest()
+                            if proof_id is not None or legacy_invocation is not None else None)
     if native is not None:
         payload = {"native": native, "timeout": timeout}
     elif inventory is not None:
@@ -1143,12 +1184,15 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             wrapped = _systemd_job_wrapper(argv[-1], job_id, timeout)
         else:
             wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
-                       if private_home else _remote_wrapper(argv[-1], job_id, timeout))
+                       if private_home else _remote_wrapper(argv[-1], job_id, timeout,
+                                                            receipt_invocation=legacy_invocation))
         argv = argv[:-1] + [wrapped]
         payload = {"argv": argv, "timeout": timeout}
         if proof_id is not None:
             payload.update(containment_backend="systemd", readiness_request_id=proof_id,
                            remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
+        if legacy_invocation is not None:
+            payload.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256)
         if private_home:
             payload["private_home"] = True
         if capture_prefix:
@@ -1160,6 +1204,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     if proof_id is not None:
         metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
                         remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
+    if legacy_invocation is not None:
+        metadata.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256)
     if inventory is not None:
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:
@@ -1608,7 +1654,7 @@ def historical_evidence_page(after="", limit=100):
             route = "record_integrity_review"
         elif execution != "UNKNOWN":
             route = "evidence_gap_review"
-        elif data.get("containment_backend") == "systemd" and data.get("remote_intent_sha256"):
+        elif (data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data)) and data.get("remote_intent_sha256"):
             route = "existing_remote_receipt_readback"
         else:
             route = "independent_effect_readback_required"
@@ -1637,7 +1683,8 @@ def _worker_identity(pid):
 
 def _reconcile_remote_execution(directory, data, evidence, issues):
     """Project retained evidence without changing either receipt or dispatching SSH."""
-    if data.get("containment_backend") != "systemd":
+    legacy = _legacy_receipt_enabled(data)
+    if data.get("containment_backend") != "systemd" and not legacy:
         return evidence
     digest = data.get("remote_intent_sha256")
     if not digest:
@@ -1657,7 +1704,7 @@ def _reconcile_remote_execution(directory, data, evidence, issues):
     except FileNotFoundError:
         # A nonzero systemd client exit can describe unit admission,
         # transport, or a child exit. Do not infer which from that number.
-        if original == "FAILED_REPORTED" and data.get("failure_stage") != "worker_spawn":
+        if not legacy and original == "FAILED_REPORTED" and data.get("failure_stage") != "worker_spawn":
             return uncertain("REMOTE_COMMAND_RECEIPT_REQUIRED")
         return merged
     except (OSError, ValueError):
@@ -1669,7 +1716,10 @@ def _reconcile_remote_execution(directory, data, evidence, issues):
         code = remote.get("remote_command_exit_code")
         if (not isinstance(digest, str) or len(digest) != 64
                 or any(ch not in "0123456789abcdef" for ch in digest)
-                or payload.get("containment_backend") != "systemd"
+                or (not legacy and payload.get("containment_backend") != "systemd")
+                or (legacy and (not _legacy_receipt_enabled(payload)
+                                or payload.get("legacy_receipt_invocation") != data["legacy_receipt_invocation"]
+                                or invocation != data["legacy_receipt_invocation"]))
                 or payload.get("remote_intent_sha256") != digest
                 or remote.get("contract") != "registry.remote-command-receipt.v1"
                 or remote.get("job_id") != directory.name or data.get("job_id") != directory.name
@@ -1737,7 +1787,7 @@ def status(job_id, *, include_logs=True):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
-    if data.get("containment_backend") == "systemd":
+    if data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data):
         if (not receipt_present and not data.get("local_worker_identity_observed")
                 and (directory / "remote-recovery-required.json").is_file()):
             data["state"] = "recovery_required"
@@ -2255,12 +2305,13 @@ def recover_active_jobs():
                 recovered += 1
                 continue
             payload = json.loads(input_file.read_text())
-            if "systemd" in (payload.get("containment_backend"), current.get("containment_backend")):
+            if ("systemd" in (payload.get("containment_backend"), current.get("containment_backend"))
+                    or (_legacy_receipt_enabled(payload) and _legacy_receipt_enabled(current))):
                 # Container replacement is not a cancellation request. Keep
                 # uncertain jobs pending explicit readback/cancellation.
                 # No startup SSH fan-out or synthetic terminal receipt.
                 _write(directory / "remote-recovery-required.json", {
-                    "job_id": directory.name, "backend": "systemd",
+                    "job_id": directory.name, "backend": current.get("containment_backend", "legacy_process_group"),
                     "reason": "local_worker_not_observed"})
                 uncertain += 1
                 continue
