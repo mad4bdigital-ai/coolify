@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from collections import Counter
 from contextlib import contextmanager
 
@@ -207,12 +208,19 @@ def create(plan_id, tasks, max_parallel, readback_retries, catalog):
                 raise ValueError("workflow_id_conflict")
             return _view(record)
         _validate(tasks, max_parallel, readback_retries, catalog)
-        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.exists():
+            raise ValueError("workflow_checkpoint_missing")
         record = {"contract": CONTRACT, "plan_id": plan_id, "intent": intent,
                   "intent_sha256": digest, "revision": 0, "autorun": {"enabled": False, "state": "disabled"},
                   "nodes": {task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
                             for task in tasks}}
-        _save(directory, record)
+        # Publish the complete checkpoint and its directory together.
+        # Readers and other plans must never see an incomplete claim.
+        with tempfile.TemporaryDirectory(prefix=".pending-", dir=directory.parent) as pending:
+            from pathlib import Path
+            staged = Path(pending)
+            _save(staged, record)
+            os.rename(staged, directory)
         fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)

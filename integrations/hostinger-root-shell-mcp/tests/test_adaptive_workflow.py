@@ -62,6 +62,36 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    async def test_workflow_creation_publishes_complete_checkpoint_atomically(self):
+        original = w._save
+        final = w._directory(self.id)
+
+        def observe(directory, record):
+            self.assertFalse(final.exists())
+            original(directory, record)
+            self.assertFalse(final.exists())
+
+        with patch.object(w, "_save", side_effect=observe):
+            report = self.create([read("one")])
+        self.assertEqual(w.inspect(self.id), report)
+        self.assertTrue((final / "checkpoint.json").is_file())
+
+    async def test_failed_checkpoint_publication_does_not_leave_visible_claim(self):
+        with patch.object(w, "_save", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                self.create([read("one")])
+        self.assertFalse(w._directory(self.id).exists())
+        self.assertEqual(list((self.root / "_workflows").iterdir()), [])
+        self.assertEqual(self.create([read("one")])["closure"], "OPEN")
+
+    async def test_legacy_incomplete_checkpoint_is_not_silently_replaced(self):
+        directory = w._directory(self.id)
+        directory.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "workflow_checkpoint_missing"):
+            self.create([read("one")])
+        self.assertFalse((directory / "checkpoint.json").exists())
+        self.assertEqual(self.calls, [])
+
     async def test_dag_and_checkpoint_replay(self):
         self.create([read("one"), read("two", ["one"])])
         first = await self.advance()
