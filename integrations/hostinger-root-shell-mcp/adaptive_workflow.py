@@ -331,12 +331,36 @@ def _workflow_records():
         yield _load(directory)
 
 
+def _independent_artifact_pair(kind, args, other_kind, other_args):
+    """Only known disjoint file-delivery effects can bypass opaque serialization.
+
+    Different target IDs are not evidence of separate hosts, filesystems or
+    databases. Require distinct destination basenames even across targets,
+    and distinct local assembly digests across the shared chunk workspace.
+    No caller-supplied lock labels or claims of independence are accepted.
+    """
+    if kind != "native" or other_kind != "native":
+        return False
+    if args.get("operation") != "artifact_delivery" or other_args.get("operation") != "artifact_delivery":
+        return False
+    from native_operations import validate
+    try:
+        validate({k: v for k, v in args.items() if k != "timeout_seconds"})
+        validate({k: v for k, v in other_args.items() if k != "timeout_seconds"})
+        return (args["filename"].casefold() != other_args["filename"].casefold()
+                and args["artifact_sha256"] != other_args["artifact_sha256"])
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def admission_conflict(batch_id, readback, request_digest=None):
     """Called only under the existing job-volume admission lock.
 
     Match a coordinated attempt to its original batch intent, not just an
     identifier supplied by an unrelated caller. No command text is emitted.
     """
+    held = []
+    own = None
     for record in _workflow_records():
         tasks = {task["id"]: task for task in record["intent"]["tasks"]}
         for name, node in record["nodes"].items():
@@ -349,19 +373,24 @@ def admission_conflict(batch_id, readback, request_digest=None):
             if not active and not opaque_claim:
                 continue
             current = node["attempts"][-1] if node["attempts"] else {}
-            own = (batch_id is not None and current.get("batch_id") == batch_id
-                   and current.get("phase") == node["phase"]
-                   and current.get("state") == "dispatching"
-                   and request_digest == jobs._batch_request_digest(_batch_identity(kind, args))
-                   and readback == (kind == "readback"))
-            if own:
+            match = (batch_id is not None and current.get("batch_id") == batch_id
+                     and current.get("phase") == node["phase"]
+                     and current.get("state") == "dispatching"
+                     and request_digest == jobs._batch_request_digest(_batch_identity(kind, args))
+                     and readback == (kind == "readback"))
+            if match:
+                if own is not None:
+                    return True
+                own = (kind, args)
                 continue
-            # Let unrelated registered reads diagnose settled but unverified
-            # writes. Opaque admissions cannot overlap held write claims or
-            # active coordinated readbacks. During actual opaque dispatch/
-            # execution, also defer durable reads to avoid inconsistent data.
-            if not readback or (opaque_claim and kind != "readback" and active):
-                return True
+            held.append((kind if active else "shell_claim", args, active, opaque_claim))
+    for kind, args, active, opaque_claim in held:
+        # Only the exact registered workflow admission may use this
+        # exception. Unrelated standalone callers remain conservative.
+        if own and _independent_artifact_pair(*own, kind, args):
+            continue
+        if not readback or (opaque_claim and kind != "readback" and active):
+            return True
     return False
 
 
@@ -449,13 +478,13 @@ def _active_claims():
         for name, node in record["nodes"].items():
             task = tasks[name]
             if node["state"] in ACTIVE:
-                kind, _ = _operation(task, node["phase"])
-                active.append((record["plan_id"], name, kind, node["state"]))
+                kind, args = _operation(task, node["phase"])
+                active.append((record["plan_id"], name, kind, node["state"], args))
             # Keep the opaque write claim through its independent readback.
             if task["kind"] == "shell" and node["phase"] == "verify" and node["state"] not in SUCCESS:
-                active.append((record["plan_id"], name, "shell_claim", node["state"]))
+                active.append((record["plan_id"], name, "shell_claim", node["state"], {}))
             if task["kind"] in ("shell", "native") and node["phase"] == "execute" and node["state"] == "failed":
-                active.append((record["plan_id"], name, "shell_claim", node["state"]))
+                active.append((record["plan_id"], name, "shell_claim", node["state"], {}))
     return active
 
 
@@ -534,7 +563,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.
-            if kind != "readback" and other_claims:
+            if kind != "readback" and any(not _independent_artifact_pair(kind, args, c[2], c[4]) for c in other_claims):
                 deferred[name] = "coordinated_execution_conflict"
                 continue
             if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):

@@ -370,3 +370,51 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
         self.assertEqual(report["nodes"]["deployment"]["state"], "verified")
         self.assertEqual(report["dispatch"]["submitted_intents"], ["after"])
+
+
+    def artifact_task(self, name, filename, digest, target="fixture"):
+        return {"id": name, "kind": "native", "args": {"operation": "artifact_delivery",
+                "target_id": target, "scope_id": target + ":site", "filename": filename,
+                "artifact_sha256": digest, "chunk_count": 1}}
+
+    async def test_disjoint_artifacts_run_in_parallel_through_shared_admission(self):
+        self.create([self.artifact_task("one", "a.zip", "1" * 64),
+                     self.artifact_task("two", "b.zip", "2" * 64),
+                     self.artifact_task("same_name", "A.zip", "3" * 64),
+                     self.artifact_task("same_assembly", "c.zip", "1" * 64, target="alias")])
+        async def submit(bid, args):
+            digest = jobs._batch_request_digest(w._batch_identity("native", args[0]))
+            self.assertFalse(w.admission_conflict(bid, False, digest))
+            self.assertTrue(w.admission_conflict(bid, False, "wrong"))
+            self.assertTrue(w.admission_conflict(None, False))
+            await self.submit(bid, args)
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["one", "two"])
+        self.assertEqual(report["dispatch"]["deferred"]["same_name"], "coordinated_execution_conflict")
+        self.assertEqual(report["dispatch"]["deferred"]["same_assembly"], "coordinated_execution_conflict")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_opaque_sql_cannot_overlap_artifact(self):
+        sql = {"id": "sql", "kind": "native", "args": {"operation": "sql_execute",
+               "target_id": "fixture", "scope_id": "fixture:site", "filename": "fixture.sql",
+               "expected_sha256": DIGEST,
+               "acceptance": [{"table": "wp_posts", "key": {"ID": "7"}, "row_digest": DIGEST}]}}
+        self.create([self.artifact_task("one", "a.zip", "1" * 64), sql, write("shell"), read("read")])
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["one"])
+        self.assertEqual(report["dispatch"]["deferred"]["sql"], "coordinated_execution_conflict")
+        self.assertEqual(report["dispatch"]["deferred"]["shell"], "coordinated_execution_conflict")
+        self.assertEqual(report["dispatch"]["deferred"]["read"], "opaque_write_claim")
+
+    async def test_failed_artifact_retains_conservative_claim(self):
+        self.create([self.artifact_task("one", "a.zip", "1" * 64),
+                     self.artifact_task("two", "b.zip", "2" * 64)])
+        await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.finish(self.calls[0], state="FAILED_REPORTED")
+        self.finish(self.calls[1], state="FAILED_REPORTED")
+        await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        other = "b" * 32
+        self.create([self.artifact_task("three", "c.zip", "3" * 64)], plan_id=other)
+        report = await w.advance(other, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], [])
+        self.assertEqual(report["dispatch"]["deferred"]["three"], "coordinated_execution_conflict")
