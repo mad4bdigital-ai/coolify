@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 TOKEN_PATH = Path("/run/secrets/coolify-provider/token")
-CANDIDATES = {"get_deployment": "uuid", "get_server": "uuid", "get_server_metrics": "server_uuid"}
+CANDIDATES = {"get_deployment": "uuid", "get_server": "uuid", "get_server_metrics": "server_uuid", "get_server_resources": "uuid"}
 
 
 def binding():
@@ -305,3 +305,56 @@ async def execute(request):
         if reason:
             receipt["reason"] = reason
     return receipt
+
+
+async def observe_server_resources(server_uuid):
+    """Managed-resource observation only; never a deletion or dependency proof."""
+    base = {"contract": "registry.coolify-server-resources.v1",
+            "provider": "coolify", "state": "UNAVAILABLE",
+            "resources": [], "snapshot_consistent": False,
+            "mutation_performed": False, "automatic_retry": False}
+    if not isinstance(server_uuid, str) or not UUID.fullmatch(server_uuid):
+        return {**base, "reason": "invalid_server_uuid"}
+
+    async def action(session):
+        capabilities = await discover_session(session)
+        if not any(item["tool"] == "get_server_resources" and item["schema_compatible"]
+                   for item in capabilities):
+            raise ValueError("provider_operation_unavailable")
+        result = await session.call_tool("get_server_resources", {"uuid": server_uuid})
+        if result.isError:
+            raise ValueError("provider_readback_failed")
+        value = getattr(result, "structuredContent", None)
+        if value is None:
+            if len(result.content) != 1 or result.content[0].type != "text":
+                raise ValueError("provider_result_invalid")
+            value = json.loads(result.content[0].text)
+        if not isinstance(value, dict) or not isinstance(value.get("data"), dict):
+            raise ValueError("provider_result_invalid")
+        data = value["data"]
+        if data.get("server_uuid") != server_uuid or not isinstance(data.get("resources"), list):
+            raise ValueError("provider_result_invalid")
+        if any(key in value or key in data for key in ("_pagination", "next_cursor", "nextCursor")):
+            raise ValueError("provider_inventory_pagination_unsupported")
+        resources = {}
+        for row in data["resources"]:
+            if not isinstance(row, dict):
+                raise ValueError("provider_result_invalid")
+            identity = row.get("uuid")
+            if (not isinstance(identity, str) or not UUID.fullmatch(identity)
+                    or identity in resources):
+                raise ValueError("provider_resource_identity_invalid")
+            if any(not isinstance(row.get(key), str) or not row[key]
+                   for key in ("type", "status")):
+                raise ValueError("provider_result_invalid")
+            resources[identity] = {key: row[key] for key in ("uuid", "type", "status")}
+        return [resources[key] for key in sorted(resources)]
+
+    try:
+        resources = await with_session(action)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ProviderDeferred) else admission_block()
+        return {**base, "reason": reason or "provider_inventory_unavailable"}
+    return {**base, "state": "OBSERVED", "server_uuid": server_uuid,
+            "resources": resources, "resource_count": len(resources),
+            "observation_sha256": _digest({"server_uuid": server_uuid, "resources": resources})}
