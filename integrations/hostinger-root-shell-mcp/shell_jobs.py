@@ -228,8 +228,8 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
             "set -eu; umask 077; " + _private_marker_setup(create=True)
             + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
             + "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
-            + "pid=$!; start=$(awk '{print $22}' /proc/$pid/stat); "
-            + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; wait \"$pid\""
+            + "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+            + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; fi; wait \"$pid\""
         )
         return "bash -lc " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
@@ -238,8 +238,8 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
         "chmod 700 /tmp/mad4b-shell-jobs; "
         "mkdir -m 700 " + shlex.quote(root) + "; "
         "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
-        "pid=$!; start=$(awk '{print $22}' /proc/$pid/stat); "
-        "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; "
+        "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+        "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; fi; "
         "wait \"$pid\""
     )
     return "bash -lc " + shlex.quote(script)

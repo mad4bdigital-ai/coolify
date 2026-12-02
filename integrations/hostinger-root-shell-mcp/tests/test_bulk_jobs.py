@@ -232,3 +232,38 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(result["cancellation_attempt_count"], 2)
         self.assertEqual(len(result["cancellation_attempts"]), 1)
         self.assertEqual(result["items"][0]["index"], 1)
+
+    def test_actual_local_workers_preserve_mixed_exit_results(self):
+        import sys
+        import time
+        jobs = [{"argv": [sys.executable, "-c", "print('fixture'); raise SystemExit(" + str(code) + ")"],
+                 "timeout_seconds": 10, "key_name": "fixture"} for code in (0, 3)]
+        with patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            report = shell_jobs.start_batch(self.batch_id, jobs)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            report = shell_jobs.batch_status(self.batch_id)
+            counts = report["summary"]["execution_state_counts"]
+            if counts["COMPLETED"] == 1 and counts["FAILED_REPORTED"] == 1:
+                break
+            time.sleep(.05)
+        self.assertEqual(counts["COMPLETED"], 1)
+        self.assertEqual(counts["FAILED_REPORTED"], 1)
+        self.assertFalse(report["summary"]["all_reported_completed"])
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_private_wrapper_preserves_exit_when_process_identity_is_unavailable(self):
+        import os
+        import shlex
+        import subprocess
+        for index, code in enumerate((0, 9)):
+            with tempfile.TemporaryDirectory() as home:
+                command = shell_jobs._remote_wrapper("exit " + str(code), format(index, "032x"), 10, private_home=True)
+                script = shlex.split(command)[2]
+                # Simulate a very short process disappearing before /proc read.
+                # The actual local child must still be waited for and its status preserved.
+                result = subprocess.run(["bash", "-c", "awk() { return 1; }; " + script],
+                                        env={**os.environ, "HOME": home}, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, code, result.stderr.decode("utf-8", "replace"))
+                marker = Path(home) / ".mad4b-shell-jobs" / format(index, "032x") / "process"
+                self.assertFalse(marker.exists())

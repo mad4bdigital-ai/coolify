@@ -366,3 +366,6 @@ New batch members carry their batch identifier in the existing job metadata. Bef
 ### Batch response pagination
 
 The MCP batch tools default to 100 member records per response; the page size can be 1–1000, independent of the number of submitted operations. `get_job_batch(batch_id, offset, limit)` returns stable member ordering, total, returned count and next offset; the summary always covers all members observed during that call. It is not a point-in-time execution snapshot. `start_readback_batch` accepts an optional `page_size`. `cancel_job_batch` accepts `offset` and `limit` only for the returned evidence: cancellation still applies to all observed active members, with a full attempt count. Status scans still read the complete batch for current summary counts, without loading logs. A caller should page through results rather than resubmit the operations.
+
+
+Short-lived remote commands may finish before their process identity is readable. The wrapper now waits for the child even when the identity observation fails, preserving the actual exit status. In that case cancellation evidence remains unavailable; no remote termination or application effect is inferred. Offline tests exercise local durable workers with mixed exit statuses and a simulated missing process identity. No live SSH target is used by these tests.
