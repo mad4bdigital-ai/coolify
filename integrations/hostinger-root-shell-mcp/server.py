@@ -517,6 +517,21 @@ def get_shell_request(request_id: str, include_output: bool = False) -> dict:
 
 
 @server.tool()
+async def observe_shell_remote_state(job_id: str) -> dict:
+    """Read systemd job state over its existing persisted SSH connection.
+
+    Explicit read-only observation, not execution, cancellation or a final
+    receipt. Missing units cannot establish completion after disconnection.
+    """
+    from shell_jobs import observe_remote_job
+    try:
+        return await asyncio.to_thread(observe_remote_job, job_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_job_observation_unavailable", "job_id": job_id,
+                "automatic_retry": False}
+
+
+@server.tool()
 def cancel_shell_job(job_id: str) -> dict:
     """Cancel a running durable SSH job."""
     from shell_jobs import cancel

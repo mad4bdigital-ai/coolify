@@ -468,6 +468,78 @@ def _systemd_cancel(argv, job_id):
     return argv[:-1] + ["bash -lc " + shlex.quote(script)]
 
 
+def _systemd_state_argv(argv, job_id):
+    """Read fixed properties for the exact job-derived unit; never signal it."""
+    unit = _systemd_unit(job_id)
+    command = ("systemctl show --no-pager --property=Id --property=Description "
+               "--property=LoadState --property=Transient --property=KillMode "
+               "--property=InvocationID --property=ActiveState --property=SubState -- "
+               + shlex.quote(unit))
+    return argv[:-1] + ["bash -lc " + shlex.quote(command)]
+
+
+def _parse_systemd_state(stdout, job_id):
+    if not isinstance(stdout, bytes) or len(stdout) > 8192:
+        return {"state": "UNCONFIRMED"}
+    try:
+        fields = {}
+        for line in stdout.decode("utf-8", "strict").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key in fields:
+                raise ValueError("invalid_unit_properties")
+            fields[key] = value
+        if fields.get("Id") != _systemd_unit(job_id):
+            return {"state": "UNCONFIRMED"}
+        if fields.get("LoadState") == "not-found":
+            return {"state": "UNIT_NOT_OBSERVED"}
+        invocation = fields.get("InvocationID", "")
+        if (fields.get("LoadState") != "loaded" or fields.get("Transient") != "yes"
+                or fields.get("KillMode") != "control-group"
+                or fields.get("Description") != "MAD4B durable job " + job_id
+                or len(invocation) != 32 or not all(ch in "0123456789abcdef" for ch in invocation)
+                or invocation == "0"*32):
+            return {"state": "UNCONFIRMED"}
+        active = fields.get("ActiveState")
+        if active in ("active", "activating", "reloading", "deactivating"):
+            state = "UNIT_ACTIVITY_OBSERVED"
+        elif active in ("inactive", "failed"):
+            state = "UNIT_TERMINAL_STATE_OBSERVED"
+        else:
+            return {"state": "UNCONFIRMED"}
+        return {"state": state, "unit_active_state": active, "invocation_id": invocation}
+    except (UnicodeError, ValueError):
+        return {"state": "UNCONFIRMED"}
+
+
+def observe_remote_job(job_id):
+    """Explicit readback using the persisted authorized transport, not redispatch."""
+    directory = _path(job_id)
+    metadata = json.loads((directory / "status.json").read_text())
+    payload = json.loads((directory / "input.json").read_text())
+    base = {"contract": "registry.remote-job-observation.v1", "job_id": job_id,
+            "backend": "systemd", "automatic_retry": False,
+            "remote_process_tree_verified": False, "execution_receipt_verified": False}
+    if (metadata.get("job_id") != job_id
+            or metadata.get("containment_backend") != "systemd"
+            or payload.get("containment_backend") != "systemd"
+            or not isinstance(payload.get("argv"), list)
+            or len(payload["argv"]) < 3 or payload["argv"][0] != "ssh"
+            or not all(isinstance(arg, str) for arg in payload["argv"])
+            or not payload["argv"][-2].startswith("root@")):
+        return {**base, "state": "UNCONFIRMED", "reason": "unsupported_or_conflicting_job_identity"}
+    try:
+        remote = subprocess.run(_systemd_state_argv(payload["argv"], job_id),
+                                capture_output=True, timeout=15)
+        observed = (_parse_systemd_state(remote.stdout, job_id) if remote.returncode == 0
+                    else {"state": "UNCONFIRMED"})
+    except (OSError, subprocess.TimeoutExpired):
+        observed = {"state": "UNCONFIRMED"}
+    result = {**base, **observed, "observed_at": datetime.now(timezone.utc).isoformat()}
+    # A separate observation never replaces a worker's execution receipt.
+    _write(directory / "remote-state-observation.json", result)
+    return result
+
+
 def _resolve_systemd_backend(argv, key_name):
     """Verify the exact durable readiness intent for the same enrolled SSH argv.
 
@@ -1032,6 +1104,22 @@ def status(job_id, *, include_logs=True):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
+    if data.get("containment_backend") == "systemd":
+        if (not receipt_present and not data.get("local_worker_identity_observed")
+                and (directory / "remote-recovery-required.json").is_file()):
+            data["state"] = "recovery_required"
+        try:
+            observed = json.loads((directory / "remote-state-observation.json").read_text())
+            if (isinstance(observed, dict) and observed.get("job_id") == job_id
+                    and observed.get("contract") == "registry.remote-job-observation.v1"
+                    and observed.get("backend") == "systemd"
+                    and observed.get("state") in ("UNCONFIRMED", "UNIT_NOT_OBSERVED",
+                                                 "UNIT_ACTIVITY_OBSERVED", "UNIT_TERMINAL_STATE_OBSERVED")
+                    and observed.get("execution_receipt_verified") is False
+                    and observed.get("remote_process_tree_verified") is False):
+                data["latest_remote_state_observation"] = observed
+        except (OSError, ValueError, AttributeError):
+            pass
     if include_logs:
         for stream in ("stdout", "stderr"):
             path = directory / (stream + ".log")
@@ -1510,6 +1598,15 @@ def recover_active_jobs():
                 recovered += 1
                 continue
             payload = json.loads(input_file.read_text())
+            if "systemd" in (payload.get("containment_backend"), current.get("containment_backend")):
+                # Container replacement is not a cancellation request. Keep
+                # uncertain jobs pending explicit readback/cancellation.
+                # No startup SSH fan-out or synthetic terminal receipt.
+                _write(directory / "remote-recovery-required.json", {
+                    "job_id": directory.name, "backend": "systemd",
+                    "reason": "local_worker_not_observed"})
+                uncertain += 1
+                continue
             if "native" in payload:
                 _publish_result(directory, {"state": "recovery_required", "recovery_error": "native_interrupted",
                                             "local_worker_exit_verified": False, "remote_process_tree_verified": False})

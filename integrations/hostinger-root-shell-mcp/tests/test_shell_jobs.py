@@ -144,6 +144,65 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(evidence["effect_verified"])
         self.assertNotIn("containment_scope_empty_observed", shell_jobs._remote_cancel_evidence(11))
 
+    def test_container_restart_preserves_unobserved_systemd_job(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                "containment_backend": "systemd"})
+            shell_jobs._write(job / "input.json", {"containment_backend": "systemd",
+                "argv": ["ssh", "root@example.invalid", "original secret command"], "timeout": 20})
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                recovery = shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
+            self.assertEqual(recovery["uncertain"], 1)
+            self.assertFalse((job / "result.json").exists())
+            got = shell_jobs.status(job.name)
+            self.assertEqual(got["state"], "recovery_required")
+            self.assertEqual(got["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
+    def test_remote_systemd_observation_does_not_replace_receipt_or_send_original(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                "containment_backend": "systemd"})
+            shell_jobs._write(job / "input.json", {"containment_backend": "systemd",
+                "argv": ["ssh", "root@example.invalid", "original secret command"], "timeout": 20})
+            output = ("Id=mad4b-job-" + job.name + ".service\n"
+                      "Description=MAD4B durable job " + job.name + "\n"
+                      "LoadState=loaded\nTransient=yes\nKillMode=control-group\n"
+                      "InvocationID=" + "1"*32 + "\nActiveState=active\nSubState=running\n").encode()
+            def readback(*args, **kwargs):
+                shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+                return type("R", (), {"returncode": 0, "stdout": output})()
+            with patch.object(shell_jobs.subprocess, "run", side_effect=readback) as remote:
+                got = shell_jobs.observe_remote_job(job.name)
+            self.assertEqual(got["state"], "UNIT_ACTIVITY_OBSERVED")
+            self.assertFalse(got["execution_receipt_verified"])
+            argv = remote.call_args.args[0]
+            self.assertIn("systemctl show", argv[-1])
+            self.assertNotIn("systemctl stop", argv[-1])
+            self.assertNotIn("original secret command", str(argv))
+            status = shell_jobs.status(job.name)
+            self.assertEqual(status["state"], "completed")
+            self.assertEqual(status["latest_remote_state_observation"], got)
+
+    def test_remote_unit_observation_distinguishes_absence_and_identity_mismatch(self):
+        rid = "a"*32
+        unit = "mad4b-job-" + rid + ".service"
+        missing = ("Id=" + unit + "\nLoadState=not-found\n").encode()
+        self.assertEqual(shell_jobs._parse_systemd_state(missing, rid)["state"], "UNIT_NOT_OBSERVED")
+        self.assertEqual(shell_jobs._parse_systemd_state(missing, "b"*32)["state"], "UNCONFIRMED")
+        base = ("Id=" + unit + "\nDescription=MAD4B durable job " + rid +
+                "\nLoadState=loaded\nTransient=yes\nKillMode=control-group\nInvocationID=" +
+                "1"*32 + "\nActiveState=failed\nSubState=failed\n").encode()
+        self.assertEqual(shell_jobs._parse_systemd_state(base, rid)["state"], "UNIT_TERMINAL_STATE_OBSERVED")
+        for raw in (base + b"Id=duplicate\n", base.replace(b"Transient=yes", b"Transient=no"),
+                    base.replace(b"control-group", b"process"), b"banner\n", b"\xff"):
+            self.assertEqual(shell_jobs._parse_systemd_state(raw, rid)["state"], "UNCONFIRMED")
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

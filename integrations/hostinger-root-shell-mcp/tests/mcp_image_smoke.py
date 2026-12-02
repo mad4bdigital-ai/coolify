@@ -36,8 +36,11 @@ async def smoke():
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
                             "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
                             "recheck_adaptive_workflow_verifier", "get_root_containment_capabilities",
-                            "prove_root_systemd_readiness"}
+                            "prove_root_systemd_readiness", "observe_shell_remote_state"}
                 assert required <= tools.keys(), required - tools.keys()
+                missing_remote_job = response(await session.call_tool("observe_shell_remote_state",
+                    {"job_id": "invalid"}))
+                assert missing_remote_job["error"] == "remote_job_observation_unavailable"
                 containment = response(await session.call_tool("get_root_containment_capabilities",
                     {"key_name": "unmounted-fixture"}))
                 assert containment["state"] == "UNAVAILABLE" and containment["containment_verified"] is False
