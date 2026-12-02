@@ -969,6 +969,40 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
         self.assertEqual(report["dispatch"]["deferred"]["busy"], "remote_resource_pressure")
 
+    async def test_observation_failure_isolated_from_independent_target(self):
+        from unittest.mock import AsyncMock
+        other = {"id": "other", "kind": "readback", "args": {
+            **READ, "target_id": "other", "scope_id": "other:site"}}
+        self.create([read("affected"), other])
+
+        def probe(target, scope):
+            if target == "fixture":
+                raise TimeoutError("fixture timeout")
+            return {"state": "OBSERVED", "target_id": target, "scope_id": scope,
+                    "resources": {"cpu_visible": 4, "load_1m": 0,
+                                  "memory_available_bytes": 1024 ** 3,
+                                  "scope_filesystem_available_bytes": 1024 ** 3,
+                                  "scope_filesystem_available_inodes": 100}}
+
+        report = await w.advance(self.id, self.submit, self.submit,
+                                 observe_remote=AsyncMock(side_effect=probe))
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(report["dispatch"]["deferred"]["affected"], "remote_capacity_unverified")
+        self.assertEqual(report["nodes"]["affected"]["attempts"], [])
+
+    async def test_invalid_observation_identity_or_shape_defers_without_dispatch(self):
+        from unittest.mock import AsyncMock
+        self.create([read("affected")])
+        for observation in (None, {"state": "SNAPSHOT_UNSTABLE"},
+                            {"state": "OBSERVED", "resources": {}},
+                            {"state": "UNAVAILABLE", "target_id": "other"}):
+            report = await w.advance(self.id, self.submit, self.submit,
+                                     observe_remote=AsyncMock(return_value=observation))
+            self.assertEqual(report["dispatch"]["submitted_intents"], [])
+            self.assertEqual(report["dispatch"]["deferred"]["affected"], "remote_capacity_unverified")
+            self.assertEqual(report["nodes"]["affected"]["attempts"], [])
+        self.assertEqual(self.calls, [])
+
     async def test_remote_unavailable_does_not_imply_unlimited_slots(self):
         from unittest.mock import AsyncMock
         self.create([read("a"), read("b")])
