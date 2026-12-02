@@ -204,3 +204,22 @@ reported as unavailable, and insufficient capacity or record inconsistencies
 require attention. A clean report describes the inspected local records only;
 it does not establish remote readiness, worker identity or application-level
 verification. Concurrent job changes can affect this observational snapshot.
+
+## Responsibility boundary
+
+Registry owns transport, existing authorization and target scope enforcement,
+job lifecycle, bounded resources, retained output, and execution observations.
+Use the existing structured operation handlers; do not introduce a parallel
+generic operation dispatcher or an application-specific verification engine.
+
+Cancellation observations belong to the existing job lifecycle. Signal delivery,
+tracked-process disappearance, and local stream settlement are distinct evidence;
+none alone proves that all remote descendants have stopped. Preserve that
+uncertainty in the existing receipt rather than adding a separate mandatory
+process-tree verification service.
+
+Application engines own domain-specific postconditions, reconciliation and
+application readback. Existing operation-specific validation, authorization,
+digest checks and readback contracts remain in force. Transport success alone
+does not verify application effects. Local diagnostics are observational and
+do not authorize, replay or automatically promote execution.
