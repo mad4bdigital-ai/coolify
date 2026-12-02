@@ -1014,33 +1014,22 @@ class DurableJobTests(unittest.TestCase):
             remote.assert_not_called()
             self.assertFalse(any(Path(tmp).glob("*/result.json")))
 
-    def test_startup_recovery_marks_remote_gone(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
-             patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 6})()):
+    def test_startup_recovery_legacy_never_signals_or_replays(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a" * 32)
             job.mkdir()
             (job / "status.json").write_text(json.dumps({"state": "running"}))
             (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
-            result = shell_jobs.recover_active_jobs()
-            state = json.loads((job / "result.json").read_text())
-            self.assertEqual(result["recovered"], 1)
-            self.assertEqual(state["state"], "interrupted")
-            self.assertTrue(state["remote_process_gone"])
-            self.assertFalse(state["remote_process_tree_verified"])
-            self.assertEqual(state["remote_cancel_observation"]["observation"], "TRACKED_IDENTITY_NOT_PRESENT")
-
-    def test_startup_recovery_keeps_uncertain_state_explicit(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
-             patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 9})()):
-            job = Path(tmp) / ("b" * 32)
-            job.mkdir()
-            (job / "status.json").write_text(json.dumps({"state": "running"}))
-            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
-            result = shell_jobs.recover_active_jobs()
-            state = json.loads((job / "result.json").read_text())
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                result = shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
             self.assertEqual(result["uncertain"], 1)
-            self.assertEqual(state["state"], "recovery_required")
-
+            self.assertFalse((job / "result.json").exists())
+            self.assertFalse((job / "cancel-observation.json").exists())
+            got = shell_jobs.status(job.name, include_logs=False)
+            self.assertEqual(got["state"], "recovery_required")
+            self.assertEqual(got["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertFalse(got["execution_evidence"]["automatic_retry"])
 
     def test_startup_recovery_preserves_completed_receipt(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
@@ -1056,19 +1045,23 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["scanned"], 0)
             self.assertEqual(json.loads((job / "result.json").read_text()), receipt)
 
-    def test_recovery_preserves_receipt_written_during_remote_call(self):
+    def test_recovery_preserves_receipt_written_during_marker_publication(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("d" * 32)
             job.mkdir()
             (job / "status.json").write_text(json.dumps({"state": "running"}))
             (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
             receipt = {"state": "completed", "exit_code": 0}
-            def finish(*args, **kwargs):
-                (job / "result.json").write_text(json.dumps(receipt))
-                return type("R", (), {"returncode": 6})()
-            with patch.object(shell_jobs.subprocess, "run", side_effect=finish):
+            write = shell_jobs._write
+            def finish(path, data):
+                if path.name == "remote-recovery-required.json":
+                    (job / "result.json").write_text(json.dumps(receipt))
+                write(path, data)
+            with patch.object(shell_jobs, "_write", side_effect=finish), patch.object(shell_jobs.subprocess, "run") as remote:
                 shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
             self.assertEqual(json.loads((job / "result.json").read_text()), receipt)
+            self.assertEqual(shell_jobs.status(job.name, include_logs=False)["execution_evidence"]["execution_state"], "COMPLETED")
 
     def test_job_outcome_does_not_claim_remote_mutation_verified(self):
         cases = [
@@ -1481,19 +1474,20 @@ class DurableJobTests(unittest.TestCase):
                              "PROCESS_GROUP_NOT_OBSERVED_AFTER_SIGNAL")
             self.assertFalse(result["latest_remote_cancel_observation"]["remote_process_tree_verified"])
 
-    def test_recovery_signal_delivery_is_not_tree_termination(self):
+    def test_recovery_does_not_infer_tree_termination(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a" * 32)
             job.mkdir()
             (job / "status.json").write_text(json.dumps({"state": "running"}))
             (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
-            with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 0})()):
+            with patch.object(shell_jobs.subprocess, "run") as remote:
                 shell_jobs.recover_active_jobs()
-            receipt = json.loads((job / "result.json").read_text())
-            self.assertTrue(receipt["remote_cancel_reported"])
-            self.assertNotIn("remote_process_terminated", receipt)
-            self.assertFalse(receipt["remote_process_tree_verified"])
-            self.assertEqual(receipt["remote_cancel_observation"]["observation"], "SIGNAL_SEQUENCE_REPORTED")
+            remote.assert_not_called()
+            self.assertFalse((job / "result.json").exists())
+            row = shell_jobs.historical_evidence_page()["items"][0]
+            self.assertFalse(row["remote_process_tree_verified"])
+            self.assertEqual(row["next_evidence_route"], "independent_effect_readback_required")
+
 
     def test_failed_worker_spawn_persists_diagnostic_receipt(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
@@ -1638,7 +1632,7 @@ class DurableJobTests(unittest.TestCase):
             before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
             with patch.object(shell_jobs.subprocess, "run") as remote:
                 first = shell_jobs.historical_evidence_page(limit=1)
-                second = shell_jobs.historical_evidence_page(after=first["next_after"], limit=1)
+                second = shell_jobs.historical_evidence_page(after=first["next_after"], limit=1, snapshot=first["snapshot"])
                 health = shell_jobs.local_health_summary()
             remote.assert_not_called()
             self.assertEqual(first["items"][0]["execution_state"], "UNKNOWN")
@@ -1646,10 +1640,34 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(first["items"][0]["remote_process_tree_verified"])
             self.assertEqual(second["items"][0]["job_id"], "b"*32)
             self.assertIsNone(second["next_after"])
+            self.assertTrue(first["snapshot_consistent"])
+            self.assertTrue(second["snapshot_consistent"])
+            self.assertEqual(first["snapshot"], second["snapshot"])
             self.assertEqual(health["execution_state_counts"]["UNKNOWN"], 2)
             self.assertEqual(health["execution_state_counts"]["COMPLETED"], 1)
             self.assertNotIn("private content", json.dumps(first) + json.dumps(second))
             self.assertEqual(before, {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()})
+
+    def test_historical_snapshot_rejects_changed_pages_and_concurrent_projection(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char in "ab":
+                directory = Path(tmp) / (char * 32)
+                directory.mkdir()
+                (directory / "status.json").write_text(json.dumps({"state": "running"}))
+                (directory / "result.json").write_text(json.dumps({"state": "failed", "exit_code": 255}))
+            first = shell_jobs.historical_evidence_page(limit=1)
+            self.assertTrue(first["snapshot_consistent"])
+            legacy = shell_jobs.historical_evidence_page(after=first["next_after"], limit=1)
+            self.assertFalse(legacy["snapshot_consistent"])
+            (Path(tmp) / ("b"*32) / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            changed = shell_jobs.historical_evidence_page(after=first["next_after"], limit=1, snapshot=first["snapshot"])
+            self.assertEqual(changed["state"], "SNAPSHOT_CHANGED")
+            self.assertEqual(changed["items"], [])
+            with patch.object(shell_jobs, "_historical_evidence_rows", side_effect=[[{"job_id": "a"*32}], []]):
+                unstable = shell_jobs.historical_evidence_page()
+            self.assertEqual(unstable["state"], "SNAPSHOT_UNSTABLE")
+            self.assertEqual(unstable["items"], [])
+            self.assertFalse(unstable["automatic_retry"])
 
     def test_local_health_does_not_infer_readiness_from_missing_storage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp) / "missing"):

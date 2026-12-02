@@ -793,11 +793,16 @@ def get_bulk_resource_capacity() -> dict:
 
 
 @server.tool()
-def list_unresolved_execution_evidence(after: str = "", limit: int = 100) -> dict:
-    """Page existing unresolved job evidence without logs, SSH or command replay."""
+def list_unresolved_execution_evidence(after: str = "", limit: int = 100,
+                                       snapshot: str = "") -> dict:
+    """Read a validated unresolved projection; reuse snapshot on later pages.
+
+    SNAPSHOT_CHANGED or SNAPSHOT_UNSTABLE requires a fresh first page.
+    No logs, SSH, command replay or transactional snapshot guarantee.
+    """
     from shell_jobs import historical_evidence_page
     try:
-        return historical_evidence_page(after, limit)
+        return historical_evidence_page(after, limit, snapshot)
     except (OSError, ValueError, TypeError):
         return {"contract": "registry.historical-evidence.v1", "state": "UNAVAILABLE",
                 "items": [], "next_after": None, "automatic_retry": False,

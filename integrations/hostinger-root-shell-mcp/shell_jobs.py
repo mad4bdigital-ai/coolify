@@ -357,7 +357,7 @@ def _write(path, data):
     temp = _prepare_json_record(path.parent, data)
     try:
         os.replace(temp, path)
-        if path.name in ("local-drain.json", "remote-state-observation.json"):
+        if path.name in ("local-drain.json", "remote-state-observation.json", "remote-recovery-required.json"):
             _notify_evidence_change()
     finally:
         temp.unlink(missing_ok=True)
@@ -1983,25 +1983,12 @@ def local_health_summary():
     return report
 
 
-def historical_evidence_page(after="", limit=100):
-    """Page unresolved evidence using the same projection as individual jobs.
-
-    No log contents, commands, SSH calls, receipt rewrites or replay. The
-    cursor is a job ID, not a durable snapshot across concurrent changes.
-    """
-    if after:
-        _path(after)
-    if type(limit) is not int or not 1 <= limit <= 1000:
-        raise ValueError("invalid_evidence_page")
+def _historical_evidence_rows():
+    """Collect the complete unresolved projection without commands or logs."""
     rows = []
-    cursor = None
-    if not ROOT.is_dir():
-        return {"contract": "registry.historical-evidence.v1",
-                "state": "UNAVAILABLE", "items": [], "next_after": None,
-                "automatic_retry": False, "mutation_performed": False}
     for directory in sorted(ROOT.iterdir(), key=lambda p: p.name):
         try:
-            if directory.name <= after or directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
         except (OSError, ValueError):
             continue
@@ -2018,9 +2005,6 @@ def historical_evidence_page(after="", limit=100):
         execution = evidence.get("execution_state", "UNKNOWN")
         if execution != "UNKNOWN" and not issues:
             continue
-        if len(rows) >= limit:
-            cursor = rows[-1]["job_id"]
-            break
         observation = data.get("latest_remote_cancel_observation")
         if not isinstance(observation, dict):
             observation = data.get("remote_cancel_observation")
@@ -2049,9 +2033,50 @@ def historical_evidence_page(after="", limit=100):
                      "tracked_process_observation": tracking,
                      "remote_process_tree_verified": False,
                      "next_evidence_route": route, "automatic_retry": False})
-    return {"contract": "registry.historical-evidence.v1", "state": "OBSERVED",
-            "items": rows, "next_after": cursor, "snapshot_consistent": False,
-            "automatic_retry": False, "mutation_performed": False}
+    return rows
+
+
+def historical_evidence_page(after="", limit=100, snapshot=""):
+    """Optimistically validate a complete projection and bind every page to it.
+
+    Two matching observations are not a transactional filesystem snapshot.
+    A changed projection invalidates pagination; no mixed page is returned.
+    This is read-only, and a busy store may require a fresh observation.
+    """
+    if after:
+        _path(after)
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("invalid_evidence_page")
+    if (not isinstance(snapshot, str) or
+            (snapshot and (len(snapshot) != 64 or
+                           any(ch not in "0123456789abcdef" for ch in snapshot)))):
+        raise ValueError("invalid_evidence_snapshot")
+    base = {"contract": "registry.historical-evidence.v1", "items": [],
+            "next_after": None, "snapshot_consistent": False,
+            "automatic_retry": False, "mutation_performed": False,
+            "snapshot_scope": "optimistic_unresolved_projection"}
+    if not ROOT.is_dir():
+        return {**base, "state": "UNAVAILABLE"}
+    try:
+        before = ROOT.stat()
+        first = _historical_evidence_rows()
+        second = _historical_evidence_rows()
+        after_stat = ROOT.stat()
+    except OSError:
+        return {**base, "state": "SNAPSHOT_UNSTABLE"}
+    identity = (before.st_dev, before.st_ino)
+    if identity != (after_stat.st_dev, after_stat.st_ino) or first != second:
+        return {**base, "state": "SNAPSHOT_UNSTABLE"}
+    token = _batch_request_digest({"root": identity, "rows": first})
+    if snapshot and snapshot != token:
+        return {**base, "state": "SNAPSHOT_CHANGED"}
+    rows = [row for row in first if row["job_id"] > after]
+    page = rows[:limit]
+    return {**base, "state": "OBSERVED", "items": page,
+            "next_after": page[-1]["job_id"] if len(rows) > limit else None,
+            "snapshot": token, "snapshot_consistent": not after or bool(snapshot),
+            "snapshot_total": len(first)}
+
 
 
 def _worker_identity(pid):
@@ -2172,10 +2197,17 @@ def status(job_id, *, include_logs=True):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
+    if not receipt_present and not data.get("local_worker_identity_observed"):
+        try:
+            marker = json.loads((directory / "remote-recovery-required.json").read_text())
+            if (isinstance(marker, dict) and marker.get("job_id") == job_id
+                    and marker.get("reason") == "local_worker_not_observed"):
+                data["state"] = "recovery_required"
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            record_issues.append("RECOVERY_MARKER_UNREADABLE")
     if data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data):
-        if (not receipt_present and not data.get("local_worker_identity_observed")
-                and (directory / "remote-recovery-required.json").is_file()):
-            data["state"] = "recovery_required"
         try:
             observed = json.loads((directory / "remote-state-observation.json").read_text())
             if (isinstance(observed, dict) and observed.get("job_id") == job_id
@@ -2714,23 +2746,14 @@ def recover_active_jobs():
                                             "remote_process_tree_verified": False})
                 uncertain += 1
                 continue
-            remote = subprocess.run(_cancel_argv(payload, directory.name),
-                                    capture_output=True, timeout=20)
-            _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
-            if remote.returncode in ((11, 14) if payload.get("containment_backend") == "systemd" else (0, 10)):
-                outcome = {"state": "interrupted", "remote_cancel_reported": True}
-                recovered += 1
-            elif remote.returncode == 6:
-                outcome = {"state": "interrupted", "remote_process_gone": True}
-                recovered += 1
-            else:
-                outcome = {"state": "recovery_required",
-                           "recovery_error": "remote_state_unconfirmed",
-                           "remote_exit_code": remote.returncode}
-                uncertain += 1
-            outcome["remote_cancel_observation"] = _remote_cancel_evidence(remote.returncode)
-            outcome["remote_process_tree_verified"] = False
-            _publish_result(directory, outcome)
+            # Historical process-group jobs lack a durable normal-exit
+            # receipt. Startup recovery must not signal remote processes or
+            # fabricate a terminal receipt. Preserve the original claim and
+            # allow a late worker receipt or independent readback to settle it.
+            _write(directory / "remote-recovery-required.json", {
+                "job_id": directory.name, "backend": "legacy_process_group",
+                "reason": "local_worker_not_observed"})
+            uncertain += 1
         except Exception as exc:
             uncertain += 1
             _publish_result(directory, {
