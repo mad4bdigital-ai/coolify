@@ -319,3 +319,64 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.read_log_page(job.name, "stderr", 0, 4)["state"], "not_available")
             with self.assertRaises(FileNotFoundError):
                 shell_jobs.read_log_page("c" * 32, "stdout", 0, 4)
+
+    def test_first_receipt_wins_concurrent_publishers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            def publish(state):
+                barrier.wait(timeout=5)
+                return shell_jobs._publish_result(directory, {"state": state})
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(publish, state) for state in ("completed", "cancelled")]
+                results = [future.result(timeout=10) for future in futures]
+            self.assertEqual(sorted(results), [False, True])
+            receipt = json.loads((directory / "result.json").read_text())
+            self.assertIn(receipt["state"], ("completed", "cancelled"))
+            self.assertIn("finished_at", receipt)
+            self.assertFalse(shell_jobs._publish_result(directory, {"state": "failed"}))
+            self.assertEqual(json.loads((directory / "result.json").read_text()), receipt)
+            self.assertEqual(list(directory.iterdir()), [directory / "result.json"])
+
+    def test_cancel_preserves_completion_during_remote_call(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            def finish(*args, **kwargs):
+                shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+                return type("R", (), {"returncode": 6})()
+            with patch.object(shell_jobs.subprocess, "run", side_effect=finish), \
+                 patch.object(shell_jobs.os, "killpg") as kill:
+                result = shell_jobs.cancel(job.name)
+            self.assertEqual(result["state"], "completed")
+            self.assertEqual(result["exit_code"], 0)
+            kill.assert_not_called()
+
+    def test_cancel_does_not_signal_unverified_local_pid(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            (job / "child.pid").write_text("123")
+            with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 0})()), \
+                 patch.object(shell_jobs.os, "killpg") as kill:
+                result = shell_jobs.cancel(job.name)
+            self.assertEqual(result["state"], "cancelled")
+            self.assertFalse(result["local_worker_exit_verified"])
+            kill.assert_not_called()
+
+    def test_cancel_timeout_keeps_outcome_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("c" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            with patch.object(shell_jobs.subprocess, "run", side_effect=shell_jobs.subprocess.TimeoutExpired("ssh", 20)):
+                result = shell_jobs.cancel(job.name)
+            self.assertEqual(result["cancel_error"], "remote_state_unconfirmed")
+            self.assertFalse((job / "result.json").exists())
