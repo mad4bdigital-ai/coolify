@@ -1,89 +1,95 @@
-"""Offline regression tests for synchronous execution failure logging.
-
-Extract the real handler without initializing the MCP server or mounting
-credentials. Every process operation is mocked; no SSH connection is made.
-"""
+"""Offline tests of direct root-shell durable admission and reconnect semantics."""
 import ast
 import asyncio
 import logging
+import re
 import shlex
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
+
+import shell_jobs
 
 
 def load_handler():
     source = Path(__file__).resolve().parents[1] / "server.py"
     tree = ast.parse(source.read_text(), filename=str(source))
-    handler = next(node for node in tree.body
-                   if isinstance(node, ast.AsyncFunctionDef) and node.name == "exec_root_shell")
-    handler.decorator_list = []
-    namespace = {
-        "__name__": "registry_sync_test",
-        "asyncio": asyncio,
-        "logging": logging,
-        "shlex": shlex,
-        "available_keys": lambda: {"fixture": Path("/fixture/private-key")},
-        "HOST": "example.invalid",
-        "PORT": "22",
-        "KNOWN_HOSTS": "/fixture/known-hosts",
-        "MAX_OUTPUT": 8,
-    }
-    exec(compile(ast.Module(body=[handler], type_ignores=[]), str(source), "exec"), namespace)
+    nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+             and node.name in ("exec_root_shell", "_root_shell_argv")]
+    for node in nodes:
+        node.decorator_list = []
+    namespace = {"__name__": "registry_sync_test", "asyncio": asyncio, "logging": logging,
+                 "re": re, "shlex": shlex, "available_keys": lambda: {"fixture": Path("/fixture/private-key")},
+                 "HOST": "example.invalid", "PORT": "22", "KNOWN_HOSTS": "/fixture/known-hosts", "MAX_OUTPUT": 262144}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     return namespace["exec_root_shell"]
 
 
+ID = "a" * 32
+JOB = "b" * 32
+
+
+def report(admission="submitted", evidence=None):
+    return {"items": [{"job_id": JOB, "admission": {"state": admission}, "execution_evidence": evidence}]}
+
+
 class SyncDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_spawn_exception_is_logged_and_preserved(self):
+    async def test_new_direct_request_reuses_batch_and_existing_ssh(self):
         handler = load_handler()
-        original = OSError("private fixture detail")
-        with patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock,
-                          side_effect=original) as spawn:
-            with self.assertLogs("registry_sync_test", level="ERROR") as logs:
-                with self.assertRaises(OSError) as raised:
-                    await handler("private fixture command", "fixture")
-            self.assertIs(raised.exception, original)
-            self.assertEqual(spawn.await_count, 1)
-        message = " ".join(logs.output)
-        self.assertIn("stage=process_creation exception_type=OSError", message)
-        self.assertNotIn("private fixture", message)
-        self.assertNotIn("/fixture/private-key", message)
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value=report()) as start, patch.object(
+                shell_jobs, "direct_result", return_value={"state": "completed", "exit_code": 0, "stdout": "ok", "timed_out": False}):
+            result = await handler("printf ok", "fixture", 60, ID)
+        self.assertEqual(result["request_id"], ID)
+        self.assertEqual(result["job_id"], JOB)
+        self.assertEqual(result["stdout"], "ok")
+        self.assertTrue(start.call_args.args[1][0]["capture_prefix"])
+        self.assertIn("StrictHostKeyChecking=yes", start.call_args.args[1][0]["argv"])
+        self.assertEqual(start.call_args.kwargs["request_identity"]["contract"], "registry.direct-root-shell.v1")
 
-    async def test_collection_exception_is_logged_and_preserved(self):
+    async def test_reconnect_does_not_require_key_or_dispatch(self):
         handler = load_handler()
-        original = RuntimeError("private output")
-        process = Mock(communicate=AsyncMock(side_effect=original))
-        with patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock,
-                          return_value=process) as spawn:
-            with self.assertLogs("registry_sync_test", level="ERROR") as logs:
-                with self.assertRaises(RuntimeError) as raised:
-                    await handler("fixture", "fixture")
-            self.assertIs(raised.exception, original)
-            self.assertEqual(spawn.await_count, 1)
-        self.assertIn("stage=output_collection exception_type=RuntimeError", logs.output[0])
-        self.assertNotIn("private output", logs.output[0])
+        handler.__globals__["available_keys"] = lambda: self.fail("replay must not look up keys")
+        with patch.object(shell_jobs, "replay_batch", return_value=report()), patch.object(
+                shell_jobs, "start_batch") as start, patch.object(shell_jobs, "direct_result",
+                return_value={"state": "completed", "exit_code": 0}):
+            self.assertEqual((await handler("printf ok", "fixture", 60, ID))["job_id"], JOB)
+        start.assert_not_called()
 
-    async def test_timeout_cleanup_exception_is_logged_without_retry(self):
+    async def test_conflict_and_bad_id_never_dispatch(self):
         handler = load_handler()
-        original = ProcessLookupError("fixture detail")
-        process = Mock(communicate=AsyncMock(side_effect=asyncio.TimeoutError),
-                       kill=Mock(side_effect=original))
-        with patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock,
-                          return_value=process) as spawn:
-            with self.assertLogs("registry_sync_test", level="ERROR") as logs:
-                with self.assertRaises(ProcessLookupError) as raised:
-                    await handler("fixture", "fixture")
-            self.assertIs(raised.exception, original)
-            self.assertEqual(spawn.await_count, 1)
-        self.assertIn("stage=timeout_cleanup exception_type=ProcessLookupError", logs.output[0])
+        with patch.object(shell_jobs, "replay_batch", side_effect=ValueError("batch_id_conflict")), patch.object(
+                shell_jobs, "start_batch") as start:
+            self.assertEqual((await handler("fixture", "fixture", 60, ID))["error"], "batch_id_conflict")
+            self.assertEqual((await handler("fixture", "fixture", 60, "../bad"))["error"], "invalid_request_id")
+        start.assert_not_called()
 
-    async def test_success_contract_preserves_output_limit(self):
+    async def test_receipt_read_error_is_redacted_and_recoverable(self):
         handler = load_handler()
-        process = Mock(returncode=0, communicate=AsyncMock(return_value=(b"123456789", b"ok")))
-        with patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock,
-                          return_value=process):
+        with patch.object(shell_jobs, "replay_batch", return_value=report()), patch.object(
+                shell_jobs, "direct_result", side_effect=RuntimeError("private output")), patch.object(
+                shell_jobs, "start_batch") as start:
+            with self.assertLogs("registry_sync_test", level="ERROR") as logs:
+                result = await handler("private command", "fixture", 60, ID)
+        self.assertEqual(result, {"error": "execution_state_unconfirmed", "request_id": ID, "automatic_retry": False})
+        self.assertIn("stage=receipt_readback exception_type=RuntimeError", logs.output[0])
+        self.assertNotIn("private", logs.output[0])
+        start.assert_not_called()
+
+    async def test_archived_completion_does_not_fake_output_or_retry(self):
+        handler = load_handler()
+        with patch.object(shell_jobs, "replay_batch", return_value=report(evidence={"execution_state": "COMPLETED"})), patch.object(
+                shell_jobs, "direct_result", side_effect=FileNotFoundError), patch.object(shell_jobs, "start_batch") as start:
+            result = await handler("fixture", "fixture", 60, ID)
+        self.assertEqual(result["output_state"], "expired_or_unavailable")
+        self.assertNotIn("stdout", result)
+        start.assert_not_called()
+
+    async def test_generated_identity_is_returned(self):
+        handler = load_handler()
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value=report()) as start, patch.object(
+                shell_jobs, "direct_result", return_value={"state": "completed", "exit_code": 0}):
             result = await handler("fixture", "fixture")
-        self.assertEqual(result["exit_code"], 0)
-        self.assertEqual(result["stdout"], "12345678")
-        self.assertTrue(result["stdout_truncated"])
-        self.assertFalse(result["timed_out"])
+        self.assertRegex(result["request_id"], "^[0-9a-f]{32}$")
+        self.assertEqual(start.call_args.args[0], result["request_id"])

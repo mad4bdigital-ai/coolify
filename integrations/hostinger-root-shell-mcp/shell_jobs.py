@@ -33,6 +33,7 @@ def _resource_setting(name, default, minimum, maximum):
 
 MAX_LOG_BYTES = _resource_setting("SHELL_JOB_LOG_BYTES", 2 * 1024 * 1024, 65536, 64 * 1024 * 1024)
 MAX_BYTES = _resource_setting("SHELL_JOB_RESPONSE_BYTES", 262144, 4096, MAX_LOG_BYTES)
+DIRECT_PREFIX_BYTES = 256 * 1024
 MAX_JOBS = _resource_setting("SHELL_JOB_HISTORY_TARGET", 500, 1, 100000)
 MIN_FREE_BYTES = _resource_setting("SHELL_JOB_MIN_FREE_BYTES", 64 * 1024 * 1024, 1048576, 1024 ** 4)
 
@@ -381,25 +382,27 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
     _prune()
     reservation = None
     if inventory is not None and expected_payload_bytes is not None:
         # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
         # worker/log overhead. This is an estimate, not a payload limit.
         reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
+    if capture_prefix:
+        reservation = (reservation or 4 * MAX_LOG_BYTES) + 4 * DIRECT_PREFIX_BYTES
     capacity_options = {}
     if reservation is not None:
         capacity_options["new_job_reservation_bytes"] = reservation
@@ -423,6 +426,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         payload = {"argv": argv, "timeout": timeout}
         if private_home:
             payload["private_home"] = True
+        if capture_prefix:
+            payload["capture_prefix"] = True
     (directory / "input.json").write_text(json.dumps(payload))
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -433,6 +438,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             metadata["expected_payload_bytes"] = expected_payload_bytes
         if memory_reservation_bytes is not None:
             metadata["memory_reservation_bytes"] = memory_reservation_bytes
+    if capture_prefix:
+        metadata["job_kind"] = "direct_shell"
+        metadata["timeout_seconds"] = timeout
     if timing_context is not None:
         metadata["readback_timing_context"] = timing_context
         metadata["timeout_seconds"] = timeout
@@ -453,6 +461,49 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         return {"job_id": job_id, "state": "failed", "error": "worker_spawn_failed"}
     (directory / "worker.pid").write_text(str(worker.pid))
     return {"job_id": job_id, "state": "queued"}
+
+def direct_result(job_id):
+    """Project the legacy bounded output prefix from a durable direct receipt."""
+    directory = _path(job_id)
+    data = status(job_id, include_logs=False)
+    evidence = data["execution_evidence"]
+    state = data["state"]
+    result = {"state": state, "execution_evidence": evidence,
+              "exit_code": data.get("exit_code"),
+              "max_output_bytes": DIRECT_PREFIX_BYTES, "output_state": "pending"}
+    if state in ("queued", "running"):
+        return result
+    # GNU timeout's exit 124 is ambiguous: an ordinary command can exit 124.
+    # Only a local watchdog receipt establishes a timeout.
+    result["timed_out"] = (True if state == "timed_out" else
+                           None if state not in ("completed", "failed") or data.get("exit_code") in (None, 124, 255)
+                           else False)
+    if data.get("exit_code") == 124:
+        result["timeout_observation"] = "remote_timeout_or_command_exit_124"
+    if evidence.get("receipt_state") != "AVAILABLE":
+        result["exit_code"] = None
+    totals = data.get("direct_output_bytes")
+    if not isinstance(totals, dict):
+        return {**result, "output_state": "unavailable"}
+    try:
+        for name in ("stdout", "stderr"):
+            total = totals[name]
+            if type(total) is not int or total < 0:
+                raise ValueError("invalid_direct_output")
+            with (directory / (name + ".prefix")).open("rb") as handle:
+                raw = handle.read(DIRECT_PREFIX_BYTES + 1)
+            if len(raw) != min(total, DIRECT_PREFIX_BYTES):
+                raise ValueError("invalid_direct_output")
+            result[name] = raw.decode("utf-8", "replace")
+            result[name + "_truncated"] = total > DIRECT_PREFIX_BYTES
+    except (OSError, ValueError, KeyError):
+        for name in ("stdout", "stderr"):
+            result.pop(name, None)
+            result.pop(name + "_truncated", None)
+        return {**result, "output_state": "unavailable"}
+    result["output_state"] = "available"
+    return result
+
 
 def classify_job_outcome(data):
     """Describe observed process evidence, never infer mutation success or permission.
@@ -1080,6 +1131,9 @@ def run_worker(job_id):
                                 stderr=subprocess.PIPE, start_new_session=True)
         (directory / "child.pid").write_text(str(proc.pid))
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        capture_prefix = payload.get("capture_prefix") is True
+        prefixes = {name: bytearray() for name in buffers} if capture_prefix else {}
+        totals = {name: 0 for name in buffers}
         dirty = set(buffers)
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
@@ -1110,6 +1164,10 @@ def run_worker(job_id):
                         key.fileobj.close()
                         continue
                     tail = buffers[key.data]
+                    if capture_prefix:
+                        totals[key.data] += len(chunk)
+                        prefix = prefixes[key.data]
+                        prefix.extend(chunk[:max(0, DIRECT_PREFIX_BYTES - len(prefix))])
                     dirty.add(key.data)
                     tail.extend(chunk)
                     if len(tail) > MAX_LOG_BYTES:
@@ -1133,6 +1191,13 @@ def run_worker(job_id):
         })
         result = {"state": "timed_out" if timed_out else ("completed" if proc.returncode == 0 else "failed"),
                   "exit_code": proc.returncode}
+        if capture_prefix:
+            for name, prefix in prefixes.items():
+                path = directory / (name + ".prefix")
+                temporary = directory / (name + ".prefix.next")
+                temporary.write_bytes(prefix)
+                os.replace(temporary, path)
+            result["direct_output_bytes"] = totals
         _publish_result(directory, result)
     except Exception as exc:
         # A worker exception does not establish that its subprocess exited
@@ -1347,12 +1412,14 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
             continue
         if (not isinstance(job, dict)
                 or set(job) not in ({"argv", "timeout_seconds", "key_name"},
-                                    {"argv", "timeout_seconds", "key_name", "private_home"})
+                                    {"argv", "timeout_seconds", "key_name", "private_home"},
+                                    {"argv", "timeout_seconds", "key_name", "capture_prefix"})
                 or not isinstance(job["argv"], list) or not job["argv"]
                 or not all(isinstance(arg, str) and arg for arg in job["argv"])
                 or type(job["timeout_seconds"]) is not int
                 or not isinstance(job["key_name"], str)
-                or type(job.get("private_home", False)) is not bool):
+                or type(job.get("private_home", False)) is not bool
+                or type(job.get("capture_prefix", False)) is not bool):
             raise ValueError("invalid_prepared_job")
     if timing_contexts is not None and (not isinstance(timing_contexts, list) or len(timing_contexts) != len(jobs)):
         raise ValueError("invalid_timing_contexts")

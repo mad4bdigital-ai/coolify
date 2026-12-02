@@ -176,14 +176,16 @@ import asyncio
 import sys
 from pathlib import Path
 import server
-original = asyncio.create_subprocess_exec
-async def fixture(*argv, **kwargs):
-    if argv[0] == "ssh":
-        return await original(sys.executable, "-c",
-                              'import time; time.sleep(31); print("fixture_result")',
-                              **kwargs)
-    return await original(*argv, **kwargs)
-asyncio.create_subprocess_exec = fixture
+def fixture(command, key_path):
+    # An actual subprocess of the durable worker, not a mock receipt.
+    if command == "printf disconnect":
+        code = 'import time; time.sleep(3); print("disconnect_result")'
+    elif command == "printf large":
+        code = 'import sys; sys.stdout.write("A" * 262144 + "END"); sys.stderr.write("err")'
+    else:
+        code = 'import time; time.sleep(31); print("fixture_result")'
+    return [sys.executable, "-c", code, "fixture"]
+server._root_shell_argv = fixture
 server.available_keys = lambda: {"fixture": Path("/fixture/key")}
 server.server.settings.host = "127.0.0.1"
 server.server.settings.port = PORT_PLACEHOLDER
@@ -236,8 +238,43 @@ server.server.run(transport="streamable-http")
             value = result.get("structuredContent") or json.loads(result["content"][0]["text"])
             assert elapsed >= 30 and value["exit_code"] == 0 and value["timed_out"] is False, value
             assert value["stdout"] == "fixture_result\n", value
+            assert value["request_id"] and value["job_id"] and value["output_state"] == "available"
             print(f"http_header_deadline: headers_seconds={header_elapsed:.3f} "
                   f"result_seconds={elapsed:.3f} sse=true sdk_discovery=true remote_calls=0")
+            request_id = uuid.uuid4().hex
+            arguments = {"command": "printf disconnect", "key_name": "fixture",
+                         "timeout_seconds": 15, "request_id": request_id}
+            interrupted = {"jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                           "params": {"name": "exec_root_shell", "arguments": arguments}}
+            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                async with client.stream("POST", url, headers=headers, json=interrupted) as reply:
+                    assert reply.status_code == 200
+                    await asyncio.sleep(.3)
+                # No response body consumed. Connect again, resolve the
+                # original intent via the same batch ID, and replay exactly.
+                deadline = time.monotonic() + 8
+                async with streamablehttp_client(url) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        while True:
+                            batch = response(await session.call_tool("get_job_batch", {"batch_id": request_id}))
+                            if batch.get("summary", {}).get("all_reported_completed"):
+                                break
+                            assert time.monotonic() < deadline, batch
+                            await asyncio.sleep(.2)
+                        job_id = batch["items"][0]["job_id"]
+                        replay = response(await session.call_tool("exec_root_shell", arguments))
+                        assert replay["job_id"] == job_id and replay["stdout"] == "disconnect_result\n"
+                        conflict = response(await session.call_tool("exec_root_shell",
+                            {**arguments, "command": "printf changed"}))
+                        assert conflict["error"] == "batch_id_conflict"
+                        large = response(await session.call_tool("exec_root_shell",
+                            {"command": "printf large", "key_name": "fixture", "timeout_seconds": 15}))
+                        assert large["stdout"] == "A" * 262144 and large["stdout_truncated"]
+                        assert large["stderr"] == "err" and not large["stderr_truncated"]
+                        assert len(list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))) == 3
+            print("direct_shell_recovery: disconnected=true receipt_recovered=true "
+                  "replay_same_id=true conflict_rejected=true prefix_compatible=true remote_calls=0")
         finally:
             process.terminate()
             try:

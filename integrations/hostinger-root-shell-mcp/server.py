@@ -570,65 +570,83 @@ def list_ssh_keys() -> dict:
     return {"choices": list(available_keys()), "key_material_included": False}
 
 @server.tool()
-async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int = 60) -> dict:
-    """Execute a bash command as root on Hostinger VPS. No command allowlist.
+async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int = 60,
+                          request_id: str = "") -> dict:
+    """Execute a fresh root SSH command through the durable job engine and wait for its receipt.
 
-    Executes in a NEW bash shell for each call. Requires an authorized root SSH
-    key configured on the VPS. The caller is responsible for command effects.
-    HTTP streaming does not guarantee delivery after a client disconnect.
-    For recoverable long-running work use start_shell_batch with a stable
-    batch ID and poll get_job_batch/get_shell_job. Do not replay an unknown
-    outcome as a new command.
+    Commands can mutate production data. Use a unique 32-character lowercase
+    hexadecimal request_id chosen BEFORE submission for reliable reconnect
+    and exact replay. The request_id is also the batch_id for get_job_batch.
+    Omission generates a new identifier, not an idempotent retry. Never
+    replay an uncertain command with a new identifier. Direct calls retain
+    the existing 1–300 second execution budget and bounded output prefix.
     """
+    import uuid
+    import time
+    from shell_jobs import replay_batch, start_batch, direct_result
     if not command or not command.strip():
         return {"error": "command is empty"}
+    if "\x00" in command:
+        return {"error": "invalid_shell_command"}
     timeout = min(max(int(timeout_seconds), 1), 300)
-    keys = available_keys()
-    if key_name not in keys:
-        return {"selection_required": True, "choices": list(keys)}
-    remote = "bash -lc " + shlex.quote(command)
-    argv = [
-        "ssh", "-T", "-p", PORT,
-        "-o", "BatchMode=yes",
-        "-o", "IdentitiesOnly=yes",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
-        "-o", "ConnectTimeout=10",
-        "-i", str(keys[key_name]),
-        "root@" + HOST, remote,
-    ]
+    if request_id and not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return {"error": "invalid_request_id"}
+    request_id = request_id or uuid.uuid4().hex
+    identity = {"contract": "registry.direct-root-shell.v1", "command": command,
+                "key_name": key_name, "timeout_seconds": timeout}
     logger = logging.getLogger(__name__)
-    stage = "process_creation"
+    stage = "admission"
     try:
-        process = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stage = "output_collection"
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-            timed_out = False
-        except asyncio.TimeoutError:
-            stage = "timeout_cleanup"
-            process.kill()
-            stdout, stderr = await process.communicate()
-            timed_out = True
+        report = await asyncio.to_thread(replay_batch, request_id, identity, page_limit=1)
+        if report is None:
+            keys = available_keys()
+            if key_name not in keys:
+                return {"selection_required": True, "choices": list(keys)}
+            job = {"argv": _root_shell_argv(command, keys[key_name]),
+                   "timeout_seconds": timeout, "key_name": key_name, "capture_prefix": True}
+            report = await asyncio.to_thread(start_batch, request_id, [job],
+                                             request_identity=identity, page_limit=1)
+        item = report["items"][0]
+        job_id = item["job_id"]
+        base = {"request_id": request_id, "batch_id": request_id, "job_id": job_id,
+                "executed_as": "root", "target": HOST, "automatic_retry": False}
+        admission = item["admission"]
+        if admission["state"] == "rejected":
+            return {**base, "state": "rejected", "error": admission.get("error", "admission_rejected")}
+        stage = "receipt_readback"
+        deadline = time.monotonic() + timeout + 30
+        while True:
+            try:
+                result = await asyncio.to_thread(direct_result, job_id)
+            except FileNotFoundError:
+                # A known intent may still be in admission, or a completed
+                # record may have been pruned. Never dispatch a replacement.
+                report = await asyncio.to_thread(replay_batch, request_id, identity, page_limit=1)
+                member = report["items"][0]
+                evidence = member.get("execution_evidence") or {}
+                if evidence.get("execution_state") == "COMPLETED":
+                    return {**base, "state": "completed", "execution_evidence": evidence,
+                            "output_state": "expired_or_unavailable", "exit_code": 0,
+                            "timed_out": False, "max_output_bytes": MAX_OUTPUT}
+                if member["admission"]["state"] == "rejected":
+                    return {**base, "state": "rejected", "error": member["admission"].get("error")}
+                result = {"state": "admission_unconfirmed"}
+            if result["state"] not in ("queued", "running", "admission_unconfirmed"):
+                return {**base, **result}
+            if time.monotonic() >= deadline:
+                return {**base, **result, "wait_budget_exhausted": True,
+                        "execution_continues_or_unknown": True}
+            await asyncio.sleep(.25)
+    except ValueError as exc:
+        if str(exc) == "batch_id_conflict":
+            return {"error": "batch_id_conflict", "request_id": request_id}
+        logger.error("exec_root_shell failure stage=%s exception_type=%s", stage, type(exc).__name__)
+        return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
     except Exception as exc:
-        # Preserve the original failure and avoid logging command text, key
-        # paths, raw exception messages, or captured command output.
-        logger.error("exec_root_shell failure stage=%s exception_type=%s",
-                     stage, type(exc).__name__)
-        raise
-    return {
-        "exit_code": process.returncode,
-        "timed_out": timed_out,
-        "stdout": stdout[:MAX_OUTPUT].decode("utf-8", "replace"),
-        "stderr": stderr[:MAX_OUTPUT].decode("utf-8", "replace"),
-        "stdout_truncated": len(stdout) > MAX_OUTPUT,
-        "stderr_truncated": len(stderr) > MAX_OUTPUT,
-        "max_output_bytes": MAX_OUTPUT,
-        "executed_as": "root",
-        "target": HOST,
-    }
+        # Do not disclose command text, raw errors, credentials or paths.
+        logger.error("exec_root_shell failure stage=%s exception_type=%s", stage, type(exc).__name__)
+        return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
+
 
 if __name__ == "__main__":
     from shell_jobs import recover_active_jobs
