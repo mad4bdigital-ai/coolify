@@ -625,3 +625,43 @@ class DurableJobTests(unittest.TestCase):
                 self.assertFalse(outcome["process_exit_observed"])
                 self.assertFalse(outcome["effect_verified"])
                 self.assertFalse(outcome["automatic_retry"])
+
+    def test_execution_evidence_separates_receipt_and_effect(self):
+        cases = [
+            ({"state": "queued"}, False, [], "ACCEPTED", "PENDING"),
+            ({"state": "running"}, False, [], "RUNNING_REPORTED", "PENDING"),
+            ({"state": "completed", "exit_code": 0}, True, [], "COMPLETED", "AVAILABLE"),
+            ({"state": "completed", "exit_code": 0}, False, [], "UNKNOWN", "MISSING"),
+            ({"state": "failed", "exit_code": 255}, True, [], "UNKNOWN", "AVAILABLE"),
+            ({"state": "failed", "exit_code": 1}, True, [], "FAILED_REPORTED", "AVAILABLE"),
+            ({"state": "timed_out"}, True, [], "UNKNOWN", "AVAILABLE"),
+            ({"state": "running"}, True, ["RECEIPT_STATE_CONFLICT"], "UNKNOWN", "INVALID"),
+            ({"state": "recovery_required"}, True, ["FINAL_RECEIPT_UNREADABLE"], "UNKNOWN", "INVALID"),
+            ({"state": "completed", "exit_code": 0}, True, ["JOB_ID_MISMATCH"], "UNKNOWN", "AVAILABLE"),
+        ]
+        for data, present, issues, expected, receipt in cases:
+            with self.subTest(data=data, issues=issues):
+                evidence = shell_jobs.project_execution_evidence(data, present, issues)
+                self.assertEqual(evidence["execution_state"], expected)
+                self.assertEqual(evidence["receipt_state"], receipt)
+                self.assertEqual(evidence["client_connection_state"], "UNOBSERVED")
+                self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+                self.assertFalse(evidence["automatic_retry"])
+
+    def test_execution_evidence_is_read_only_and_additive(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            with patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.status(job.name)
+            remote.assert_not_called()
+            spawn.assert_not_called()
+            self.assertEqual(result["state"], "completed")
+            self.assertEqual(result["outcome"]["category"], "PROCESS_EXIT_SUCCESS")
+            self.assertEqual(result["execution_evidence"]["execution_state"], "COMPLETED")
+            self.assertEqual(result["execution_evidence"]["application_effect_state"], "UNKNOWN")
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
