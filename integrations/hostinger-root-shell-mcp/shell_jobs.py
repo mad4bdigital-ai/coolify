@@ -291,6 +291,42 @@ def classify_job_outcome(data):
     }
 
 
+def diagnose_job_records(directory, data, receipt_present):
+    """Report local evidence gaps without launching or changing any job."""
+    issues = []
+    state = data.get("state")
+    if state not in ("queued", "running", "completed", "failed", "timed_out",
+                     "cancelled", "interrupted", "recovery_required"):
+        issues.append("UNKNOWN_JOB_STATE")
+    if data.get("job_id", directory.name) != directory.name:
+        issues.append("JOB_ID_MISMATCH")
+    if not receipt_present and state not in ("queued", "running"):
+        issues.append("FINAL_RECEIPT_MISSING")
+    if receipt_present and state in ("queued", "running"):
+        issues.append("RECEIPT_STATE_CONFLICT")
+    if state == "completed" and (type(data.get("exit_code")) is not int
+                                or data["exit_code"] != 0):
+        issues.append("COMPLETION_EXIT_CODE_INVALID")
+    if (directory / "local-drain.json").exists() and not data.get("local_drain"):
+        issues.append("LOCAL_DRAIN_INVALID")
+    if state == "running" and not (directory / "worker.pid").is_file():
+        issues.append("WORKER_MARKER_MISSING")
+    if state in ("interrupted", "recovery_required"):
+        issues.append("EXECUTION_STATE_UNCONFIRMED")
+    if state == "cancelled" and data.get("remote_process_tree_verified") is not True:
+        issues.append("REMOTE_TREE_NOT_VERIFIED")
+    if receipt_present and data.get("local_worker_exit_verified") is False and not data.get("local_drain"):
+        issues.append("LOCAL_SETTLEMENT_PENDING")
+    return {
+        "contract": "registry.shell-job-diagnostics.v1",
+        "issues": issues,
+        "evidence_gap_count": len(issues),
+        "scope": "local_records_only",
+        "remote_effect_verified": False,
+        "mutation_performed": False,
+    }
+
+
 def status(job_id):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
@@ -326,6 +362,7 @@ def status(job_id):
             data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
     data["outcome"] = classify_job_outcome(data)
+    data["diagnostics"] = diagnose_job_records(directory, data, result.exists())
     return data
 
 def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
