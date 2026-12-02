@@ -1194,9 +1194,10 @@ async def get_root_containment_capabilities(key_name: str = "", request_id: str 
 
 @server.tool()
 async def get_root_docker_inventory(key_name: str = "", request_id: str = "") -> dict:
-    """Observe local Docker container identities and mount summaries over existing root SSH.
+    """Compare two local Docker identity/mount projections over existing root SSH.
 
-    No mutation, dependency-absence guarantee, or alternate Docker endpoint.
+    Only matching complete projections are returned. This is optimistic
+    consistency, not a transaction, mutation or dependency-absence proof.
     A fresh observation requires a fresh durable request ID.
     """
     from remote_resources import observe_root_docker_inventory

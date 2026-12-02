@@ -171,7 +171,7 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
             elif isinstance(node, ast.ImportFrom):
                 imports.add((node.module or "").split(".")[0])
         self.assertTrue(imports <= {"asyncio", "hashlib", "ipaddress", "math", "os",
-                                   "shlex", "re", "time", "ssh_binding", "providers"}, imports)
+                                   "shlex", "re", "time", "json", "ssh_binding", "providers"}, imports)
 
     async def test_invalid_scope_never_connects(self):
         with patch.object(site_adapter, "scope_for", side_effect=ValueError("denied")), patch.object(
@@ -296,7 +296,8 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
         import json
         return {"state": "completed", "exit_code": 0, "output_state": "available",
                 "stdout_truncated": False, "execution_evidence": {"execution_state": "COMPLETED"},
-                "stdout": json.dumps(rows)}
+                "stdout": json.dumps({"contract": "registry.docker-projection-pair.v1",
+                                      "first": rows, "second": rows})}
 
     async def test_single_native_request_and_stable_fingerprint(self):
         mount = {"Type": "bind", "Source": "/fixture/tree", "Destination": "/app"}
@@ -309,7 +310,8 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["state"], "OBSERVED")
         self.assertEqual(first["container_count"], 2)
         self.assertEqual(first["containers"][0]["mounts"][0]["source"], "/fixture/tree")
-        self.assertFalse(first["snapshot_consistent"])
+        self.assertTrue(first["snapshot_consistent"])
+        self.assertEqual(first["snapshot_scope"], "optimistic_container_mount_projection")
         self.assertFalse(first["dependency_absence_verified"])
         self.assertFalse(first["mutation_performed"])
         second = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt(rows[::-1])))
@@ -321,6 +323,22 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["state"], "OBSERVED")
         self.assertNotEqual(first["observation_sha256"], second["observation_sha256"])
         self.assertFalse(second["dependency_absence_verified"])
+
+    async def test_changed_pair_is_never_returned_as_empty_or_stable(self):
+        import json
+        for first, second in (([self.row()], []), ([], [self.row()]),
+                              ([self.row()], [dict(self.row(), State="exited")])):
+            receipt = self.receipt([])
+            receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+                                            "first": first, "second": second})
+            execute = AsyncMock(return_value=receipt)
+            observed = await rr.observe_root_docker_inventory(execute, "fixture", "a"*32)
+            self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+            self.assertEqual(observed["containers"], [])
+            self.assertFalse(observed["snapshot_consistent"])
+            self.assertFalse(observed["dependency_absence_verified"])
+            self.assertNotIn("observation_sha256", observed)
+            execute.assert_awaited_once()
 
     async def test_invalid_and_duplicate_rows_fail_closed(self):
         for rows in ([self.row(), self.row()], [{"Id": "short"}],

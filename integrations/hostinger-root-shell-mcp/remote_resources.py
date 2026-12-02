@@ -245,12 +245,29 @@ async def prove_root_systemd_readiness(execute, key_name, request_id):
 # Native Docker list includes mount summaries in a single Engine response.
 # Explicit local Unix socket avoids accidentally observing a different daemon
 # via a CLI context or DOCKER_HOST. This command performs no mutation.
-_DOCKER_INVENTORY_COMMAND = (
-    "curl --silent --show-error --fail --max-time 20 "
-    "--unix-socket /var/run/docker.sock "
-    "'http://localhost/containers/json?all=true'"
-)
+_DOCKER_INVENTORY_COMMAND = "python3 -c " + shlex.quote("""
+import json
+import subprocess
 
+def observe():
+    raw = subprocess.check_output([
+        "curl", "--silent", "--show-error", "--fail", "--max-time", "12",
+        "--unix-socket", "/var/run/docker.sock",
+        "http://localhost/containers/json?all=true"])
+    rows = json.loads(raw)
+    if not isinstance(rows, list):
+        raise ValueError("invalid_docker_inventory")
+    # Preserve all identities, states and mount summaries. Discard unrelated
+    # daemon metadata before it enters bounded durable job output.
+    return [{"Id": row["Id"], "State": row["State"],
+             "Mounts": [{key: mount[key] for key in ("Type", "Source", "Destination")}
+                        for mount in row["Mounts"]]} for row in rows]
+
+first = observe()
+second = observe()
+print(json.dumps({"contract": "registry.docker-projection-pair.v1",
+                  "first": first, "second": second}, separators=(",", ":")))
+""")
 
 def parse_docker_inventory(raw):
     import json
@@ -287,6 +304,7 @@ async def observe_root_docker_inventory(execute, key_name="", request_id=""):
     import json
     base = {"contract": "registry.docker-inventory.v1", "state": "UNAVAILABLE",
             "containers": [], "snapshot_consistent": False,
+            "snapshot_scope": "optimistic_container_mount_projection",
             "dependency_absence_verified": False, "mutation_performed": False,
             "automatic_retry": False}
     try:
@@ -302,9 +320,16 @@ async def observe_root_docker_inventory(execute, key_name="", request_id=""):
             or (result.get("execution_evidence") or {}).get("execution_state") != "COMPLETED"):
         return {**base, "reason": "probe_execution_unconfirmed"}
     try:
-        containers = parse_docker_inventory(result.get("stdout"))
+        pair = json.loads(result.get("stdout"))
+        if (not isinstance(pair, dict) or pair.get("contract") != "registry.docker-projection-pair.v1"
+                or not isinstance(pair.get("first"), list) or not isinstance(pair.get("second"), list)):
+            raise ValueError("invalid_docker_projection_pair")
+        first = parse_docker_inventory(json.dumps(pair["first"]))
+        containers = parse_docker_inventory(json.dumps(pair["second"]))
     except (ValueError, TypeError):
         return {**base, "reason": "invalid_docker_inventory"}
+    if first != containers:
+        return {**base, "state": "SNAPSHOT_UNSTABLE", "reason": "docker_projection_changed"}
     digest = hashlib.sha256(json.dumps(containers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {**base, "state": "OBSERVED", "containers": containers,
+    return {**base, "state": "OBSERVED", "snapshot_consistent": True, "containers": containers,
             "container_count": len(containers), "observation_sha256": digest}
