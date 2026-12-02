@@ -261,3 +261,27 @@ UNOBSERVED relative to the current on-disk module. DIFFERENT is expected
 across upgrades; this comparison is diagnostic only. Older records remain
 readable. It neither proves the loaded code or container image identity nor
 attests a deployment or modifies any existing authorization policy.
+
+### Evidence integrity and diagnostic coverage
+
+The failure_observation field describes observed conditions, not a proven root
+cause. In particular, SSH_EXIT_AMBIGUOUS does not distinguish a transport fault
+from a remote exit status. RECORD_INTEGRITY takes precedence over an apparent
+successful exit when job identities conflict. Missing or invalid receipts and
+identity conflicts produce UNKNOWN_EXECUTION_STATE in the legacy outcome as
+well as an unknown execution state in the evidence projection. Diagnostic issue
+counts are deduplicated.
+
+Storage accounting retains reservations when status or receipt identity
+conflicts, malformed records, or invalid completion evidence prevent reliable
+local settlement. History pruning retains contradictory records and explicitly
+unsettled completed receipts. The history target is therefore soft. Idle log
+polling does not replace unchanged files; final local drain evidence is still
+recorded after output publication.
+
+The offline test suite covers these local behaviors using temporary directories
+and controlled process fixtures. It does not certify live MCP disconnect or
+container restart behavior, deployed image identity, remote process-tree
+termination, distributed write conflict detection, or application effects.
+No adaptive dispatch, automatic replay, new channel authorization, or live
+deployment is supplied by this diagnostic extension.
