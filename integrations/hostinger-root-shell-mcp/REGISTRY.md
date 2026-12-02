@@ -154,6 +154,15 @@ private job volume against the configured reserve plus four retained stream
 buffers (stdout, stderr and their temporary replacements). Insufficient
 storage returns a structured rejection before worker creation.
 The history target is not a hard quota: uncertain or incomplete receipts
-are retained. This preflight is a point-in-time measurement, not a reservation
-or a concurrency scheduler. Monitor the volume independently.
-No additional execution permissions are granted by these settings.
+are retained. Admission is serialized with a Linux advisory lock on the
+shared job directory. Each admitted job records its storage budget before
+starting the worker. New admissions conservatively include outstanding
+budgets for incomplete and unresolved receipts, including older jobs without
+a recorded budget. A settled process receipt releases its estimated budget;
+this does not establish successful application-level readback.
+
+These are accounting reservations, not physical filesystem allocations.
+Other processes or volumes sharing the same filesystem can still consume
+space. Unresolved jobs may hold budgets until their state is reconciled.
+Monitor the volume independently. No additional execution permissions
+are granted by these settings.
