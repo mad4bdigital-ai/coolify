@@ -4,6 +4,9 @@ set -euo pipefail
 image="${1:-registry-ci-smoke}"
 work=$(mktemp -d)
 name="registry-replacement-fixture-$(basename "$work" | tr -cd 'a-zA-Z0-9')"
+# Match the CI runner owner of the private bind-mounted fixture directory.
+# This isolated test does not require root; production ownership is unchanged.
+fixture_user="$(id -u):$(id -g)"
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || :
   rm -rf -- "$work"
@@ -68,7 +71,7 @@ elif sys.argv[1] == "recover":
     assert Path("/fixture/starts").read_text() == "1"
     print("container_replacement: orphan_preserved=true receipt_fixture_reconciled=true execution_count=1 remote_calls=0")
 PY
-docker run -d --name "$name" --network none -v "$work:/fixture" \
+docker run -d --name "$name" --user "$fixture_user" --network none -v "$work:/fixture" \
   -e SHELL_JOB_DIRECTORY=/fixture/jobs -e PYTHONPATH=/app \
   --entrypoint python "$image" /fixture/fixture.py start >/dev/null
 for i in $(seq 1 100); do
@@ -78,6 +81,6 @@ done
 test -f "$work/ready"
 docker kill "$name" >/dev/null
 docker rm "$name" >/dev/null
-docker run --rm --network none -v "$work:/fixture" \
+docker run --rm --user "$fixture_user" --network none -v "$work:/fixture" \
   -e SHELL_JOB_DIRECTORY=/fixture/jobs -e PYTHONPATH=/app \
   --entrypoint python "$image" /fixture/fixture.py recover
