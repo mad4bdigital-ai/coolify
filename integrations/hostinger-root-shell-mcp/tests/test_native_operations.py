@@ -83,3 +83,63 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(jobs.recover_active_jobs()["uncertain"], 1)
                 run.assert_not_called()
             self.assertEqual(jobs.status(jid, include_logs=False)["execution_evidence"]["execution_state"], "UNKNOWN")
+
+
+    def row_request(self):
+        return {"operation": "row_reconciliation", "target_id": "fixture", "scope_id": "fixture:site",
+                "table": "wp_posts", "key": {"ID": "7"}, "action": "update",
+                "expected": "1" * 64, "values": {"post_title": "private-value"}, "expected_row_digest": DIGEST}
+
+    def row_result(self, request, operation, digest=DIGEST):
+        return {"state": "VERIFIED", "target": request["target_id"], "scope": request["scope_id"],
+                "table": "wp_posts", "operation": operation, "row_digest": digest}
+
+    async def test_row_cas_uses_independent_readback_and_binds_intent(self):
+        request = self.row_request()
+        with patch.object(native, "reconcile_row", new=AsyncMock(side_effect=[
+                self.row_result(request, "update"), self.row_result(request, "inspect")])) as transport:
+            receipt = await native.execute(request)
+        self.assertTrue(native.verified_receipt(request, receipt))
+        self.assertEqual(transport.await_count, 2)
+        self.assertEqual(transport.await_args_list[1].args[-3:], ("inspect", "", {}))
+        self.assertNotIn("private-value", json.dumps(receipt))
+        self.assertFalse(native.verified_receipt({**request, "values": {"post_title": "different"}}, receipt))
+
+    async def test_mismatch_or_unknown_never_replays(self):
+        request = self.row_request()
+        for responses in ([{"state": "OUTCOME_UNKNOWN"}], [
+                self.row_result(request, "update"), self.row_result(request, "inspect", "0" * 64)]):
+            with patch.object(native, "reconcile_row", new=AsyncMock(side_effect=responses)) as transport:
+                receipt = await native.execute(request)
+            self.assertFalse(native.verified_receipt(request, receipt))
+            self.assertEqual(transport.await_count, len(responses))
+
+    async def test_sql_requires_all_explicit_predicates(self):
+        request = {"operation": "sql_execute", "target_id": "fixture", "scope_id": "fixture:site",
+                   "filename": "fixture.sql", "expected_sha256": DIGEST,
+                   "acceptance": [{"table": "wp_posts", "key": {"ID": "7"}, "row_digest": DIGEST},
+                                  {"table": "wp_posts", "key": {"ID": "8"}, "row_digest": DIGEST}]}
+        result = {"contract": "mad4b.registry-sql-artifact.v1", "state": "EXECUTED_REQUIRES_READBACK",
+                  "scope": request["scope_id"], "operation": request["operation"], "sha256": DIGEST}
+        with patch.object(native, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
+                native, "reconcile_row", new=AsyncMock(side_effect=[
+                    self.row_result(request, "inspect"), self.row_result(request, "inspect", "0" * 64)])):
+            receipt = await native.execute(request)
+        self.assertEqual(run.await_count, 1)
+        self.assertEqual(receipt["verified_predicates"], 1)
+        self.assertFalse(native.verified_receipt(request, receipt))
+        with patch.object(native, "execute_sql_artifact", new=AsyncMock(return_value=result)), patch.object(
+                native, "reconcile_row", new=AsyncMock(return_value=self.row_result(request, "inspect"))):
+            self.assertTrue(native.verified_receipt(request, await native.execute(request)))
+        with self.assertRaisesRegex(ValueError, "sql_requires_independent_acceptance"):
+            native.validate({**request, "acceptance": []})
+
+    async def test_native_status_does_not_expose_row_values(self):
+        request = self.row_request()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(jobs, "ROOT", Path(tmp)):
+            jid = "c" * 32
+            directory = Path(tmp) / jid
+            directory.mkdir()
+            (directory / "status.json").write_text(json.dumps({"job_id": jid, "state": "queued",
+                "job_kind": "native", "native_request": request}))
+            self.assertNotIn("private-value", json.dumps(jobs.status(jid, include_logs=False)))

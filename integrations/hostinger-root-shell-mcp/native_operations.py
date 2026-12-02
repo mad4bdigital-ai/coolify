@@ -4,16 +4,18 @@ Registered adapters reuse existing transport and authorization boundaries.
 No client-selected callable, arbitrary path, or credential is accepted.
 """
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
 from chunk_transport import assemble
-from remote_transport import transfer_verified_local_artifact
+from remote_transport import transfer_verified_local_artifact, reconcile_row
+from sql_artifact_transport import execute_sql_artifact
 
 CONTRACT = "registry.native-artifact-receipt.v1"
 
 
-def catalog():
+def _artifact_catalog():
     return {"artifact_delivery": {
         "operation": "artifact_delivery", "provider": "registry",
         "parameters": ["target_id", "scope_id", "artifact_sha256", "chunk_count", "filename"],
@@ -21,10 +23,10 @@ def catalog():
         "effect": "scoped_file_delivery", "automatic_retry": False}}
 
 
-def validate(request):
+def _validate_artifact(request):
     if not isinstance(request, dict) or request.get("operation") != "artifact_delivery":
         raise ValueError("native_operation_not_registered")
-    if set(request) != {"operation", *catalog()["artifact_delivery"]["parameters"]}:
+    if set(request) != {"operation", *_artifact_catalog()["artifact_delivery"]["parameters"]}:
         raise ValueError("invalid_native_arguments")
     for key in ("target_id", "scope_id"):
         if type(request[key]) is not str or not request[key]:
@@ -65,7 +67,7 @@ async def deliver_artifact(target_id: str, scope_id: str,
         return {"state": "DENIED", "reason": str(exc)[:120]}
 
 
-def verified_receipt(request, receipt):
+def _verify_artifact(request, receipt):
     try:
         validate(request)
         return (isinstance(receipt, dict) and receipt.get("contract") == CONTRACT
@@ -77,7 +79,7 @@ def verified_receipt(request, receipt):
         return False
 
 
-async def execute(request):
+async def _execute_artifact(request):
     validate(request)
     result = await deliver_artifact(**{k: v for k, v in request.items() if k != "operation"})
     accepted = (isinstance(result, dict) and result.get("contract") == "mad4b.registry-streamed-file-transfer.v1"
@@ -87,3 +89,178 @@ async def execute(request):
             "expected_sha256": request["artifact_sha256"],
             "observed_sha256": request["artifact_sha256"] if accepted else None,
             "state": "VERIFIED" if accepted else "UNCONFIRMED", "automatic_retry": False}
+
+
+NATIVE_CONTRACT = "registry.native-operation-receipt.v2"
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _is_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _identifier(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value) is not None
+
+
+def _row_predicate(item):
+    if (not isinstance(item, dict) or set(item) != {"table", "key", "row_digest"}
+            or not _identifier(item["table"]) or not isinstance(item["key"], dict)
+            or not item["key"] or len(item["key"]) > 16
+            or not all(_identifier(k) and isinstance(v, str) for k, v in item["key"].items())
+            or len({k.lower() for k in item["key"]}) != len(item["key"])
+            or not (item["row_digest"] == "absent" or _is_digest(item["row_digest"]))):
+        raise ValueError("invalid_row_acceptance")
+
+
+def _validate_row(request):
+    _row_predicate({"table": request["table"], "key": request["key"], "row_digest": request["expected_row_digest"]})
+    action, expected, values = request["action"], request["expected"], request["values"]
+    if (action not in ("insert", "insert_missing", "update", "delete")
+            or not isinstance(values, dict) or len(values) > 256
+            or not all(_identifier(k) and (v is None or isinstance(v, str)) for k, v in values.items())
+            or len({k.lower() for k in (*request["key"], *values)}) != len(request["key"]) + len(values)
+            or (action in ("insert", "insert_missing") and expected != "absent")
+            or (action in ("update", "delete") and not _is_digest(expected))
+            or (action == "update" and not values)
+            or (action == "delete" and (values or request["expected_row_digest"] != "absent"))
+            or (action != "delete" and not _is_digest(request["expected_row_digest"]))):
+        raise ValueError("invalid_row_mutation")
+    if len(json.dumps(request).encode()) > 1024 * 1024:
+        raise ValueError("native_row_payload_too_large")
+
+
+def _validate_sql(request):
+    if (not isinstance(request["filename"], str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.sql(?:\.gz)?", request["filename"])
+            or not _is_digest(request["expected_sha256"])):
+        raise ValueError("invalid_sql_artifact_request")
+    predicates = request["acceptance"]
+    if not isinstance(predicates, list) or not predicates:
+        raise ValueError("sql_requires_independent_acceptance")
+    seen = set()
+    for item in predicates:
+        _row_predicate(item)
+        identity = _digest([item["table"], item["key"]])
+        if identity in seen:
+            raise ValueError("duplicate_row_acceptance")
+        seen.add(identity)
+
+
+def _predicates(request):
+    if request["operation"] == "row_reconciliation":
+        return [{"table": request["table"], "key": request["key"],
+                 "row_digest": request["expected_row_digest"]}]
+    return request["acceptance"]
+
+
+async def _readback(request, predicate):
+    result = await reconcile_row(request["target_id"], request["scope_id"],
+                                 predicate["table"], predicate["key"], "inspect", "", {})
+    return (isinstance(result, dict) and result.get("state") == "VERIFIED"
+            and result.get("target") == request["target_id"]
+            and result.get("scope") == request["scope_id"]
+            and result.get("table") == predicate["table"]
+            and result.get("operation") == "inspect"
+            and result.get("row_digest") == predicate["row_digest"])
+
+
+async def _execute_row(request):
+    result = await reconcile_row(request["target_id"], request["scope_id"], request["table"],
+                                 request["key"], request["action"], request["expected"], request["values"])
+    return (isinstance(result, dict) and result.get("target") == request["target_id"]
+            and result.get("scope") == request["scope_id"] and result.get("table") == request["table"]
+            and result.get("operation") == request["action"]
+            and (result.get("state") == "VERIFIED"
+                 or (request["action"] == "insert_missing" and result.get("state") in ("INSERTED", "ALREADY_PRESENT"))))
+
+
+async def _execute_sql(request):
+    result = await execute_sql_artifact(request["target_id"], request["scope_id"], request["operation"],
+                                        request["filename"], request["expected_sha256"])
+    return (isinstance(result, dict) and result.get("contract") == "mad4b.registry-sql-artifact.v1"
+            and result.get("state") == "EXECUTED_REQUIRES_READBACK"
+            and result.get("scope") == request["scope_id"]
+            and result.get("operation") == request["operation"]
+            and result.get("sha256") == request["expected_sha256"])
+
+
+# Trusted server-side registration. Clients select a registered name and
+# parameters only; no module, callable, SQL text or additional authority.
+_ADAPTERS = {
+    "artifact_delivery": {
+        "spec": _artifact_catalog()["artifact_delivery"], "validate": _validate_artifact,
+        "execute": _execute_artifact, "verify": _verify_artifact},
+    "row_reconciliation": {
+        "spec": {"operation": "row_reconciliation", "provider": "registry",
+                 "parameters": ["target_id", "scope_id", "table", "key", "action", "expected", "values", "expected_row_digest"],
+                 "acceptance": "independent_exact_row_digest", "effect": "enrolled_row_cas", "automatic_retry": False},
+        "validate": _validate_row, "execute": _execute_row},
+}
+for _operation in ("database_import", "sql_execute"):
+    _ADAPTERS[_operation] = {
+        "spec": {"operation": _operation, "provider": "registry",
+                 "parameters": ["target_id", "scope_id", "filename", "expected_sha256", "acceptance"],
+                 "acceptance": "all_declared_independent_row_digests", "effect": "enrolled_sql_artifact",
+                 "automatic_retry": False},
+        "validate": _validate_sql, "execute": _execute_sql}
+
+
+def catalog():
+    return {name: dict(adapter["spec"]) for name, adapter in _ADAPTERS.items()}
+
+
+def validate(request):
+    if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
+        raise ValueError("native_operation_not_registered")
+    adapter = _ADAPTERS.get(request["operation"])
+    if adapter is None:
+        raise ValueError("native_operation_not_registered")
+    if set(request) != {"operation", *adapter["spec"]["parameters"]}:
+        raise ValueError("invalid_native_arguments")
+    if any(not isinstance(request[k], str) or not request[k] for k in ("target_id", "scope_id")):
+        raise ValueError("invalid_native_scope")
+    adapter["validate"](request)
+    return request
+
+
+def verified_receipt(request, receipt):
+    try:
+        validate(request)
+        adapter = _ADAPTERS[request["operation"]]
+        if "verify" in adapter:
+            return adapter["verify"](request, receipt)
+        predicates = _predicates(request)
+        return (isinstance(receipt, dict) and receipt.get("contract") == NATIVE_CONTRACT
+                and receipt.get("state") == "VERIFIED"
+                and receipt.get("operation") == request["operation"]
+                and receipt.get("intent_sha256") == _digest(request)
+                and receipt.get("acceptance_sha256") == _digest(predicates)
+                and type(receipt.get("verified_predicates")) is int
+                and receipt["verified_predicates"] == len(predicates)
+                and receipt.get("execution_reported") is True
+                and receipt.get("automatic_retry") is False)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+async def execute(request):
+    validate(request)
+    adapter = _ADAPTERS[request["operation"]]
+    if "verify" in adapter:
+        return await adapter["execute"](request)
+    predicates = _predicates(request)
+    dispatched = await adapter["execute"](request)
+    matched = 0
+    if dispatched:
+        for predicate in predicates:
+            if await _readback(request, predicate):
+                matched += 1
+    return {"contract": NATIVE_CONTRACT, "operation": request["operation"],
+            "intent_sha256": _digest(request), "acceptance_sha256": _digest(predicates),
+            "execution_reported": dispatched, "verified_predicates": matched,
+            "state": "VERIFIED" if dispatched and matched == len(predicates) else "UNCONFIRMED",
+            "automatic_retry": False}

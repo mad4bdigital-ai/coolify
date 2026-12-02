@@ -901,6 +901,9 @@ def status(job_id, *, include_logs=True):
     data["outcome"] = classify_job_outcome(outcome_data)
     data["worker_source_comparison"] = _source_observation_state(
         data.get("worker_source_observation"), _worker_source_observation())
+    # Native input may contain row values and business keys. Only expose the
+    # projected receipt, never the privately stored executable request.
+    data.pop("native_request", None)
     return data
 
 def _validate_inventory_request(request):

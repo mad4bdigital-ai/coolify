@@ -39,7 +39,8 @@ async def smoke():
                 assert required <= tools.keys(), required - tools.keys()
                 adapters = response(await session.call_tool("get_adaptive_workflow_operation_catalog", {}))
                 assert adapters["native_adapters"][0]["operation"] == "artifact_delivery"
-                assert adapters["native_adapters"][0]["workflow_dispatch_supported"] is True
+                assert all(adapter["workflow_dispatch_supported"] for adapter in adapters["native_adapters"])
+                assert {"artifact_delivery", "row_reconciliation", "database_import", "sql_execute"} <= {adapter["operation"] for adapter in adapters["native_adapters"]}
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}
                 assert {"query_inventory", "listing_inventory", "filter_inventory",
