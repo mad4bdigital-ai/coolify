@@ -31,6 +31,9 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["key_name"], "test-key")
             self.assertIn("created_at", result)
             self.assertIn("started_at", result)
+            self.assertTrue(result["local_drain"]["local_streams_drained"])
+            self.assertEqual(result["local_drain"]["local_process_exit_code"], 0)
+            self.assertFalse(result["local_drain"]["remote_process_tree_verified"])
 
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
@@ -382,3 +385,41 @@ class DurableJobTests(unittest.TestCase):
                 result = shell_jobs.cancel(job.name)
             self.assertEqual(result["cancel_error"], "remote_state_unconfirmed")
             self.assertFalse((job / "result.json").exists())
+
+    def test_local_drain_releases_storage_without_replacing_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("e" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            receipt = {"state": "cancelled", "local_worker_exit_verified": False,
+                       "remote_cancel_confirmed": True, "remote_process_tree_verified": False}
+            (job / "result.json").write_text(json.dumps(receipt))
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+            evidence = {"contract": "registry.shell-job-local-drain.v1", "job_id": job.name,
+                        "local_streams_drained": True, "local_process_exit_code": 143,
+                        "remote_process_tree_verified": False}
+            (job / "local-drain.json").write_text(json.dumps(evidence))
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 0)
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["state"], "cancelled")
+            self.assertFalse(result["local_worker_exit_verified"])
+            self.assertFalse(result["outcome"]["effect_verified"])
+            self.assertTrue(result["outcome"]["independent_readback_required"])
+            self.assertEqual(result["local_drain"], evidence)
+            self.assertEqual(json.loads((job / "result.json").read_text()), receipt)
+
+    def test_invalid_local_drain_cannot_release_pending_budget(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("f" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            valid = {"contract": "registry.shell-job-local-drain.v1", "job_id": job.name,
+                     "local_streams_drained": True, "local_process_exit_code": 0,
+                     "remote_process_tree_verified": False}
+            for changes in ({"job_id": "wrong"}, {"local_streams_drained": False},
+                            {"local_process_exit_code": True}, {"remote_process_tree_verified": True},
+                            {"contract": "unknown"}):
+                with self.subTest(changes=changes):
+                    (job / "local-drain.json").write_text(json.dumps({**valid, **changes}))
+                    self.assertIsNone(shell_jobs._local_drain_evidence(job))
+                    self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
