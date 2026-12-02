@@ -472,6 +472,83 @@ class DurableJobTests(unittest.TestCase):
                 self.assertFalse(evidence["remote_process_tree_verified"])
                 self.assertFalse(evidence["effect_verified"])
 
+    def test_remote_cancel_rejects_invalid_pid_and_wrong_group(self):
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            base = home / ".mad4b-shell-jobs"
+            base.mkdir(mode=0o700)
+            job = base / ("a" * 32)
+            job.mkdir(mode=0o700)
+            marker = job / "process"
+            command = shell_jobs._remote_cancel(["ssh", "fixture", "ignored"], job.name, private_home=True)[-1]
+            for pid in ("0", "1", "-1", "000"):
+                marker.write_text(pid + " 123\n")
+                marker.chmod(0o600)
+                run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                     capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 5, run.stderr)
+            pid = os.getpid()
+            start = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            marker.write_text(f"{pid} {start}\n")
+            # Explicitly avoid running the cancellation against the test
+            # process if it happens to be a session leader.
+            if os.getsid(0) != pid or os.getpgrp() != pid:
+                run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                     capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 9, run.stderr)
+            marker.chmod(0o644)
+            run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                 capture_output=True, timeout=5)
+            self.assertEqual(run.returncode, 7, run.stderr)
+
+    def test_real_private_process_group_cancellation_observes_scope(self):
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / ".mad4b-shell-jobs"
+            base.mkdir(mode=0o700)
+            job = base / ("b" * 32)
+            job.mkdir(mode=0o700)
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     start_new_session=True)
+            try:
+                start = Path(f"/proc/{child.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+                marker = job / "process"
+                marker.write_text(f"{child.pid} {start}\n")
+                marker.chmod(0o600)
+                command = shell_jobs._remote_cancel(["ssh", "fixture", "ignored"], job.name, private_home=True)[-1]
+                # Reap concurrently so the group observation is not a zombie.
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(child.wait, 10)
+                    run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                         capture_output=True, timeout=8)
+                    self.assertNotEqual(future.result(), 0)
+                self.assertEqual(run.returncode, 10, run.stderr)
+                self.assertFalse(shell_jobs._remote_cancel_evidence(10)["remote_process_tree_verified"])
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_cancel_observation_survives_racing_completion_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "fixture", "ignored"]}))
+            def finish(*args, **kwargs):
+                shell_jobs._publish_result(job, {"state": "failed", "exit_code": 143})
+                return type("R", (), {"returncode": 10})()
+            with patch.object(shell_jobs.subprocess, "run", side_effect=finish):
+                result = shell_jobs.cancel(job.name)
+            self.assertEqual(result["state"], "failed")
+            self.assertEqual(result["latest_remote_cancel_observation"]["observation"],
+                             "PROCESS_GROUP_NOT_OBSERVED_AFTER_SIGNAL")
+            self.assertFalse(result["latest_remote_cancel_observation"]["remote_process_tree_verified"])
+
     def test_recovery_signal_delivery_is_not_tree_termination(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a" * 32)

@@ -355,7 +355,8 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
             "set -eu; umask 077; " + _private_marker_setup(create=True)
             + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
             + "setsid timeout -k 5 " + str(timeout) + " bash -c " + shlex.quote(command) + " & "
-            + "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+            + "pid=$!; if IFS= read -r line < /proc/$pid/stat 2>/dev/null; then "
+            + 'read -ra fields <<< "\u0024{line##*) }"; start="\u0024{fields[19]:-}"; '
             + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; fi; wait \"$pid\""
         )
         return "bash -c " + shlex.quote(script)
@@ -365,7 +366,8 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
         "chmod 700 /tmp/mad4b-shell-jobs; "
         "mkdir -m 700 " + shlex.quote(root) + "; "
         "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
-        "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+        "pid=$!; if IFS= read -r line < /proc/$pid/stat 2>/dev/null; then "
+        'read -ra fields <<< "\u0024{line##*) }"; start="\u0024{fields[19]:-}"; '
         "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; fi; "
         "wait \"$pid\""
     )
@@ -373,25 +375,44 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
 
 
 def _remote_cancel(argv, job_id, *, private_home=False):
+    _path(job_id)
     if private_home:
-        _path(job_id)
-        prefix = "set -eu; " + _private_marker_setup() + 'f="$base/' + job_id + '/process"; '
+        prefix = "set -eu; " + _private_marker_setup() + 'root="$base/' + job_id + '"; '
     else:
-        marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
-        prefix = "set -eu; f=" + shlex.quote(marker) + "; "
+        prefix = (
+            'set -eu; base=/tmp/mad4b-shell-jobs; '
+            'test -d "$base" && test ! -L "$base" && test -O "$base" '
+            '&& test "$(stat -c %a "$base")" = 700 || exit 7; '
+            'root="$base/' + job_id + '"; '
+        )
     script = (
-        prefix +
-        "test -f \"$f\" || exit 4; read pid expected < \"$f\"; "
-        "case \"$pid:$expected\" in *[!0-9:]*|'') exit 5;; esac; "
-        "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
-        "test \"$actual\" = \"$expected\" || exit 6; "
-        "kill -TERM -- -\"$pid\"; sleep 2; "
-        "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
-        "if test \"$actual\" = \"$expected\"; then kill -KILL -- -\"$pid\"; fi"
+        prefix
+        + 'test -d "$root" || exit 4; '
+        'test ! -L "$root" && test -O "$root" && test "$(stat -c %a "$root")" = 700 || exit 7; '
+        'f="$root/process"; test -f "$f" || exit 4; '
+        'test ! -L "$f" && test -O "$f" && test "$(stat -c %a "$f")" = 600 || exit 7; '
+        'read -r pid expected extra < "$f" || exit 5; '
+        '[[ "$pid" =~ ^[1-9][0-9]*$ && "$expected" =~ ^[0-9]+$ && -z "$extra" ]] || exit 5; '
+        '[[ "$pid" != 1 ]] || exit 5; '
+        # Linux comm can contain spaces and parentheses. Strip through the
+        # final closing parenthesis before indexing the remaining fields.
+        'identity() { local line; local -a fields; '
+        'IFS= read -r line < "/proc/$pid/stat" 2>/dev/null || return 1; '
+        'read -ra fields <<< "\u0024{line##*) }"; '
+        '[[ "\u0024{fields[19]:-}" = "$expected" ]] || return 1; '
+        '[[ "\u0024{fields[2]:-}" = "$pid" && "\u0024{fields[3]:-}" = "$pid" ]] || return 2; }; '
+        'if identity; then :; else rc=$?; [[ "$rc" = 2 ]] && exit 9; exit 6; fi; '
+        'kill -TERM -- -"$pid" || exit 9; sleep 2; '
+        # Recheck ownership before escalation. Never signal a reused PID or
+        # group after its original leader identity has disappeared.
+        'if identity; then kill -KILL -- -"$pid" || exit 9; '
+        'else rc=$?; [[ "$rc" = 2 ]] && exit 9; fi; '
+        'for i in 1 2 3 4 5; do '
+        'if ! kill -0 -- -"$pid" 2>/dev/null; then exit 10; fi; sleep .2; done; '
+        'exit 8'
     )
     shell = "bash -c " if private_home else "bash -lc "
     return argv[:-1] + [shell + shlex.quote(script)]
-
 
 def _cancel_argv(payload, job_id):
     if payload.get("private_home") is True:
@@ -913,6 +934,13 @@ def status(job_id, *, include_logs=True):
                 data[stream + "_retained_bytes"] = 0
                 data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
+    try:
+        observation = json.loads((directory / "cancel-observation.json").read_text())
+        code = observation.get("remote_exit_code")
+        if type(code) is int and observation == _remote_cancel_evidence(code):
+            data["latest_remote_cancel_observation"] = observation
+    except (OSError, ValueError, AttributeError):
+        pass
     data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
     issues = list(dict.fromkeys(data["diagnostics"]["issues"] + record_issues))
     data["diagnostics"]["issues"] = issues
@@ -1074,6 +1102,14 @@ def _remote_cancel_evidence(returncode):
     """
     if returncode == 0:
         observation = "SIGNAL_SEQUENCE_REPORTED"
+    elif returncode == 10:
+        observation = "PROCESS_GROUP_NOT_OBSERVED_AFTER_SIGNAL"
+    elif returncode == 8:
+        observation = "PROCESS_GROUP_STILL_OBSERVED"
+    elif returncode == 9:
+        observation = "PROCESS_GROUP_IDENTITY_OR_SIGNAL_UNCONFIRMED"
+    elif returncode == 7:
+        observation = "PROCESS_MARKER_PERMISSIONS_INVALID"
     elif returncode == 6:
         observation = "TRACKED_IDENTITY_NOT_PRESENT"
     elif returncode == 4:
@@ -1158,6 +1194,8 @@ def cancel(job_id):
         if (directory / "result.json").exists():
             return status(job_id)
         return {**current, "cancel_error": "remote_state_unconfirmed"}
+    # Preserve the observation independently of which execution receipt wins.
+    _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
     # The worker may have completed while cancellation was in flight.
     if (directory / "result.json").exists():
         return status(job_id)
@@ -1168,7 +1206,7 @@ def cancel(job_id):
                                     "remote_cancel_observation": _remote_cancel_evidence(remote.returncode),
                                     "remote_process_tree_verified": False})
         return status(job_id)
-    if remote.returncode != 0:
+    if remote.returncode not in (0, 10):
         return {**status(job_id), "cancel_error": "remote_process_not_confirmed",
                 "remote_exit_code": remote.returncode,
                 "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)}
@@ -1333,7 +1371,8 @@ def recover_active_jobs():
                 continue
             remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
-            if remote.returncode == 0:
+            _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
+            if remote.returncode in (0, 10):
                 outcome = {"state": "interrupted", "remote_cancel_reported": True}
                 recovered += 1
             elif remote.returncode == 6:
