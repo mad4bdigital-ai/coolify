@@ -696,6 +696,41 @@ def status(job_id, *, include_logs=True):
         data.get("worker_source_observation"), _worker_source_observation())
     return data
 
+async def execute_inventory_readback(job_id, request):
+    """Internal adapter for the canonical, fragment-verified inventory reader.
+
+    Store the complete response separately from bounded worker logs. No
+    arbitrary operation or local path is accepted from the request.
+    """
+    from remote_transport import remote_wpcli, validate_inventory_operation
+    directory = _path(job_id)
+    if (directory.is_symlink() or not directory.is_dir()
+            or not isinstance(request, dict)
+            or set(request) != {"target_id", "scope_id", "operation", "post_id"}
+            or any(not isinstance(request[key], str) or not request[key]
+                   for key in ("target_id", "scope_id", "operation"))):
+        raise ValueError("invalid_inventory_job")
+    validate_inventory_operation(request["operation"], request["post_id"])
+    result = await remote_wpcli(**request)
+    if (not isinstance(result, dict)
+            or result.get("contract") != "mad4b.registry-remote-wpcli.v1"
+            or result.get("state") not in ("VERIFIED", "DENIED")
+            or result.get("mutation_performed") is not False):
+        raise ValueError("invalid_inventory_job_response")
+    if result["state"] == "VERIFIED" and (result.get("scope") != request["scope_id"]
+            or result.get("operation") != request["operation"]):
+        raise ValueError("inventory_job_identity_mismatch")
+    # Use the existing private atomic record writer, never a truncated log.
+    # Check the available capacity before publication, without a fixed result
+    # size ceiling; concurrent disk exhaustion remains a write failure.
+    encoded = json.dumps(result)
+    disk = os.statvfs(directory)
+    if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES + len(encoded):
+        raise OSError("insufficient_inventory_result_storage")
+    _write(directory / "inventory-result.json", result)
+    return result["state"] == "VERIFIED"
+
+
 def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
     """Read one bounded page of a retained stream, not an arbitrary file.
 
@@ -703,7 +738,7 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
     A changed snapshot requires restarting the read; discarded history
     cannot be reconstructed. This operation never launches a process.
     """
-    if stream not in ("stdout", "stderr"):
+    if stream not in ("stdout", "stderr", "inventory"):
         raise ValueError("invalid_log_stream")
     if type(offset) is not int or offset < 0:
         raise ValueError("invalid_log_offset")
@@ -714,7 +749,7 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
     directory = _path(job_id)
     if directory.is_symlink() or not (directory / "status.json").is_file():
         raise FileNotFoundError("job_not_found")
-    path = directory / (stream + ".log")
+    path = directory / ("inventory-result.json" if stream == "inventory" else stream + ".log")
     def version(info):
         identity = (job_id, stream, info.st_dev, info.st_ino,
                     info.st_size, info.st_mtime_ns)
@@ -749,7 +784,7 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
             "state": "available", "stream": stream, "snapshot": token,
             "offset": offset, "next_offset": end if end < info.st_size else None,
             "retained_bytes": info.st_size, "page_bytes": consumed,
-            "text": text, "retained_history_only": True,
+            "text": text, "retained_history_only": stream != "inventory",
         }
 
 

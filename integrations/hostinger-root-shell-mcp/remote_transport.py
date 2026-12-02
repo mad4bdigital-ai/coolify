@@ -507,16 +507,26 @@ echo wp_json_encode(array(
 """
 
 
+INVENTORY_OPERATIONS = {"query_inventory": "queries", "listing_inventory": "listings",
+                        "filter_inventory": "filters", "elementor_inventory": "elementor"}
+
+
+def validate_inventory_operation(operation, post_id):
+    if operation not in INVENTORY_OPERATIONS:
+        raise ValueError("operation_not_allowed")
+    if type(post_id) is not int or not 0 <= post_id <= 2147483647:
+        raise ValueError("invalid_cursor")
+
+
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
     """Read-only, site-scoped WordPress content inventory with cursor pagination."""
     contract = "mad4b.registry-remote-wpcli.v1"
-    kinds = {"query_inventory": "queries", "listing_inventory": "listings",
-             "filter_inventory": "filters", "elementor_inventory": "elementor"}
+    kinds = INVENTORY_OPERATIONS
     try:
         if operation not in ("core_version", "template_meta_sha256", *kinds):
             raise ValueError("operation_not_allowed")
-        if operation in kinds and (type(post_id) is not int or not 0 <= post_id <= 2147483647):
-            raise ValueError("invalid_cursor")
+        if operation in kinds:
+            validate_inventory_operation(operation, post_id)
         if operation in WPCLI_READBACK_OPERATIONS:
             _validate_wpcli_readback(operation, post_id)
         target, scope = scope_for(target_id, scope_id, managed=True)

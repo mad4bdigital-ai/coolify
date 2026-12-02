@@ -81,3 +81,62 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class DurableInventoryArtifactTests(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_fragment_result_is_paged_without_log_truncation(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        payload = {"kind": "queries", "inventory_total": 1,
+                   "items": [{"id": 5, "name": "X" * 15000}], "next_cursor": None}
+        job_id = "a" * 32
+        request = {"target_id": "site", "scope_id": "site:staging:example",
+                   "operation": "query_inventory", "post_id": 0}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch(
+                "remote_transport.scope_for", return_value=({}, {"root": "/srv/wp"})), patch(
+                "remote_transport.assert_scope", new=AsyncMock(return_value="/srv/wp")), patch(
+                "remote_transport.ssh", new=AsyncMock(side_effect=fragments(payload))) as ssh:
+            job = Path(tmp) / job_id
+            job.mkdir()
+            (job / "status.json").write_text("{}")
+            self.assertTrue(await shell_jobs.execute_inventory_readback(job_id, request))
+            self.assertGreater(ssh.await_count, 1)
+            page = shell_jobs.read_log_page(job_id, "inventory", limit=1024)
+            chunks = [page["text"]]
+            while page["next_offset"] is not None:
+                page = shell_jobs.read_log_page(job_id, "inventory", page["next_offset"], 1024, page["snapshot"])
+                chunks.append(page["text"])
+            self.assertEqual(json.loads("".join(chunks))["result"], payload)
+            self.assertFalse(page["retained_history_only"])
+
+    async def test_unsupported_operation_never_invokes_inventory_reader(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        job_id = "b" * 32
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch(
+                "remote_transport.remote_wpcli", new=AsyncMock()) as invoke:
+            (Path(tmp) / job_id).mkdir()
+            with self.assertRaisesRegex(ValueError, "operation_not_allowed"):
+                await shell_jobs.execute_inventory_readback(job_id, {
+                    "target_id": "site", "scope_id": "site:staging:example",
+                    "operation": "sql_execute", "post_id": 0})
+            invoke.assert_not_awaited()
+
+    async def test_denied_result_is_not_success(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        job_id = "c" * 32
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch(
+                "remote_transport.remote_wpcli", new=AsyncMock(return_value={
+                    "contract": "mad4b.registry-remote-wpcli.v1", "state": "DENIED",
+                    "reason": "inventory_changed_during_read", "mutation_performed": False})):
+            directory = Path(tmp) / job_id
+            directory.mkdir()
+            self.assertFalse(await shell_jobs.execute_inventory_readback(job_id, {
+                "target_id": "site", "scope_id": "site:staging:example",
+                "operation": "query_inventory", "post_id": 0}))
+            self.assertEqual(json.loads((directory / "inventory-result.json").read_text())["state"], "DENIED")
