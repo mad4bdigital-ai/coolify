@@ -669,3 +669,29 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["execution_evidence"]["execution_state"], "COMPLETED")
             self.assertEqual(result["execution_evidence"]["application_effect_state"], "UNKNOWN")
             self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_worker_source_observation_is_diagnostic_only(self):
+        current = shell_jobs._worker_source_observation()
+        self.assertEqual(current["module"], "shell_jobs.py")
+        self.assertEqual(len(current["source_sha256"]), 64)
+        changed = {**current, "source_sha256": "0" * 64}
+        self.assertEqual(shell_jobs._source_observation_state(current, current), "MATCH")
+        self.assertEqual(shell_jobs._source_observation_state(changed, current), "DIFFERENT")
+        self.assertEqual(shell_jobs._source_observation_state(None, current), "UNOBSERVED")
+        self.assertEqual(shell_jobs._source_observation_state({"source_sha256": "invalid"}, current), "UNOBSERVED")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running", "worker_source_observation": changed}))
+            (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            with patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.status(job.name)
+            self.assertEqual(result["worker_source_comparison"], "DIFFERENT")
+            self.assertEqual(result["state"], "completed")
+            self.assertFalse(result["outcome"]["effect_verified"])
+            self.assertFalse(result["outcome"]["automatic_retry"])
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+            remote.assert_not_called()
+            spawn.assert_not_called()
