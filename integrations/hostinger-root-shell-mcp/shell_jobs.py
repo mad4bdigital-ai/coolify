@@ -13,9 +13,38 @@ import time
 from datetime import datetime, timezone
 
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
-MAX_BYTES = 262144
-MAX_LOG_BYTES = 2 * 1024 * 1024
-MAX_JOBS = 500
+def _resource_setting(name, default, minimum, maximum):
+    """Operator-owned configuration; reject invalid values at service startup."""
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError("invalid_resource_setting:" + name) from None
+    if not minimum <= value <= maximum:
+        raise ValueError("invalid_resource_setting:" + name)
+    return value
+
+
+MAX_LOG_BYTES = _resource_setting("SHELL_JOB_LOG_BYTES", 2 * 1024 * 1024, 65536, 64 * 1024 * 1024)
+MAX_BYTES = _resource_setting("SHELL_JOB_RESPONSE_BYTES", 262144, 4096, MAX_LOG_BYTES)
+MAX_JOBS = _resource_setting("SHELL_JOB_HISTORY_TARGET", 500, 1, 100000)
+MIN_FREE_BYTES = _resource_setting("SHELL_JOB_MIN_FREE_BYTES", 64 * 1024 * 1024, 1048576, 1024 ** 4)
+
+
+def resource_status():
+    """Expose capacity metadata without reading commands, logs or credentials."""
+    disk = os.statvfs(ROOT)
+    free = disk.f_bavail * disk.f_frsize
+    # Include both streams and transient replacement files.
+    needed = MIN_FREE_BYTES + 4 * MAX_LOG_BYTES
+    return {
+        "free_bytes": free,
+        "required_free_bytes": needed,
+        "capacity_available": free >= needed,
+        "response_bytes": MAX_BYTES,
+        "log_bytes_per_stream": MAX_LOG_BYTES,
+        "history_target": MAX_JOBS,
+    }
 
 def _path(job_id):
     if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
@@ -103,6 +132,9 @@ def _remote_cancel(argv, job_id):
 def start(argv, timeout_seconds, key_name):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     _prune()
+    capacity = resource_status()
+    if not capacity["capacity_available"]:
+        return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     job_id = uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
