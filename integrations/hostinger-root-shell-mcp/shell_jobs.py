@@ -35,6 +35,22 @@ MAX_JOBS = _resource_setting("SHELL_JOB_HISTORY_TARGET", 500, 1, 100000)
 MIN_FREE_BYTES = _resource_setting("SHELL_JOB_MIN_FREE_BYTES", 64 * 1024 * 1024, 1048576, 1024 ** 4)
 
 
+def _local_drain_evidence(directory):
+    """Read evidence written by the worker after waiting and flushing both streams."""
+    try:
+        evidence = json.loads((directory / "local-drain.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(evidence, dict)
+            or evidence.get("contract") != "registry.shell-job-local-drain.v1"
+            or evidence.get("job_id") != directory.name
+            or evidence.get("local_streams_drained") is not True
+            or type(evidence.get("local_process_exit_code")) is not int
+            or evidence.get("remote_process_tree_verified") is not False):
+        return None
+    return evidence
+
+
 def resource_status():
     """Expose capacity metadata without reading commands, logs or credentials."""
     disk = os.statvfs(ROOT)
@@ -48,6 +64,10 @@ def resource_status():
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
         except (ValueError, FileNotFoundError):
+            continue
+        if (directory / "status.json").is_file() and _local_drain_evidence(directory):
+            # The log writer has finished: remote uncertainty does not consume
+            # additional local stream storage. Keep the execution receipt itself.
             continue
         try:
             receipt = json.loads((directory / "result.json").read_text())
@@ -294,6 +314,7 @@ def status(job_id):
             data[stream] = ""
             data[stream + "_retained_bytes"] = 0
             data[stream + "_response_truncated"] = False
+    data["local_drain"] = _local_drain_evidence(directory)
     data["outcome"] = classify_job_outcome(data)
     return data
 
@@ -433,6 +454,16 @@ def run_worker(job_id):
             flush()
         finally:
             selector.close()
+        # Publish independent local I/O evidence after the final flush. It does
+        # not replace the first execution receipt (including cancellation).
+        _write(directory / "local-drain.json", {
+            "contract": "registry.shell-job-local-drain.v1",
+            "job_id": job_id,
+            "local_streams_drained": True,
+            "local_process_exit_code": proc.returncode,
+            "remote_process_tree_verified": False,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        })
         result = {"state": "timed_out" if timed_out else ("completed" if proc.returncode == 0 else "failed"),
                   "exit_code": proc.returncode}
         _publish_result(directory, result)
