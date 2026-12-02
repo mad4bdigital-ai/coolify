@@ -202,3 +202,29 @@ class DurableJobTests(unittest.TestCase):
             shell_jobs._prune()
             self.assertTrue((corrupt / "result.json").exists())
             self.assertTrue((nested / "result.json").exists())
+
+    def test_resource_configuration_validation(self):
+        name = "SHELL_JOB_TEST_SETTING"
+        with patch.dict(os.environ, {name: "512"}):
+            self.assertEqual(shell_jobs._resource_setting(name, 64, 1, 1024), 512)
+        for value in ("invalid", "0", "1025"):
+            with self.subTest(value=value), patch.dict(os.environ, {name: value}):
+                with self.assertRaisesRegex(ValueError, "invalid_resource_setting:" + name):
+                    shell_jobs._resource_setting(name, 64, 1, 1024)
+
+    def test_resource_status_accounts_for_replacement_files(self):
+        with patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 100, "f_frsize": 4096})()):
+            status = shell_jobs.resource_status()
+        self.assertEqual(status["free_bytes"], 409600)
+        self.assertEqual(status["required_free_bytes"], shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES)
+        self.assertFalse(status["capacity_available"])
+
+    def test_low_storage_rejects_before_worker_spawn(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()), \
+             patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            result = shell_jobs.start([sys.executable, "-c", "print('fixture')"], 10, "test-key")
+            self.assertEqual(result["state"], "rejected")
+            self.assertEqual(result["error"], "insufficient_job_storage")
+            spawn.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
