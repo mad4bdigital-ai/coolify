@@ -739,3 +739,37 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
                 self.assertFalse(result["execution_evidence"]["automatic_retry"])
                 self.assertEqual(shell_jobs.local_health_summary()["receipt_state_counts"], {"INVALID": 1})
+
+    def test_failure_observation_does_not_infer_transport_root_cause(self):
+        for record, present, issues, expected in (
+            ({"state": "running"}, False, [], "NONE_OBSERVED"),
+            ({"state": "failed", "exit_code": 255}, True, [], "SSH_EXIT_AMBIGUOUS"),
+            ({"state": "failed", "exit_code": 1}, True, [], "NONZERO_EXIT_REPORTED"),
+            ({"state": "failed", "failure_stage": "worker_spawn"}, True, [], "WORKER_SPAWN_REPORTED"),
+            ({"state": "failed", "error": "OSError"}, True, [], "WORKER_FAILURE_REPORTED"),
+            ({"state": "timed_out"}, True, [], "TIMEOUT_REPORTED"),
+            ({"state": "interrupted"}, False, [], "RESULT_UNAVAILABLE"),
+            ({"state": "recovery_required"}, True, [], "UNDETERMINED"),
+            ({"state": "completed", "exit_code": 0}, True, ["JOB_ID_MISMATCH"], "RECORD_INTEGRITY"),
+        ):
+            with self.subTest(record=record, issues=issues):
+                evidence = shell_jobs.project_execution_evidence(record, present, issues)
+                self.assertEqual(evidence["failure_observation"], expected)
+                self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+                self.assertFalse(evidence["automatic_retry"])
+
+    def test_receipt_merge_preserves_original_identity_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running", "job_id": "b" * 32}))
+            (job / "result.json").write_text(json.dumps({
+                "state": "completed", "exit_code": 0, "job_id": job.name,
+            }))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            result = shell_jobs.status(job.name)
+            self.assertIn("JOB_ID_MISMATCH", result["diagnostics"]["issues"])
+            self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertEqual(result["execution_evidence"]["failure_observation"], "RECORD_INTEGRITY")
+            self.assertEqual(shell_jobs.local_health_summary()["execution_state_counts"], {"UNKNOWN": 1})
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
