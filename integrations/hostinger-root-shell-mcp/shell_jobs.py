@@ -488,11 +488,20 @@ def local_health_summary():
         "receipt_state_counts": {},
         "capacity": None,
     }
-    if not ROOT.is_dir():
-        report.update(health="unavailable", reason="job_store_missing")
+    try:
+        if not ROOT.is_dir():
+            report.update(health="unavailable", reason="job_store_missing")
+            return report
+    except OSError:
+        report.update(health="unavailable", reason="job_store_unreadable")
         return report
+    # Capacity and record observations are independent. A failed capacity
+    # read cannot certify health or suppress evidence from readable records.
     try:
         report["capacity"] = resource_status()
+    except OSError:
+        report["capacity"] = None
+    try:
         for directory in ROOT.iterdir():
             try:
                 if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -525,8 +534,11 @@ def local_health_summary():
     except OSError:
         report.update(health="unavailable", reason="job_store_unreadable")
     else:
-        report["health"] = ("attention_required" if issues or not report["capacity"]["capacity_available"]
-                            else "no_local_record_issues_observed")
+        if report["capacity"] is None:
+            report.update(health="unavailable", reason="capacity_unreadable")
+        else:
+            report["health"] = ("attention_required" if issues or not report["capacity"]["capacity_available"]
+                                else "no_local_record_issues_observed")
     report["state_counts"] = dict(states)
     report["issue_counts"] = dict(issues)
     report["execution_state_counts"] = dict(execution_states)
