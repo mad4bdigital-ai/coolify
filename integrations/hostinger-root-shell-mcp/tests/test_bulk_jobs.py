@@ -415,3 +415,36 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(shell_jobs.readback_duration_history(include_volume=True)[
             ("fixture", "fixture:site", "query_inventory")],
             [{"elapsed_seconds": 20, "payload_bytes": 123456}])
+
+
+    def test_volume_reservation_prevents_overadmission_across_concurrent_batches(self):
+        from concurrent.futures import ThreadPoolExecutor
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "query_inventory", "post_id": 0}
+        expected = 10 * 1024 * 1024
+        job = {"inventory": request, "timeout_seconds": 10, "key_name": "fixture",
+               "expected_payload_bytes": expected}
+        per_job = 4 * shell_jobs.MAX_LOG_BYTES + 3 * expected
+        disk = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 2 * per_job,
+                                 "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                reports = list(pool.map(lambda i: shell_jobs.start_batch(format(i+1, "032x"), [job]), range(4)))
+            capacity = shell_jobs.resource_status()
+        self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports), 2)
+        self.assertEqual(sum(report["submission_counts"]["rejected"] for report in reports), 2)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual(capacity["reserved_bytes"], 2 * per_job)
+
+    def test_larger_than_available_inventory_is_rejected_without_dispatch(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "query_inventory", "post_id": 0}
+        disk = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES,
+                                 "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen") as spawn:
+            report = shell_jobs.start_batch(self.batch_id, [{"inventory": request,
+                "timeout_seconds": 10, "key_name": "fixture", "expected_payload_bytes": 1000000}])
+        self.assertEqual(report["submission_counts"]["rejected"], 1)
+        spawn.assert_not_called()

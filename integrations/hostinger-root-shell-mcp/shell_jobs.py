@@ -52,17 +52,19 @@ def _local_drain_evidence(directory):
     return evidence
 
 
-def resource_status():
+def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
     disk = os.statvfs(ROOT)
     free = disk.f_bavail * disk.f_frsize
     # Include both streams and transient replacement files.
     per_job = 4 * MAX_LOG_BYTES
+    requested = per_job if new_job_reservation_bytes is None else max(per_job, new_job_reservation_bytes)
     reserved = 0
     pending = 0
     for directory in ROOT.iterdir():
         try:
-            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+            if (directory.name == exclude_job_id or directory.is_symlink()
+                    or not directory.is_dir() or _path(directory.name) != directory):
                 continue
         except (ValueError, FileNotFoundError):
             continue
@@ -104,13 +106,13 @@ def resource_status():
         # This does not establish that the remote operation is still running.
         reserved += budget
         pending += 1
-    needed = MIN_FREE_BYTES + reserved + per_job
+    needed = MIN_FREE_BYTES + reserved + requested
     return {
         "free_bytes": free,
         "required_free_bytes": needed,
         "pending_reservation_count": pending,
         "reserved_bytes": reserved,
-        "new_job_reservation_bytes": per_job,
+        "new_job_reservation_bytes": requested,
         "capacity_available": free >= needed,
         "response_bytes": MAX_BYTES,
         "log_bytes_per_stream": MAX_LOG_BYTES,
@@ -290,21 +292,26 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None):
     _prune()
-    capacity = resource_status()
+    reservation = None
+    if inventory is not None and expected_payload_bytes is not None:
+        # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
+        # worker/log overhead. This is an estimate, not a payload limit.
+        reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
+    capacity = resource_status(new_job_reservation_bytes=reservation) if reservation is not None else resource_status()
     if not capacity["capacity_available"]:
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     job_id = job_id or uuid.uuid4().hex
@@ -326,6 +333,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
     if inventory is not None:
         metadata["job_kind"] = "inventory"
+        if expected_payload_bytes is not None:
+            metadata["expected_payload_bytes"] = expected_payload_bytes
     if timing_context is not None:
         metadata["readback_timing_context"] = timing_context
         metadata["timeout_seconds"] = timeout
@@ -763,34 +772,36 @@ async def execute_inventory_readback(job_id, request, *, stop_check=None, deadli
     if result["state"] == "VERIFIED" and (result.get("scope") != request["scope_id"]
             or result.get("operation") != request["operation"]):
         raise ValueError("inventory_job_identity_mismatch")
-    # Serialize once into a private temporary record within the available
-    # storage budget, then publish atomically only after a second check.
-    # Concurrent writers can still exhaust shared storage; never claim
-    # that this free-space observation is a global reservation.
-    disk = os.statvfs(directory)
-    available = disk.f_bavail * disk.f_frsize - MIN_FREE_BYTES
-    if available <= 0:
-        raise OSError("insufficient_inventory_result_storage")
-    if stop_check is not None:
-        stop_check()
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("inventory_deadline_exhausted")
-    temp = _prepare_json_record(directory, result, max_bytes=available)
+    # Share the existing admission lock during final serialization and
+    # publication. Account for other pending reservations, not our own.
+    # No remote I/O is performed while holding this lock.
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        disk = os.statvfs(directory)
-        if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        capacity = resource_status(exclude_job_id=job_id)
+        available = capacity["free_bytes"] - MIN_FREE_BYTES - capacity["reserved_bytes"]
+        if available <= 0:
             raise OSError("insufficient_inventory_result_storage")
         if stop_check is not None:
             stop_check()
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("inventory_deadline_exhausted")
-        os.replace(temp, directory / "inventory-result.json")
+        temp = _prepare_json_record(directory, result, max_bytes=available)
+        try:
+            disk = os.statvfs(directory)
+            if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES + capacity["reserved_bytes"]:
+                raise OSError("insufficient_inventory_result_storage")
+            if stop_check is not None:
+                stop_check()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("inventory_deadline_exhausted")
+            os.replace(temp, directory / "inventory-result.json")
+        finally:
+            temp.unlink(missing_ok=True)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("inventory_deadline_exhausted")
     finally:
-        temp.unlink(missing_ok=True)
-    if deadline is not None and time.monotonic() >= deadline:
-        # A complete artifact may be available, but do not report an
-        # on-budget completion after synchronous persistence exceeded it.
-        raise TimeoutError("inventory_deadline_exhausted")
+        os.close(fd)
     return result["state"] == "VERIFIED"
 
 
@@ -1221,9 +1232,13 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
     for job in jobs:
         if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
             continue
-        if isinstance(job, dict) and set(job) == {"inventory", "timeout_seconds", "key_name"}:
+        if isinstance(job, dict) and set(job) in (
+                {"inventory", "timeout_seconds", "key_name"},
+                {"inventory", "timeout_seconds", "key_name", "expected_payload_bytes"}):
             _validate_inventory_request(job["inventory"])
-            if type(job["timeout_seconds"]) is not int or not isinstance(job["key_name"], str):
+            expected = job.get("expected_payload_bytes")
+            if (type(job["timeout_seconds"]) is not int or not isinstance(job["key_name"], str)
+                    or (expected is not None and (type(expected) is not int or expected <= 0))):
                 raise ValueError("invalid_prepared_job")
             continue
         if (not isinstance(job, dict)

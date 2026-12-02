@@ -361,8 +361,9 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
             policy = readback_timeout_policy()
         except (OSError, ValueError):
             return {"error": "invalid_readback_timeout_policy"}
-        history = (await asyncio.to_thread(readback_duration_history, include_volume=True)
-                   if policy.get("adaptive", True) and default_timeout_seconds is None else {})
+        # Volume history also serves storage admission, independently of
+        # the timeout policy and explicit timeout overrides.
+        history = await asyncio.to_thread(readback_duration_history, include_volume=True)
         jobs = []
         required = {"target_id", "scope_id", "operation"}
         for item in operations:
@@ -401,6 +402,13 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                     if not request["target_id"] or not request["scope_id"]:
                         raise ValueError("invalid_inventory_job")
                     job = {"inventory": request, "key_name": request["target_id"]}
+                    comparable = history.get((item["target_id"], item["scope_id"], item["operation"]), ())
+                    measured = [sample["payload_bytes"] for sample in comparable
+                                if isinstance(sample, dict) and type(sample.get("payload_bytes")) is int
+                                and sample["payload_bytes"] > 0]
+                    estimate = max([expected_bytes or 0, *measured])
+                    if estimate:
+                        job["expected_payload_bytes"] = estimate
                 else:
                     job = await prepare_durable_readback(**request)
                 jobs.append({**job, "timeout_seconds": timeout})
