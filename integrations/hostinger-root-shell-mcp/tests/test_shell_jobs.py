@@ -873,7 +873,7 @@ class DurableJobTests(unittest.TestCase):
         import hashlib
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             root = Path(tmp)
-            def fixture(rid, size, age, state="COMPLETED"):
+            def fixture(rid, size, age, state="COMPLETED", issues=None):
                 directory = root / rid
                 directory.mkdir()
                 shell_jobs._write(directory / "status.json", {"containment_backend": "systemd"})
@@ -882,6 +882,7 @@ class DurableJobTests(unittest.TestCase):
                 data = b"x"*size
                 (directory / "stdout.log").write_bytes(data)
                 return {"state": "completed", "exit_code": 0,
+                        "diagnostics": {"issues": issues or []},
                         "execution_evidence": {"local_execution_state": "COMPLETED",
                             "execution_state": state, "remote_receipt_state": "AVAILABLE",
                             "remote_command_exit_code": 0},
@@ -891,7 +892,8 @@ class DurableJobTests(unittest.TestCase):
             records = {"a"*32: fixture("a"*32, 20, 120), "b"*32: fixture("b"*32, 40, 120),
                        "c"*32: fixture("c"*32, 80, 0),
                        "d"*32: fixture("d"*32, 90, 120, "UNKNOWN"),
-                       "e"*32: fixture("e"*32, 100, 120)}
+                       "e"*32: fixture("e"*32, 100, 120),
+                       "f"*32: fixture("f"*32, 120, 120, issues=["LOCAL_DRAIN_INVALID"])}
             shell_jobs._write(root / ("e"*32) / "retention-stdout.json", {"state": "CLAIMED"})
             with patch.object(shell_jobs, "status", side_effect=lambda rid, **kw: records[rid]), \
                  patch.object(shell_jobs, "cleanup_remote_output") as cleanup:
@@ -1670,6 +1672,26 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(unstable["state"], "SNAPSHOT_UNSTABLE")
             self.assertEqual(unstable["items"], [])
             self.assertFalse(unstable["automatic_retry"])
+
+    def test_historical_evidence_routes_receipt_conflicts_to_integrity_review(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char in "abcd":
+                (Path(tmp) / (char * 32)).mkdir()
+            def fixture(rid, **kwargs):
+                remote = {"a": "INVALID", "b": "AVAILABLE", "c": "MISSING", "d": "AVAILABLE"}[rid[0]]
+                return {"containment_backend": "systemd", "remote_intent_sha256": "1"*64,
+                        "diagnostics": {"issues": []},
+                        "execution_evidence": {"execution_state": "UNKNOWN", "receipt_state": "AVAILABLE",
+                            "remote_receipt_state": remote, "application_effect_state": "UNKNOWN",
+                            "failure_observation": "LOCAL_REMOTE_RECEIPT_CONFLICT" if rid[0] == "b" else "UNDETERMINED"}}
+            with patch.object(shell_jobs, "status", side_effect=fixture):
+                rows = shell_jobs.historical_evidence_page()["items"]
+            self.assertEqual([row["next_evidence_route"] for row in rows],
+                             ["record_integrity_review", "record_integrity_review",
+                              "existing_remote_receipt_readback", "independent_effect_readback_required"])
+            self.assertTrue(all(row["remote_receipt_capable"] for row in rows))
+            self.assertTrue(all(row["application_effect_state"] == "UNKNOWN" for row in rows))
+            self.assertTrue(all(not row["automatic_retry"] for row in rows))
 
     def test_local_health_does_not_infer_readiness_from_missing_storage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp) / "missing"):

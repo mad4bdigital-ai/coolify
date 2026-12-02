@@ -2030,16 +2030,26 @@ def _historical_evidence_rows():
         else:
             tracking = "UNOBSERVED"
         receipt = evidence.get("receipt_state", "UNOBSERVED")
-        if receipt == "INVALID" or "JOB_ID_MISMATCH" in issues or "STATUS_RECORD_UNREADABLE" in issues:
+        remote_receipt = evidence.get("remote_receipt_state", "UNOBSERVED")
+        effect = evidence.get("application_effect_state", "UNKNOWN")
+        receipt_capable = bool((data.get("containment_backend") == "systemd"
+                                or _legacy_receipt_enabled(data)) and data.get("remote_intent_sha256"))
+        if (receipt == "INVALID" or remote_receipt == "INVALID"
+                or evidence.get("failure_observation") == "LOCAL_REMOTE_RECEIPT_CONFLICT"
+                or "JOB_ID_MISMATCH" in issues or "STATUS_RECORD_UNREADABLE" in issues):
             route = "record_integrity_review"
         elif execution != "UNKNOWN":
             route = "evidence_gap_review"
-        elif (data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data)) and data.get("remote_intent_sha256"):
+        elif receipt_capable and remote_receipt != "AVAILABLE":
             route = "existing_remote_receipt_readback"
         else:
             route = "independent_effect_readback_required"
         rows.append({"job_id": directory.name, "execution_state": execution,
                      "receipt_state": receipt, "issues": issues,
+                     "remote_receipt_state": remote_receipt,
+                     "application_effect_state": effect,
+                     "local_receipt_state": evidence.get("local_receipt_state", receipt),
+                     "remote_receipt_capable": receipt_capable,
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
                      "tracked_process_observation": tracking,
