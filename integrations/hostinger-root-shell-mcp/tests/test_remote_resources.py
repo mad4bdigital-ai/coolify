@@ -446,3 +446,39 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed["state"], "UNAVAILABLE")
         self.assertNotIn("dependency_observations", observed)
         self.assertFalse(observed["dependency_absence_verified"])
+
+
+    async def test_scoped_docker_observation_reuses_binding_and_guards(self):
+        target = {"host": "fixture.invalid", "username": "fixture", "port": 22}
+        group = {"resource_group": rr._host_group(target["host"]),
+                 "paths": ["/fixture/tree"], "volume_names": [],
+                 "tasks": {"one": {"target_id": "fixture", "scope_id": "one"},
+                           "two": {"target_id": "fixture", "scope_id": "two"}}}
+        def resolve(target_id, scope_id):
+            return target, "test true; " if scope_id == "one" else "test -n fixture; "
+        with patch.object(rr, "ssh", new=AsyncMock(return_value=self.receipt([])["stdout"])) as probe:
+            result = await rr.observe_scoped_docker_dependencies(group, resolve=resolve)
+        self.assertEqual(result["state"], "OBSERVED")
+        self.assertEqual(result["resource_group"], group["resource_group"])
+        self.assertEqual(result["dependency_observations"][0]["state"], "NO_OBSERVED_MATCH")
+        self.assertFalse(result["dependency_absence_verified"])
+        probe.assert_awaited_once()
+        self.assertEqual(probe.await_args.args[0], target)
+        self.assertIn("test true;", probe.await_args.args[1])
+        self.assertIn("test -n fixture;", probe.await_args.args[1])
+        self.assertNotIn("sudo", probe.await_args.args[1])
+
+    async def test_scoped_docker_rejects_mismatched_bindings_before_ssh(self):
+        target = {"host": "fixture.invalid", "username": "fixture", "port": 22}
+        group = {"resource_group": rr._host_group(target["host"]),
+                 "paths": ["/fixture/tree"], "volume_names": [],
+                 "tasks": {"one": {"target_id": "fixture", "scope_id": "one"},
+                           "two": {"target_id": "fixture", "scope_id": "two"}}}
+        with patch.object(rr, "ssh", new=AsyncMock()) as probe:
+            for mismatch in ({"host": "other.invalid"}, {"username": "other"}, {"port": 2222}):
+                def resolve(target_id, scope_id):
+                    return (target if scope_id == "one" else {**target, **mismatch}), "test true; "
+                result = await rr.observe_scoped_docker_dependencies(group, resolve=resolve)
+                self.assertEqual(result["state"], "UNAVAILABLE")
+                self.assertFalse(result["dependency_absence_verified"])
+            probe.assert_not_awaited()
