@@ -716,3 +716,7 @@ The existing Registry service lifecycle schedules receipt recovery every 30 seco
 ### Receipt recovery scheduling fairness
 
 The configured reads-per-tick budget is separate from resource-limited concurrent slots. Available slots process the full bounded budget, instead of stopping after one wave. Due receipt recovery is ordered by eligibility time, with a finite five-minute priority credit for unknown execution evidence; older completed jobs retain eventual priority. No command replay or new executor is introduced.
+
+### Lossless local duplicate retention
+
+`compact_shell_local_output` previews or explicitly coalesces identical complete direct-shell log and prefix copies after a verified remote exit receipt, local drain, age and content digest checks. It atomically replaces the redundant prefix with a hard link to the same log inode, preserving both existing API paths and all receipt/intent files. Truncated, contradictory, unknown, active, non-direct or externally linked records are ineligible. No remote cleanup, command replay or deletion of unique output occurs. The reported reclaimed bytes describe logical duplicate content, not measured physical block savings. This is an opt-in operation; historical receipt pruning remains conservative.

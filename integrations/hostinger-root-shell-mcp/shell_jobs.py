@@ -1140,6 +1140,84 @@ def cleanup_remote_output(job_id, stream="stdout", apply=False, expected_sha256=
             "local_copy_verified": True}
 
 
+def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_seconds=86400):
+    """Coalesce two identical complete local copies; keep both API paths.
+
+    This is lossless local deduplication, never remote cleanup or receipt
+    removal. Only settled receipt-backed direct jobs are eligible.
+    """
+    if (stream not in ("stdout", "stderr") or type(apply) is not bool
+            or type(min_age_seconds) is not int or min_age_seconds < 1):
+        raise ValueError("invalid_local_compaction_request")
+    directory = _path(job_id)
+    base = {"contract": "registry.local-output-compaction.v1", "job_id": job_id,
+            "stream": stream, "state": "INELIGIBLE", "receipt_preserved": True,
+            "automatic_retry": False, "bytes_reclaimed": 0}
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {**base, "reason": "job_busy"}
+        current = directory.stat()
+        opened = os.fstat(fd)
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            return {**base, "reason": "job_identity_changed"}
+        result = directory / "result.json"
+        if result.is_symlink() or not result.is_file() or time.time() - result.stat().st_mtime < min_age_seconds:
+            return {**base, "reason": "retention_age_not_met"}
+        data = status(job_id, include_logs=False)
+        e = data["execution_evidence"]
+        drain = data.get("local_drain") or {}
+        streams = drain.get("streams")
+        if (data.get("job_kind") != "direct_shell" or data.get("state") != "completed"
+                or data["diagnostics"]["issues"] or data.get("exit_code") != 0
+                or e.get("local_execution_state") != "COMPLETED"
+                or e.get("execution_state") != "COMPLETED"
+                or e.get("remote_receipt_state") != "AVAILABLE"
+                or e.get("remote_command_exit_code") != 0
+                or e.get("local_streams_drained") is not True
+                or not _valid_stream_evidence(streams)):
+            return {**base, "reason": "settled_duplicate_not_proven"}
+        item = streams[stream]
+        size = item["bytes"]
+        if (not 0 < size <= DIRECT_PREFIX_BYTES
+                or (data.get("direct_output_bytes") or {}).get(stream) != size):
+            return {**base, "reason": "complete_duplicate_not_proven"}
+        log = directory / (stream + ".log")
+        prefix = directory / (stream + ".prefix")
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(log, flags), "rb") as source, os.fdopen(os.open(prefix, flags), "rb") as duplicate:
+            a, b = os.fstat(source.fileno()), os.fstat(duplicate.fileno())
+            if (not all(stat.S_ISREG(i.st_mode) and i.st_uid == os.geteuid() and i.st_size == size for i in (a, b))
+                    or hashlib.file_digest(source, "sha256").hexdigest() != item["sha256"]
+                    or hashlib.file_digest(duplicate, "sha256").hexdigest() != item["sha256"]):
+                return {**base, "reason": "complete_duplicate_not_proven"}
+            if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                return {**base, "state": "ALREADY_COMPACTED"}
+            if a.st_nlink != 1 or b.st_nlink != 1 or a.st_dev != b.st_dev:
+                return {**base, "reason": "unexpected_link_identity"}
+            if not apply:
+                return {**base, "state": "ELIGIBLE", "duplicate_bytes": size}
+            temporary = directory / (".compact-" + uuid.uuid4().hex)
+            os.link(log, temporary, follow_symlinks=False)
+            if (identity(temporary.lstat()) != identity(a)
+                    or identity(log.lstat()) != identity(a)
+                    or identity(prefix.lstat()) != identity(b)):
+                return {**base, "reason": "output_identity_changed"}
+            os.replace(temporary, prefix)
+            os.fsync(fd)
+            return {**base, "state": "COMPACTED", "duplicate_bytes": size,
+                    "bytes_reclaimed": size}
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        os.close(fd)
+
+
 def remote_retention_candidates(min_age_seconds):
     """Local-only candidate discovery; the existing cleanup verifies eligibility."""
     candidates = []

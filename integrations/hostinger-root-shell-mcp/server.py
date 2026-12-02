@@ -546,6 +546,21 @@ async def cleanup_shell_remote_output(job_id: str, stream: str = "stdout",
 
 
 @server.tool()
+def compact_shell_local_output(job_id: str, stream: str = "stdout",
+                               apply: bool = False, min_age_seconds: int = 86400) -> dict:
+    """Preview or coalesce exact duplicate local output of a settled direct job.
+
+    Preserves both log and prefix paths, original bytes and all receipts.
+    """
+    from shell_jobs import compact_local_direct_output
+    try:
+        return compact_local_direct_output(job_id, stream, apply, min_age_seconds)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "local_compaction_unavailable", "job_id": job_id,
+                "automatic_retry": False}
+
+
+@server.tool()
 async def read_shell_remote_output(job_id: str, stream: str = "stdout", offset: int = 0,
                                   limit: int = 65536, snapshot: str = "") -> dict:
     """Read one binary-safe retained remote output page; no command replay."""

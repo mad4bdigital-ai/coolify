@@ -304,6 +304,48 @@ class DurableJobTests(unittest.TestCase):
                 read.assert_called_once()
             self.assertEqual(shell_jobs._receipt_recovery_candidates(100000), [])
 
+    def test_local_direct_compaction_preserves_both_output_paths_and_receipts(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64,
+                        "legacy_receipt_store": "private_home"}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                "job_kind": "direct_shell", **identity})
+            shell_jobs._write(job / "input.json", identity)
+            raw = b"fixture-output"
+            for stream, value in (("stdout", raw), ("stderr", b"")):
+                (job / (stream + ".log")).write_bytes(value)
+                (job / (stream + ".prefix")).write_bytes(value)
+            shell_jobs._write(job / "local-drain.json", {
+                "contract": "registry.shell-job-local-drain.v1", "job_id": job.name,
+                "local_streams_drained": True, "local_process_exit_code": 0,
+                "remote_process_tree_verified": False,
+                "streams": {name: {"sha256": hashlib.sha256(value).hexdigest(), "bytes": len(value)}
+                            for name, value in (("stdout", raw), ("stderr", b""))}})
+            shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0,
+                "direct_output_bytes": {"stdout": len(raw), "stderr": 0}})
+            os.utime(job / "result.json", (1, 1))
+            shell_jobs._write(job / "remote-receipt.json", {
+                "contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                "application_effect_verified": False, "remote_process_tree_verified": False,
+                "automatic_retry": False})
+            before = shell_jobs.direct_result(job.name)
+            receipts = {n: (job / n).read_bytes() for n in ("result.json", "remote-receipt.json", "input.json")}
+            self.assertEqual(shell_jobs.compact_local_direct_output(job.name)["state"], "ELIGIBLE")
+            self.assertNotEqual((job / "stdout.log").stat().st_ino, (job / "stdout.prefix").stat().st_ino)
+            (job / "stdout.prefix").write_bytes(b"not-identical!")
+            self.assertEqual(shell_jobs.compact_local_direct_output(job.name, apply=True)["state"], "INELIGIBLE")
+            (job / "stdout.prefix").write_bytes(raw)
+            self.assertEqual(shell_jobs.compact_local_direct_output(job.name, apply=True)["state"], "COMPACTED")
+            self.assertEqual((job / "stdout.log").stat().st_ino, (job / "stdout.prefix").stat().st_ino)
+            self.assertEqual(shell_jobs.compact_local_direct_output(job.name, apply=True)["state"], "ALREADY_COMPACTED")
+            self.assertEqual(shell_jobs.direct_result(job.name), before)
+            self.assertEqual({n: (job / n).read_bytes() for n in receipts}, receipts)
+
     def test_receipt_recovery_budget_is_independent_of_parallel_slots(self):
         capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
                     "host_load_1m": 3, "available_memory_bytes": 1024**3}}
