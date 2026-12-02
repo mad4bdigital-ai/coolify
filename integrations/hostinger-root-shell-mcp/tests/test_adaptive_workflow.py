@@ -314,3 +314,34 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         probe.assert_awaited_once()
         self.finish(self.calls[0])
         self.assertEqual((await w.advance(self.id, self.submit, self.submit, observe_remote=probe))["dispatch"]["submitted_intents"], ["b"])
+
+
+    async def test_remote_shared_host_budget_survives_checkpoint(self):
+        from unittest.mock import AsyncMock
+        other = {"id": "alias", "kind": "readback", "args": {**READ, "target_id": "alias", "scope_id": "alias:site"}}
+        self.create([read("a"), other])
+        observed = {"state": "OBSERVED", "resources": {"cpu_visible": 1, "load_1m": 0,
+                    "memory_available_bytes": 1024 ** 3, "scope_filesystem_available_bytes": 1024 ** 3,
+                    "scope_filesystem_available_inodes": 100}}
+        probe = AsyncMock(return_value=observed)
+        with patch("remote_resources.resource_identity", return_value="host:fixture"):
+            first = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+            self.assertEqual(first["dispatch"]["submitted_intents"], ["a"])
+            self.assertEqual(first["dispatch"]["deferred"]["alias"], "remote_resource_pressure")
+            self.assertEqual(w.inspect(self.id)["nodes"]["a"]["attempts"][0]["resource_group"], "host:fixture")
+            second = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+            self.assertEqual(second["dispatch"]["submitted_intents"], [])
+            self.finish(self.calls[0])
+            third = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+            self.assertEqual(third["dispatch"]["submitted_intents"], ["alias"])
+
+    async def test_known_external_readback_consumes_shared_host_budget(self):
+        from unittest.mock import AsyncMock
+        self.create([read("a")])
+        external = [{"job_id": "e" * 32, "kind": "readback", "target_id": "alias"}]
+        with patch("remote_resources.resource_identity", return_value="host:fixture"), patch.object(
+                w, "_external_activity", return_value=(external, 0)):
+            result = await w.advance(self.id, self.submit, self.submit,
+                                     observe_remote=AsyncMock(return_value={"state": "UNAVAILABLE"}))
+        self.assertEqual(result["dispatch"]["submitted_intents"], [])
+        self.assertEqual(result["dispatch"]["deferred"]["a"], "remote_capacity_unverified")

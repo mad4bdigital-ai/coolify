@@ -1,11 +1,14 @@
 """Bounded observations of enrolled SSH targets, not guaranteed host quotas."""
 import asyncio
+import hashlib
+import ipaddress
 import math
 import os
 import shlex
 import time
 
 from remote_transport import scope_for, assert_scope, ssh
+from providers import registered_target
 
 CONTRACT = "registry.remote-resource-observation.v1"
 _CACHE = {}
@@ -17,6 +20,29 @@ def _setting(name, default):
     if not math.isfinite(value) or value <= 0:
         raise ValueError("invalid_remote_resource_setting")
     return value
+
+
+def _host_group(host):
+    # Exact enrolled host identifiers only, not physical-host proof.
+    host = host.rstrip(".").lower()
+    try:
+        host = ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+    if not host:
+        raise ValueError("invalid_resource_host")
+    return "host:" + hashlib.sha256(host.encode("utf-8")).hexdigest()
+
+
+def resource_identity(target_id):
+    """Conservative scheduling identity, never authorization."""
+    try:
+        target = registered_target(target_id)
+        if target.get("kind") != "ssh":
+            raise ValueError("not_ssh_target")
+        return _host_group(target["host"])
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        return "target:" + target_id
 
 
 def parse_observation(raw):
@@ -46,7 +72,6 @@ def dispatch_limit(observation, *, mutation=False):
 async def observe(target_id, scope_id):
     # Resolve authority each time even on a cache hit. Never use caller paths.
     # Cache identity includes enrolled endpoint and scope configuration.
-    start = time.monotonic()
     ttl = _setting("REGISTRY_REMOTE_RESOURCE_TTL_SECONDS", 30)
     timeout = _setting("REGISTRY_REMOTE_RESOURCE_TIMEOUT_SECONDS", 20)
     base = {"contract": CONTRACT, "target_id": target_id, "scope_id": scope_id,
@@ -56,6 +81,8 @@ async def observe(target_id, scope_id):
         target, scope = scope_for(target_id, scope_id, readback=True)
     except (ValueError, OSError, KeyError):
         return {**base, "state": "UNAVAILABLE", "reason": "scope_or_identity_unavailable"}
+    base["resource_group"] = _host_group(target["host"])
+    base["resource_identity_basis"] = "exact_enrolled_host_identifier"
     key = (target_id, scope_id, target["host"], target.get("port"), target["username"],
            scope["root"], scope.get("origin"), scope.get("staging_origin"), scope.get("environment"))
     lock = _LOCKS.setdefault(key, asyncio.Lock())
@@ -65,6 +92,7 @@ async def observe(target_id, scope_id):
         if old and now - old[0] < ttl:
             return {**old[1], "age_seconds": max(0, now - old[0]), "cached": True}
         try:
+            start = time.monotonic()
             async with asyncio.timeout(timeout):
                 root = await assert_scope(target, scope, deadline=time.monotonic() + timeout)
                 quoted = shlex.quote(root)

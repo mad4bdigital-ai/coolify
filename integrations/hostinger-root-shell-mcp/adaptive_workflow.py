@@ -397,7 +397,10 @@ def _external_activity():
                 from remote_transport import DURABLE_READBACK_OPERATIONS
                 readback = (data.get("job_kind") in ("inventory", "scoped_readback")
                             or (isinstance(operation, str) and operation in DURABLE_READBACK_OPERATIONS))
-                active.append({"job_id": directory.name, "kind": "readback" if readback else "shell"})
+                item = {"job_id": directory.name, "kind": "readback" if readback else "shell"}
+                if readback and isinstance(context.get("target_id"), str):
+                    item["target_id"] = context["target_id"]
+                active.append(item)
             elif state == "UNKNOWN":
                 unresolved += 1
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -456,7 +459,7 @@ def _active_claims():
     return active
 
 
-def _active_target_counts():
+def _active_target_counts(resolve_identity, external_active):
     counts = Counter()
     for record in _workflow_records():
         tasks = {task["id"]: task for task in record["intent"]["tasks"]}
@@ -465,7 +468,13 @@ def _active_target_counts():
                 continue
             kind, args = _operation(tasks[name], node["phase"])
             if kind != "shell":
-                counts[args["target_id"]] += 1
+                group = resolve_identity(args["target_id"])
+                previous = node["attempts"][-1].get("resource_group") if node["attempts"] else None
+                for identity in {group, previous} - {None}:
+                    counts[identity] += 1
+    for item in external_active:
+        if item["kind"] == "readback" and item.get("target_id"):
+            counts[resolve_identity(item["target_id"])] += 1
     return counts
 
 
@@ -500,7 +509,15 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
         deferred = {}
         external_active, external_unresolved = _external_activity()
         slots = max(0, slots - len(external_active))
-        target_counts = _active_target_counts() if observe_remote else Counter()
+        from remote_resources import resource_identity
+        identities = {}
+
+        def resolve_identity(target_id):
+            if target_id not in identities:
+                identities[target_id] = resource_identity(target_id)
+            return identities[target_id]
+
+        target_counts = _active_target_counts(resolve_identity, external_active) if observe_remote else Counter()
         observations = {}
         if slots <= 0:
             deferred["capacity"] = "no_available_dispatch_slot"
@@ -526,6 +543,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             if kind == "native" and submit_native is None:
                 deferred[name] = "native_adapter_unavailable"
                 continue
+            resource_group = None
             if observe_remote and kind != "shell":
                 from remote_resources import dispatch_limit
                 target_id, scope_id = args["target_id"], args["scope_id"]
@@ -536,12 +554,15 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                         observation, mutation=kind == "native")}
                 observation = observations[key]
                 limit = dispatch_limit(observation, mutation=kind == "native")
-                if target_counts[target_id] >= limit:
+                resource_group = resolve_identity(target_id)
+                if target_counts[resource_group] >= limit:
                     deferred[name] = "remote_resource_pressure" if observation.get("state") == "OBSERVED" else "remote_capacity_unverified"
                     continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
                        "state": "dispatching"}
+            if resource_group is not None:
+                attempt["resource_group"] = resource_group
             reserved, observed_active, observed_unresolved = _reserve_dispatch(
                 directory, record, name, node, attempt, kind)
             if not reserved:
@@ -570,7 +591,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             _save(directory, record)
             dispatched.append(name)
             if observe_remote and kind != "shell" and node["state"] in ACTIVE:
-                target_counts[args["target_id"]] += 1
+                target_counts[resource_group] += 1
             slots -= 1
             claims = _active_claims()
         if autonomous:
@@ -590,7 +611,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                                                     "remote_process_tree_verified": False, **capacity,
                                                     "remote_capacity_verified": False,
                                                     "remote_observations": list(observations.values()),
-                                                    "remote_accounting_scope": "registered_target_id_only"}}
+                                                    "remote_accounting_scope": "exact_enrolled_host_group_and_known_external_readbacks"}}
 
 
 def set_autorun(plan_id, enabled):

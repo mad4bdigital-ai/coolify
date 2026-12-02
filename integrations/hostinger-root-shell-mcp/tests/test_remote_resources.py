@@ -48,3 +48,18 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
                 rr, "ssh", new=AsyncMock()) as ssh:
             self.assertEqual((await rr.observe("fixture", "unknown"))["state"], "UNAVAILABLE")
             ssh.assert_not_awaited()
+
+
+    def test_exact_enrolled_host_group_across_ports_and_accounts(self):
+        targets = {"a": {"kind": "ssh", "host": "HOST.Example.", "port": 22, "username": "one"},
+                   "b": {"kind": "ssh", "host": "host.example", "port": 2222, "username": "two"},
+                   "c": {"kind": "ssh", "host": "other.example"}}
+        with patch.object(rr, "registered_target", side_effect=lambda name: targets[name]):
+            self.assertEqual(rr.resource_identity("a"), rr.resource_identity("b"))
+            self.assertNotEqual(rr.resource_identity("a"), rr.resource_identity("c"))
+        self.assertEqual(rr._host_group("2001:0db8::1"), rr._host_group("2001:db8::1"))
+
+    def test_unknown_identity_falls_back(self):
+        with patch.object(rr, "registered_target", side_effect=ValueError("not enrolled")):
+            self.assertEqual(rr.resource_identity("a"), "target:a")
+            self.assertNotEqual(rr.resource_identity("a"), rr.resource_identity("b"))
