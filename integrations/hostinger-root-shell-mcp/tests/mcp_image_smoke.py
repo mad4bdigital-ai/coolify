@@ -429,8 +429,10 @@ from pathlib import Path
 import server
 from shell_jobs import recover_active_jobs
 def fixture(command, key_path):
+    import shlex
     code = "from pathlib import Path; import time,sys; p=Path(sys.argv[1]); f=p.open('a'); f.write('started'+chr(10)); f.close(); time.sleep(4); print('restart_result')"
-    return [sys.executable, "-c", code, sys.argv[1]]
+    # Keep the actual wrapper contract: the final argument is a shell command.
+    return ["/bin/bash", "-c", shlex.join([sys.executable, "-c", code, sys.argv[1]])]
 server._root_shell_argv = fixture
 server.available_keys = lambda: {"fixture": Path("/fixture/key")}
 server.server.settings.host = "127.0.0.1"
