@@ -124,6 +124,82 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason"], "migration_staging_only")
         ssh.assert_not_awaited()
 
+    async def test_streamed_transfer_resumes_verified_partial_without_overwrite(self):
+        import subprocess
+        import shlex
+        from remote_transport import transfer_verified_local_artifact
+        payload = b"first checkpoint\x00\xffremaining artifact"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "wp-content/uploads/mad4b-central-transport"
+            parent.mkdir(parents=True)
+            source = root / "source"
+            source.write_bytes(payload)
+            dest = parent / "test.zip"
+            sent = []
+            async def local_ssh(target, command, **kwargs):
+                result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=5)
+                if result.returncode:
+                    raise ValueError("remote_execution_failed")
+                return result.stdout.decode().strip()
+            async def stream(target, command, handle, timeout):
+                remaining = handle.read()
+                sent.append(remaining)
+                # A disconnected first transport delivers only a prefix.
+                data = remaining[:12] if len(sent) == 1 else remaining
+                result = subprocess.run(["bash", "-c", command], input=data, capture_output=True, timeout=5)
+                if result.returncode or result.stdout != b"VERIFIED\n":
+                    raise ValueError("streamed_transfer_unconfirmed")
+            with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": tmp})), \
+                 patch("remote_transport.assert_scope", new=AsyncMock()), \
+                 patch("remote_transport.ssh", side_effect=local_ssh), \
+                 patch("remote_transport._stream_remaining_artifact", side_effect=stream):
+                first = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertEqual(first["state"], "OUTCOME_UNKNOWN")
+                self.assertFalse(dest.exists())
+                second = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertEqual(second["state"], "READBACK_VERIFIED")
+                self.assertEqual(second["resumed_bytes"], 12)
+                self.assertEqual(sent, [payload, payload[12:]])
+                self.assertEqual(dest.read_bytes(), payload)
+                again = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertTrue(again["idempotent"])
+                self.assertEqual(len(sent), 2)
+                dest.write_bytes(b"different")
+                conflict = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertEqual(conflict["state"], "OUTCOME_UNKNOWN")
+                self.assertEqual(dest.read_bytes(), b"different")
+
+    async def test_streamed_transfer_rejects_corrupt_checkpoint_without_sending(self):
+        import subprocess
+        from remote_transport import transfer_verified_local_artifact, _resume_transfer_command
+        payload = b"valid contents"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "wp-content/uploads/mad4b-central-transport"
+            parent.mkdir(parents=True)
+            source = root / "source"
+            source.write_bytes(payload)
+            dest = parent / "test.zip"
+            subprocess.run(["bash", "-c", _resume_transfer_command(str(dest), digest, len(payload))],
+                           check=True, capture_output=True)
+            next(parent.glob(".mad4b-transfer-*/partial")).write_bytes(b"wrong")
+            async def local_ssh(target, command, **kwargs):
+                result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=5)
+                if result.returncode:
+                    raise ValueError("remote_execution_failed")
+                return result.stdout.decode().strip()
+            with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": tmp})), \
+                 patch("remote_transport.assert_scope", new=AsyncMock()), \
+                 patch("remote_transport.ssh", side_effect=local_ssh), \
+                 patch("remote_transport._stream_remaining_artifact", new=AsyncMock()) as send:
+                result = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+            self.assertEqual(result["reason"], "remote_checkpoint_checksum_mismatch")
+            send.assert_not_awaited()
+            self.assertFalse(dest.exists())
+
     async def test_transfer_rejects_wrong_origin_before_creating_directory(self):
         fake_target = {"id": TARGET, "port": 65002}
         fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}

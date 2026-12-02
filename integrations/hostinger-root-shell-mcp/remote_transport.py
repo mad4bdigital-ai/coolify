@@ -1256,14 +1256,97 @@ async def remote_wordpress_maintenance(target_id: str, scope_id: str,
                 "reason": str(exc)[:120]}
 
 
+def _resume_transfer_command(destination, expected_sha256, total, *, offset=None, prefix=None):
+    """Fixed scoped staging directory, checked partial identity and no-clobber publication."""
+    if (not SHA256.fullmatch(expected_sha256) or type(total) is not int or total < 0
+            or (offset is not None and (type(offset) is not int or not 0 <= offset <= total
+                                       or not SHA256.fullmatch(prefix or "")))):
+        raise ValueError("invalid_transfer_checkpoint")
+    parent = str(Path(destination).parent)
+    name = hashlib.sha256((destination + "\0" + expected_sha256).encode()).hexdigest()
+    stage = parent + "/.mad4b-transfer-" + name
+    script = (
+        "set -eu; set -o pipefail; umask 077; "
+        "parent=" + shlex.quote(parent) + "; dest=" + shlex.quote(destination) + "; "
+        "stage=" + shlex.quote(stage) + "; "
+        '[[ "$(realpath -- "$parent")" = "$parent" ]] || exit 20; '
+        '[[ ! -L "$dest" ]] || exit 21; '
+        'if [[ -e "$dest" ]]; then '
+        '[[ -f "$dest" ]] || exit 21; '
+        'sha=$(sha256sum < "$dest"); '
+        '[[ "\u0024{sha%% *}" = ' + expected_sha256 + ' ]] || exit 21; '
+        'printf "VERIFIED\\n"; exit 0; fi; '
+        'mkdir -m 700 -- "$stage" 2>/dev/null || :; '
+        '[[ -d "$stage" && ! -L "$stage" && -O "$stage" '
+        '&& "$(stat -c %a "$stage")" = 700 ]] || exit 22; '
+        'exec 8< "$stage"; flock -x -w 10 8 || exit 23; '
+        'part="$stage/partial"; '
+        'if [[ ! -e "$part" && ! -L "$part" ]]; then (set -C; : > "$part"); fi; '
+        '[[ -f "$part" && ! -L "$part" && -O "$part" '
+        '&& "$(stat -c %a "$part")" = 600 ]] || exit 22; '
+        'size=$(stat -c %s "$part"); '
+        '[[ "$size" =~ ^[0-9]+$ ]] && (( size <= ' + str(total) + ' )) || exit 24; '
+        'sha=$(sha256sum < "$part"); sha="\u0024{sha%% *}"; '
+    )
+    if offset is None:
+        script += 'printf "PARTIAL %s %s\\n" "$size" "$sha"'
+    else:
+        script += (
+            '[[ "$size" = ' + str(offset) + ' && "$sha" = ' + prefix + ' ]] || exit 24; '
+            # A partial interrupted write is retained for the next explicit
+            # delivery. Do not append more than the intended remaining bytes.
+            'head -c ' + str(total - offset) + ' >> "$part"; '
+            '[[ "$(stat -c %s "$part")" = ' + str(total) + ' ]] || exit 25; '
+            'sha=$(sha256sum < "$part"); '
+            '[[ "\u0024{sha%% *}" = ' + expected_sha256 + ' ]] || exit 24; '
+            # Hard-link publication is atomic and never overwrites another
+            # writer's destination. Stage and destination share a filesystem.
+            'if ! ln -T -- "$part" "$dest"; then '
+            '[[ -f "$dest" && ! -L "$dest" ]] || exit 21; '
+            'sha=$(sha256sum < "$dest"); '
+            '[[ "\u0024{sha%% *}" = ' + expected_sha256 + ' ]] || exit 21; fi; '
+            'sha=$(sha256sum < "$dest"); '
+            '[[ "\u0024{sha%% *}" = ' + expected_sha256 + ' ]] || exit 26; '
+            'rm -- "$part"; printf "VERIFIED\\n"'
+        )
+    return "bash -c " + shlex.quote(script)
+
+
+def _hash_prefix(stream, size):
+    stream.seek(0)
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        block = stream.read(min(remaining, 1024 * 1024))
+        if not block:
+            raise ValueError("local_artifact_changed")
+        digest.update(block)
+        remaining -= len(block)
+    return digest.hexdigest()
+
+
+async def _stream_remaining_artifact(target, command, stream, timeout):
+    opts, destination = ssh_args(target)
+    proc = await asyncio.create_subprocess_exec(
+        "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
+        *opts, destination, command, stdin=stream,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        if proc.returncode != 0 or output != b"VERIFIED\n":
+            raise ValueError("streamed_transfer_unconfirmed")
+    except asyncio.TimeoutError:
+        raise ValueError("streamed_transfer_timeout") from None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
 async def transfer_verified_local_artifact(target_id: str, scope_id: str,
                                            local_path: str, filename: str,
                                            expected_sha256: str) -> dict:
-    """Deliver a locally assembled artifact over enrolled SSH/SCP.
-
-    Stream from disk rather than loading the complete artifact into memory.
-    The destination remains the site's isolated transport directory.
-    """
+    """Resume digest-pinned delivery over the existing enrolled SSH channel."""
     contract = "mad4b.registry-streamed-file-transfer.v1"
     dispatched = False
     try:
@@ -1275,56 +1358,45 @@ async def transfer_verified_local_artifact(target_id: str, scope_id: str,
         source = Path(local_path)
         if not source.is_file() or source.is_symlink():
             raise ValueError("local_artifact_not_found")
-        digest = hashlib.sha256()
-        with source.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                digest.update(block)
-        if digest.hexdigest() != expected_sha256:
-            raise ValueError("local_artifact_checksum_mismatch")
-        await assert_scope(target, scope)
-        parent = upload_dir(scope)
-        await ssh(target, "mkdir -p " + shlex.quote(parent))
-        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
-            raise ValueError("destination_scope_mismatch")
-        destination = parent + "/" + filename
-        present = await ssh(target, "test -f " + shlex.quote(destination) + " && echo exists || echo absent")
-        if present == "exists":
-            actual = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
-            if actual != expected_sha256:
-                raise ValueError("conflicting_artifact_exists")
-            return {"contract": contract, "state": "READBACK_VERIFIED",
-                    "idempotent": True, "sha256": actual, "remote_path": destination}
-        temp_remote = destination + ".upload-" + uuid.uuid4().hex
-        opts, dest = ssh_args(target)
-        dispatched = True
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "scp", "-B", "-P", str(target["port"] or 22),
-                *opts, str(source), dest + ":" + temp_remote,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=BACKUP_SECONDS)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                raise ValueError("streamed_transfer_timeout")
-            if proc.returncode != 0:
-                raise ValueError("streamed_transfer_failed")
-            actual = (await ssh(target, "sha256sum " + shlex.quote(temp_remote))).split()[0]
-            if actual != expected_sha256:
-                raise ValueError("remote_artifact_checksum_mismatch")
-            await ssh(target, "mv " + shlex.quote(temp_remote) + " " + shlex.quote(destination))
-            final = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
-            if final != expected_sha256:
+        with source.open("rb", buffering=0) as stream:
+            total = os.fstat(stream.fileno()).st_size
+            if _hash_prefix(stream, total) != expected_sha256:
+                raise ValueError("local_artifact_checksum_mismatch")
+            await assert_scope(target, scope)
+            parent = upload_dir(scope)
+            await ssh(target, "mkdir -p " + shlex.quote(parent))
+            if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+                raise ValueError("destination_scope_mismatch")
+            destination = parent + "/" + filename
+            deadline = time.monotonic() + BACKUP_SECONDS
+            dispatched = True
+            observed = await ssh(target, _resume_transfer_command(destination, expected_sha256, total),
+                                 timeout_seconds=remaining_readback_budget(deadline))
+            if observed == "VERIFIED":
+                return {"contract": contract, "state": "READBACK_VERIFIED",
+                        "idempotent": True, "sha256": expected_sha256, "remote_path": destination,
+                        "resumed_bytes": total, "transferred_bytes": 0}
+            match = re.fullmatch(r"PARTIAL ([0-9]+) ([0-9a-f]{64})", observed)
+            if not match:
+                raise ValueError("remote_checkpoint_unconfirmed")
+            offset, prefix = int(match[1]), match[2]
+            if not 0 <= offset <= total or _hash_prefix(stream, offset) != prefix:
+                raise ValueError("remote_checkpoint_checksum_mismatch")
+            # The same open descriptor supplies both the verified prefix
+            # and the remaining bytes. No command replay on interruption.
+            stream.seek(offset)
+            await _stream_remaining_artifact(target,
+                _resume_transfer_command(destination, expected_sha256, total, offset=offset, prefix=prefix),
+                stream, remaining_readback_budget(deadline))
+            final = await ssh(target, "test -f " + shlex.quote(destination)
+                              + " && test ! -L " + shlex.quote(destination)
+                              + " && sha256sum " + shlex.quote(destination),
+                              timeout_seconds=remaining_readback_budget(deadline))
+            if not final or final.split()[0] != expected_sha256:
                 raise ValueError("remote_readback_mismatch")
             return {"contract": contract, "state": "READBACK_VERIFIED",
-                    "idempotent": False, "sha256": final, "remote_path": destination}
-        finally:
-            # A failed cleanup must not conceal the original transport result.
-            try:
-                await ssh(target, "rm -f " + shlex.quote(temp_remote))
-            except (OSError, ValueError):
-                pass
+                    "idempotent": False, "sha256": expected_sha256, "remote_path": destination,
+                    "resumed_bytes": offset, "transferred_bytes": total - offset}
     except (OSError, ValueError, KeyError) as exc:
         return {"contract": contract, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
-                "reason": str(exc)[:120]}
+                "reason": str(exc)[:120], "automatic_retry": False}
