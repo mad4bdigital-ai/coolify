@@ -442,6 +442,76 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
 
 
+    async def test_slow_resource_observation_does_not_lock_independent_workflow(self):
+        import asyncio
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def probe(target, scope):
+            entered.set()
+            await release.wait()
+            return {"state": "UNAVAILABLE"}
+
+        pending = asyncio.create_task(w.advance(self.id, self.submit, self.submit, observe_remote=probe))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await self.advance(other)
+            self.assertEqual(result["dispatch"]["submitted_intents"], ["other"])
+            self.assertEqual(len(self.calls), 1)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        # Both reads share a target: the newly observed active job consumes
+        # the single conservative remote slot, preventing over-admission.
+        self.assertEqual(result["dispatch"]["submitted_intents"], [])
+        self.assertEqual(result["dispatch"]["deferred"]["a"], "remote_capacity_unverified")
+
+    async def test_revision_change_during_observation_prevents_stale_dispatch(self):
+        import asyncio
+        initial = self.create([read("a")])
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def probe(target, scope):
+            entered.set()
+            await release.wait()
+            return {"state": "UNAVAILABLE"}
+
+        pending = asyncio.create_task(w.advance(self.id, self.submit, self.submit, observe_remote=probe))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            extended = w.extend(self.id, "b"*32, initial["revision"], [read("b")], CATALOG)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result["revision"], extended["revision"])
+        self.assertEqual(result["dispatch"]["deferred"]["workflow"], "revision_changed_during_observation")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(set(result["nodes"]), {"a", "b"})
+
+    async def test_autorun_pause_during_observation_prevents_admission(self):
+        import asyncio
+        self.create([read("a")])
+        w.set_autorun(self.id, True)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def probe(target, scope):
+            entered.set()
+            await release.wait()
+            return {"state": "UNAVAILABLE"}
+
+        pending = asyncio.create_task(w.advance(self.id, self.submit, self.submit,
+                                                autonomous=True, observe_remote=probe))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            w.set_autorun(self.id, False)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result["autorun"]["state"], "paused")
+        self.assertEqual(self.calls, [])
+
     async def test_remote_pressure_isolated_by_target(self):
         from unittest.mock import AsyncMock
         other = {"id": "other", "kind": "readback", "args": {**READ, "target_id": "other", "scope_id": "other:site"}}

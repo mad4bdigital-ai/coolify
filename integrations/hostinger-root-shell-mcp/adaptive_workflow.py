@@ -649,25 +649,85 @@ def _active_target_counts(resolve_identity, external_active):
     return counts
 
 
+def _refresh_workflows(directory, record):
+    """Refresh local receipts only; caller holds the coordinator lock."""
+    for other in directory.parent.iterdir():
+        if not other.is_dir() or other.is_symlink():
+            continue
+        try:
+            jobs._path(other.name)
+        except ValueError:
+            continue
+        current = record if other == directory else _load(other)
+        if _refresh(current):
+            current["revision"] += 1
+            _save(other, current)
+
+
+def _observation_requests(record, submit_native):
+    """Snapshot only currently eligible, distinct scoped readbacks."""
+    from native_operations import ready, provider
+    budget, capacity = _capacity(None)
+    claims = _active_claims()
+    active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
+    external, _ = _external_activity()
+    slots = min(budget, capacity["local_concurrency_target"] - len(active)) - len(external)
+    plan_limit = record["intent"]["max_parallel"]
+    if plan_limit is not None:
+        slots = min(slots, plan_limit - sum(c[0] == record["plan_id"] for c in active))
+    if slots <= 0:
+        return []
+    keys = {}
+    for task in record["intent"]["tasks"]:
+        name = task["id"]
+        node = record["nodes"][name]
+        if node["state"] != "pending" or not all(
+                record["nodes"][dep]["state"] in SUCCESS for dep in task.get("depends_on", [])):
+            continue
+        kind, args = _operation(task, node["phase"])
+        if kind == "shell":
+            continue
+        other = [c for c in claims if c[:2] != (record["plan_id"], name)]
+        if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other):
+            continue
+        if kind == "native":
+            if (submit_native is None or not ready(args["operation"])
+                    or provider(args["operation"]) != "registry"
+                    or any(not _independent_effects(kind, args, c[2], c[4]) for c in other)):
+                continue
+        key = (args["target_id"], args["scope_id"])
+        keys.setdefault(key, kind == "native")
+    return list(keys)
+
+
 async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None):
     directory = _directory(plan_id)
+    observations = {}
+    snapshot_revision = None
+    if observe_remote:
+        # Only local checkpoint work is protected by this first lock.
+        with _lock():
+            record = _load(directory)
+            if autonomous and not record.get("autorun", {}).get("enabled"):
+                return _view(record)
+            _refresh_workflows(directory, record)
+            snapshot_revision = record["revision"]
+            keys = _observation_requests(record, submit_native)
+        from remote_resources import dispatch_limit
+        for target_id, scope_id in keys:
+            observation = await observe_remote(target_id, scope_id)
+            observations[(target_id, scope_id)] = {**observation,
+                "dispatch_limit": dispatch_limit(observation)}
     with _lock():
         record = _load(directory)
         if autonomous and not record.get("autorun", {}).get("enabled"):
             return _view(record)
-        # Refresh all existing plans to release settled claims without
-        # dispatching work belonging to another plan.
-        for other in directory.parent.iterdir():
-            if not other.is_dir() or other.is_symlink():
-                continue
-            try:
-                jobs._path(other.name)
-            except ValueError:
-                continue
-            current = record if other == directory else _load(other)
-            if _refresh(current):
-                current["revision"] += 1
-                _save(other, current)
+        if snapshot_revision is not None and record["revision"] != snapshot_revision:
+            return {**_view(record), "dispatch": {
+                "submitted_intents": [], "deferred": {"workflow": "revision_changed_during_observation"},
+                "remote_capacity_verified": False, "remote_observations": []}}
+        # Recompute all claims and budgets after the unlocked observations.
+        _refresh_workflows(directory, record)
         budget, capacity = _capacity(None)
         claims = _active_claims()
         # Unknown admissions can still represent running workers.
@@ -689,7 +749,6 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             return identities[target_id]
 
         target_counts = _active_target_counts(resolve_identity, external_active) if observe_remote else Counter()
-        observations = {}
         if slots <= 0:
             deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
@@ -724,9 +783,10 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 target_id, scope_id = args["target_id"], args["scope_id"]
                 key = (target_id, scope_id)
                 if key not in observations:
-                    observation = await observe_remote(target_id, scope_id)
-                    observations[key] = {**observation, "dispatch_limit": dispatch_limit(
-                        observation, mutation=kind == "native")}
+                    # A newly eligible task must not trigger remote I/O while
+                    # holding the coordinator lock. Observe on the next wave.
+                    deferred[name] = "resource_observation_required"
+                    continue
                 observation = observations[key]
                 limit = dispatch_limit(observation, mutation=kind == "native")
                 resource_group = resolve_identity(target_id)
