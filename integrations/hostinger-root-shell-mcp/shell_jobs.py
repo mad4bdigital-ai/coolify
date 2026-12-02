@@ -721,6 +721,7 @@ def run_worker(job_id):
                                 stderr=subprocess.PIPE, start_new_session=True)
         (directory / "child.pid").write_text(str(proc.pid))
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        dirty = set(buffers)
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
@@ -729,11 +730,14 @@ def run_worker(job_id):
         last_flush = 0.0
 
         def flush():
-            for name, data in buffers.items():
+            # Publish each stream initially, then only after new input.
+            # Idle polling must not repeatedly replace unchanged log files.
+            for name in tuple(dirty):
                 destination = directory / (name + ".log")
                 temporary = directory / (name + ".next")
-                temporary.write_bytes(data)
+                temporary.write_bytes(buffers[name])
                 os.replace(temporary, destination)
+                dirty.remove(name)
 
         try:
             while selector.get_map() or proc.poll() is None:
@@ -747,6 +751,7 @@ def run_worker(job_id):
                         key.fileobj.close()
                         continue
                     tail = buffers[key.data]
+                    dirty.add(key.data)
                     tail.extend(chunk)
                     if len(tail) > MAX_LOG_BYTES:
                         del tail[:-MAX_LOG_BYTES]
