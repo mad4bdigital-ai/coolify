@@ -113,7 +113,7 @@ class DurableJobTests(unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertEqual(state["state"], "completed")
-            self.assertEqual(state["stdout"], "survived restart\\n")
+            self.assertEqual(state["stdout"], "survived restart" + chr(10))
 
     def test_restart_worker_identity_requires_matching_boot_namespace_and_start(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
