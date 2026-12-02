@@ -194,3 +194,41 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(spawn.call_count, 1)
         self.assertEqual(report["submission_counts"]["rejected"], 1)
         self.assertEqual(again["items"][1]["admission"]["error"], "readback_preflight_denied")
+
+    def test_large_batch_page_preserves_full_summary_and_order(self):
+        jobs = [{"rejection": "fixture"} for _ in range(257)]
+        first = shell_jobs.start_batch(self.batch_id, jobs, page_limit=100)
+        second = shell_jobs.batch_status(self.batch_id, offset=100, limit=100)
+        last = shell_jobs.batch_status(self.batch_id, offset=200, limit=100)
+        self.assertEqual([len(x["items"]) for x in (first, second, last)], [100, 100, 57])
+        self.assertEqual([x["pagination"]["next_offset"] for x in (first, second, last)], [100, 200, None])
+        self.assertEqual([x["index"] for page in (first, second, last) for x in page["items"]], list(range(257)))
+        self.assertEqual(last["submission_counts"]["rejected"], 257)
+        self.assertEqual(last["summary"]["observation_count"], 257)
+
+    def test_interrupted_admission_never_replays_a_dispatched_member(self):
+        real_write = shell_jobs._write
+        def interrupted(path, data):
+            if path.parent == shell_jobs._batch_path(self.batch_id) and path.name != "manifest.json":
+                raise OSError("simulated response interruption")
+            return real_write(path, data)
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with patch.object(shell_jobs, "_write", side_effect=interrupted):
+                with self.assertRaises(OSError):
+                    shell_jobs.start_batch(self.batch_id, self.jobs)
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(report["submission_counts"]["submitted"], 1)
+        self.assertEqual(report["submission_counts"]["unknown"], 1)
+
+    def test_cancel_page_does_not_limit_cancellation_scope(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        for item in report["items"]:
+            (shell_jobs.ROOT / item["job_id"] / "worker.pid").unlink()
+        with patch.object(shell_jobs, "cancel", return_value={}) as cancel:
+            result = shell_jobs.cancel_batch(self.batch_id, offset=1, limit=1)
+        self.assertEqual(cancel.call_count, 2)
+        self.assertEqual(result["cancellation_attempt_count"], 2)
+        self.assertEqual(len(result["cancellation_attempts"]), 1)
+        self.assertEqual(result["items"][0]["index"], 1)

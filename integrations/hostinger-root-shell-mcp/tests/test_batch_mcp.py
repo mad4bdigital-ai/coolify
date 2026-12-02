@@ -23,13 +23,13 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         expected = {"batch_id": "a" * 32, "summary": {"application_effect_verified": False}}
         with patch.object(shell_jobs, "batch_status", return_value=expected) as status:
             self.assertEqual(handler("get_job_batch")("a" * 32), expected)
-        status.assert_called_once_with("a" * 32)
+        status.assert_called_once_with("a" * 32, offset=0, limit=100)
 
     async def test_cancel_delegates_without_blocking_event_loop(self):
         expected = {"cancellation_requested": True}
         with patch.object(shell_jobs, "cancel_batch", return_value=expected) as cancel:
             self.assertEqual(await handler("cancel_job_batch")("a" * 32), expected)
-        cancel.assert_called_once_with("a" * 32)
+        cancel.assert_called_once_with("a" * 32, offset=0, limit=100)
 
     async def test_errors_are_consistent_and_do_not_expose_paths(self):
         for failure, error in [(FileNotFoundError("private path"), "batch_not_found_or_invalid"),
@@ -77,3 +77,11 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(job["private_home"])
         self.assertEqual(job["argv"][-1], "realpath /fixture/site")
         self.assertIn("StrictHostKeyChecking=yes", job["argv"])
+
+    async def test_batch_page_boundary_is_validated_before_dispatch(self):
+        with patch.object(shell_jobs, "batch_status") as status, patch.object(shell_jobs, "cancel_batch") as cancel:
+            self.assertEqual(handler("get_job_batch")("a" * 32, -1, 10), {"error": "invalid_batch_page"})
+            self.assertEqual(await handler("cancel_job_batch")("a" * 32, 0, 1001), {"error": "invalid_batch_page"})
+            self.assertEqual(await handler("start_readback_batch")("a" * 32, [], 0), {"error": "invalid_batch_page"})
+        status.assert_not_called()
+        cancel.assert_not_called()

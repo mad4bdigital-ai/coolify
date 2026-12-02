@@ -999,7 +999,7 @@ def _batch_request_digest(request):
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def replay_batch(batch_id, request_identity):
+def replay_batch(batch_id, request_identity, *, page_limit=None):
     """Return an existing batch for the same request without dispatch or preflight."""
     directory = _batch_path(batch_id)
     if not directory.exists():
@@ -1007,16 +1007,17 @@ def replay_batch(batch_id, request_identity):
     manifest = json.loads((directory / "manifest.json").read_text())
     if not isinstance(manifest, dict) or manifest.get("request_sha256") != _batch_request_digest(request_identity):
         raise ValueError("batch_id_conflict")
-    return batch_status(batch_id)
+    return batch_status(batch_id, limit=page_limit)
 
 
-def start_batch(batch_id, jobs, *, request_identity=None):
+def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None):
     """Internal admission for already-authorized, prepared job arguments.
 
     A caller must apply the existing operation authorization before calling.
     This is not an MCP shell-command interface. The same batch identifier
     and payload never dispatch twice, including after a partial submission.
     """
+    _validate_batch_page(0, page_limit)
     directory = _batch_path(batch_id)
     if not isinstance(jobs, list) or not jobs:
         raise ValueError("empty_or_invalid_batch")
@@ -1046,7 +1047,7 @@ def start_batch(batch_id, jobs, *, request_identity=None):
             manifest = json.loads((directory / "manifest.json").read_text())
             if manifest.get("request_sha256") != digest:
                 raise ValueError("batch_id_conflict")
-            return batch_status(batch_id)
+            return batch_status(batch_id, limit=page_limit)
         identifiers = [uuid.uuid4().hex for _ in jobs]
         _write(directory / "manifest.json", {
             "contract": "registry.durable-job-batch.v1",
@@ -1081,11 +1082,18 @@ def start_batch(batch_id, jobs, *, request_identity=None):
             _write(directory / (job_id + ".json"), admission)
         finally:
             os.close(fd)
-    return batch_status(batch_id)
+    return batch_status(batch_id, limit=page_limit)
 
 
-def batch_status(batch_id):
-    """Read persisted membership and existing job evidence; never replay."""
+def _validate_batch_page(offset, limit):
+    if (type(offset) is not int or offset < 0
+            or (limit is not None and (type(limit) is not int or limit < 1))):
+        raise ValueError("invalid_batch_page")
+
+
+def batch_status(batch_id, *, offset=0, limit=None):
+    """Read a member page and full-batch summary; never replay."""
+    _validate_batch_page(offset, limit)
     directory = _batch_path(batch_id)
     manifest = json.loads((directory / "manifest.json").read_text())
     if (not isinstance(manifest, dict)
@@ -1097,37 +1105,46 @@ def batch_status(batch_id):
             or len(set(manifest["job_ids"])) != len(manifest["job_ids"])):
         raise ValueError("invalid_batch_manifest")
     counts = {"submitted": 0, "rejected": 0, "unknown": 0}
-    items, observations = [], []
-    for index, job_id in enumerate(manifest["job_ids"]):
-        _path(job_id)
-        try:
-            admission = json.loads((directory / (job_id + ".json")).read_text())
-            if not isinstance(admission, dict) or admission.get("state") not in counts:
-                raise ValueError("invalid_admission")
-        except (OSError, ValueError):
-            admission = {"state": "unknown"}
-        evidence = None
-        if admission["state"] != "rejected":
+    items = []
+
+    def observations():
+        for index, job_id in enumerate(manifest["job_ids"]):
+            _path(job_id)
             try:
-                evidence = status(job_id, include_logs=False)["execution_evidence"]
-                admission = {"state": "submitted"}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                evidence = _archived_batch_completion(directory, batch_id, job_id)
-                if evidence is not None:
+                admission = json.loads((directory / (job_id + ".json")).read_text())
+                if not isinstance(admission, dict) or admission.get("state") not in counts:
+                    raise ValueError("invalid_admission")
+            except (OSError, ValueError):
+                admission = {"state": "unknown"}
+            evidence = None
+            if admission["state"] != "rejected":
+                try:
+                    evidence = status(job_id, include_logs=False)["execution_evidence"]
                     admission = {"state": "submitted"}
-        counts[admission["state"]] += 1
-        items.append({"index": index, "job_id": job_id, "admission": admission,
-                      "execution_evidence": evidence})
-        observations.append(evidence)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    evidence = _archived_batch_completion(directory, batch_id, job_id)
+                    if evidence is not None:
+                        admission = {"state": "submitted"}
+            counts[admission["state"]] += 1
+            if index >= offset and (limit is None or index < offset + limit):
+                items.append({"index": index, "job_id": job_id, "admission": admission,
+                              "execution_evidence": evidence})
+            yield evidence
+    summary = summarize_execution_observations(observations())
+    total = len(manifest["job_ids"])
+    next_offset = offset + len(items)
     return {"contract": "registry.durable-job-batch.v1", "batch_id": batch_id,
             "items": items, "submission_counts": counts,
-            "summary": summarize_execution_observations(observations),
+            "summary": summary,
+            "pagination": {"total": total, "offset": offset, "returned": len(items),
+                           "next_offset": next_offset if next_offset < total else None},
             "automatic_retry": False,
             "cancellation_requested": (directory / "cancel-request.json").exists()}
 
 
-def cancel_batch(batch_id):
+def cancel_batch(batch_id, *, offset=0, limit=None):
     """Stop further admissions and delegate cancellation of active members."""
+    _validate_batch_page(offset, limit)
     directory = _batch_path(batch_id)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1142,19 +1159,24 @@ def cancel_batch(batch_id):
         os.close(fd)
     # Do not hold the admission lock during remote cancellation.
     results = []
+    attempt_count = 0
     for item in report["items"]:
         job_id = item["job_id"]
         evidence = item["execution_evidence"]
         if not evidence or evidence.get("execution_state") not in ("ACCEPTED", "RUNNING_REPORTED"):
             continue
+        attempt_count += 1
         try:
             result = cancel(job_id)
-            results.append({"job_id": job_id,
-                            "execution_evidence": result.get("execution_evidence"),
-                            "cancel_error": result.get("cancel_error")})
+            attempt = {"job_id": job_id,
+                       "execution_evidence": result.get("execution_evidence"),
+                       "cancel_error": result.get("cancel_error")}
         except (OSError, ValueError, KeyError, TypeError):
-            results.append({"job_id": job_id, "cancel_error": "cancellation_unconfirmed"})
-    return {**batch_status(batch_id), "cancellation_attempts": results}
+            attempt = {"job_id": job_id, "cancel_error": "cancellation_unconfirmed"}
+        if item["index"] >= offset and (limit is None or item["index"] < offset + limit):
+            results.append(attempt)
+    return {**batch_status(batch_id, offset=offset, limit=limit),
+            "cancellation_attempts": results, "cancellation_attempt_count": attempt_count}
 
 
 if __name__ == "__main__":

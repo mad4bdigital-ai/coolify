@@ -326,7 +326,7 @@ def cancel_shell_job(job_id: str) -> dict:
 
 
 @server.tool()
-async def start_readback_batch(batch_id: str, operations: list[dict[str, str]]) -> dict:
+async def start_readback_batch(batch_id: str, operations: list[dict[str, str]], page_size: int = 100) -> dict:
     """Submit existing scoped readbacks only: site_root, wp_cli_version, file_sha256.
 
     Each item has target_id, scope_id, operation, and optional filename.
@@ -334,6 +334,8 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str]]) 
     """
     from shell_jobs import replay_batch, start_batch
     from remote_transport import prepare_durable_readback
+    if type(page_size) is not int or not 1 <= page_size <= 1000:
+        return {"error": "invalid_batch_page"}
     if not isinstance(operations, list) or not operations:
         return {"error": "empty_or_invalid_batch"}
     if any(not isinstance(item, dict) or not all(isinstance(k, str) and isinstance(v, str)
@@ -341,7 +343,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str]]) 
         return {"error": "invalid_batch_shape"}
     identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
     try:
-        existing = await asyncio.to_thread(replay_batch, batch_id, identity)
+        existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
         if existing is not None:
             return existing
         jobs = []
@@ -357,7 +359,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str]]) 
                 jobs.append(await prepare_durable_readback(**item))
             except (OSError, ValueError, KeyError, IndexError):
                 jobs.append({"rejection": "readback_preflight_denied"})
-        return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity)
+        return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity, page_limit=page_size)
     except ValueError as exc:
         return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
     except OSError:
@@ -365,11 +367,13 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str]]) 
 
 
 @server.tool()
-def get_job_batch(batch_id: str) -> dict:
+def get_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> dict:
     """Return a durable batch's member identifiers and execution evidence, without logs."""
     from shell_jobs import batch_status
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+        return {"error": "invalid_batch_page"}
     try:
-        return batch_status(batch_id)
+        return batch_status(batch_id, offset=offset, limit=limit)
     except (FileNotFoundError, ValueError):
         return {"error": "batch_not_found_or_invalid"}
     except OSError:
@@ -377,11 +381,13 @@ def get_job_batch(batch_id: str) -> dict:
 
 
 @server.tool()
-async def cancel_job_batch(batch_id: str) -> dict:
+async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> dict:
     """Request cancellation of a durable batch through existing job cancellation."""
     from shell_jobs import cancel_batch
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+        return {"error": "invalid_batch_page"}
     try:
-        return await asyncio.to_thread(cancel_batch, batch_id)
+        return await asyncio.to_thread(cancel_batch, batch_id, offset=offset, limit=limit)
     except (FileNotFoundError, ValueError):
         return {"error": "batch_not_found_or_invalid"}
     except OSError:
