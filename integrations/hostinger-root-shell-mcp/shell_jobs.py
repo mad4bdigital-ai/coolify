@@ -237,23 +237,27 @@ def _remote_cancel(argv, job_id):
 
 
 def start(argv, timeout_seconds, key_name):
+    return _admit_job(argv, timeout_seconds, key_name)
+
+
+def _admit_job(argv, timeout_seconds, key_name, *, job_id=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None):
     _prune()
     capacity = resource_status()
     if not capacity["capacity_available"]:
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
-    job_id = uuid.uuid4().hex
+    job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
@@ -592,7 +596,7 @@ def _worker_identity(pid):
     }, fields[0]
 
 
-def status(job_id):
+def status(job_id, *, include_logs=True):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
     receipt_present, record_issues = _merge_job_receipt(directory, data)
@@ -618,20 +622,21 @@ def status(job_id):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
-    for stream in ("stdout", "stderr"):
-        path = directory / (stream + ".log")
-        try:
-            with path.open("rb") as handle:
-                # Measure the same inode we read, even during atomic log rotation.
-                size = os.fstat(handle.fileno()).st_size
-                handle.seek(max(0, size - MAX_BYTES))
-                data[stream] = handle.read(MAX_BYTES).decode("utf-8", "replace")
-                data[stream + "_retained_bytes"] = size
-                data[stream + "_response_truncated"] = size > MAX_BYTES
-        except FileNotFoundError:
-            data[stream] = ""
-            data[stream + "_retained_bytes"] = 0
-            data[stream + "_response_truncated"] = False
+    if include_logs:
+        for stream in ("stdout", "stderr"):
+            path = directory / (stream + ".log")
+            try:
+                with path.open("rb") as handle:
+                    # Measure the same inode we read, even during atomic log rotation.
+                    size = os.fstat(handle.fileno()).st_size
+                    handle.seek(max(0, size - MAX_BYTES))
+                    data[stream] = handle.read(MAX_BYTES).decode("utf-8", "replace")
+                    data[stream + "_retained_bytes"] = size
+                    data[stream + "_response_truncated"] = size > MAX_BYTES
+            except FileNotFoundError:
+                data[stream] = ""
+                data[stream + "_retained_bytes"] = 0
+                data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
     data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
     issues = list(dict.fromkeys(data["diagnostics"]["issues"] + record_issues))
@@ -892,6 +897,109 @@ def recover_active_jobs():
                 "state": "recovery_required", "recovery_error": type(exc).__name__
             })
     return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
+
+
+
+def _batch_path(batch_id):
+    # Reuse the strict opaque identifier validation; keep batch records out
+    # of the existing worker recovery and job history scans.
+    _path(batch_id)
+    return ROOT / "_batches" / batch_id
+
+
+def start_batch(batch_id, jobs):
+    """Internal admission for already-authorized, prepared job arguments.
+
+    A caller must apply the existing operation authorization before calling.
+    This is not an MCP shell-command interface. The same batch identifier
+    and payload never dispatch twice, including after a partial submission.
+    """
+    directory = _batch_path(batch_id)
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("empty_or_invalid_batch")
+    for job in jobs:
+        if (not isinstance(job, dict)
+                or set(job) != {"argv", "timeout_seconds", "key_name"}
+                or not isinstance(job["argv"], list) or not job["argv"]
+                or not all(isinstance(arg, str) and arg for arg in job["argv"])
+                or type(job["timeout_seconds"]) is not int
+                or not isinstance(job["key_name"], str)):
+            raise ValueError("invalid_prepared_job")
+    digest = hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Claim and publish intent before any worker can start. An interrupted
+    # publisher never resumes execution automatically.
+    fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            manifest = json.loads((directory / "manifest.json").read_text())
+            if manifest.get("request_sha256") != digest:
+                raise ValueError("batch_id_conflict")
+            return batch_status(batch_id)
+        identifiers = [uuid.uuid4().hex for _ in jobs]
+        _write(directory / "manifest.json", {
+            "contract": "registry.durable-job-batch.v1",
+            "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        os.fsync(fd)
+        manifest_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(manifest_fd)
+        finally:
+            os.close(manifest_fd)
+    finally:
+        os.close(fd)
+    for job_id, job in zip(identifiers, jobs):
+        try:
+            result = _admit_job(**job, job_id=job_id)
+            admission = {"state": "rejected" if result.get("state") == "rejected" else "submitted"}
+            if admission["state"] == "rejected":
+                admission["error"] = result.get("error", "admission_rejected")
+        except Exception:
+            # Admission may have started a worker before raising.
+            admission = {"state": "unknown", "error": "admission_unconfirmed"}
+        _write(directory / (job_id + ".json"), admission)
+    return batch_status(batch_id)
+
+
+def batch_status(batch_id):
+    """Read persisted membership and existing job evidence; never replay."""
+    directory = _batch_path(batch_id)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    if (manifest.get("contract") != "registry.durable-job-batch.v1"
+            or manifest.get("batch_id") != batch_id
+            or not isinstance(manifest.get("job_ids"), list)
+            or not manifest["job_ids"]):
+        raise ValueError("invalid_batch_manifest")
+    counts = {"submitted": 0, "rejected": 0, "unknown": 0}
+    items, observations = [], []
+    for index, job_id in enumerate(manifest["job_ids"]):
+        _path(job_id)
+        try:
+            admission = json.loads((directory / (job_id + ".json")).read_text())
+            if not isinstance(admission, dict) or admission.get("state") not in counts:
+                raise ValueError("invalid_admission")
+        except (OSError, ValueError):
+            admission = {"state": "unknown"}
+        evidence = None
+        if admission["state"] != "rejected":
+            try:
+                evidence = status(job_id, include_logs=False)["execution_evidence"]
+                admission = {"state": "submitted"}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        counts[admission["state"]] += 1
+        items.append({"index": index, "job_id": job_id, "admission": admission,
+                      "execution_evidence": evidence})
+        observations.append(evidence)
+    return {"contract": "registry.durable-job-batch.v1", "batch_id": batch_id,
+            "items": items, "submission_counts": counts,
+            "summary": summarize_execution_observations(observations),
+            "automatic_retry": False}
 
 
 if __name__ == "__main__":

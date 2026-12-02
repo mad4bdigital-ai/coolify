@@ -1,0 +1,75 @@
+"""Offline bulk admission contract: no remote SSH execution."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import shell_jobs
+
+
+class BulkJobTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = patch.object(shell_jobs, "ROOT", Path(tmp.name))
+        root.start()
+        self.addCleanup(root.stop)
+        self.batch_id = "a" * 32
+        self.jobs = [
+            {"argv": ["ssh", "fixture", "read-one"], "timeout_seconds": 10, "key_name": "fixture"},
+            {"argv": ["ssh", "fixture", "read-two"], "timeout_seconds": 10, "key_name": "fixture"},
+        ]
+
+    def test_batch_uses_independent_durable_job_ids_and_replays_without_spawn(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            first = shell_jobs.start_batch(self.batch_id, self.jobs)
+            second = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(first["batch_id"], self.batch_id)
+        self.assertEqual([x["job_id"] for x in first["items"]], [x["job_id"] for x in second["items"]])
+        self.assertEqual(len({x["job_id"] for x in first["items"]}), 2)
+        self.assertEqual(spawn.call_count, 2)
+        for item in first["items"]:
+            self.assertTrue((shell_jobs.ROOT / item["job_id"] / "input.json").is_file())
+
+    def test_conflicting_request_does_not_dispatch(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            shell_jobs.start_batch(self.batch_id, self.jobs)
+            with self.assertRaisesRegex(ValueError, "batch_id_conflict"):
+                shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        self.assertEqual(spawn.call_count, 2)
+
+    def test_storage_rejection_is_per_item_and_persisted(self):
+        disk = type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(report["submission_counts"]["rejected"], 2)
+        self.assertEqual(shell_jobs.batch_status(self.batch_id)["submission_counts"]["rejected"], 2)
+        spawn.assert_not_called()
+
+    def test_missing_receipt_is_unknown_and_never_replayed(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+            job = shell_jobs.ROOT / report["items"][0]["job_id"]
+            (job / "status.json").unlink()
+            again = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        self.assertEqual(again["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+        self.assertFalse(again["summary"]["all_reported_completed"])
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_status_uses_existing_evidence_without_log_payload(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        (job / "stdout.log").write_text("private fixture")
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertTrue(report["summary"]["all_reported_completed"])
+        self.assertNotIn("private fixture", json.dumps(report))
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_invalid_batch_id_and_empty_submission(self):
+        with self.assertRaises(ValueError):
+            shell_jobs.start_batch("../bad", self.jobs)
+        with self.assertRaises(ValueError):
+            shell_jobs.start_batch(self.batch_id, [])

@@ -340,3 +340,8 @@ container restart behavior, deployed image identity, remote process-tree
 termination, distributed write conflict detection, or application effects.
 No adaptive dispatch, automatic replay, new channel authorization, or live
 deployment is supplied by this diagnostic extension.
+
+
+### Internal durable batch admission
+
+`shell_jobs.start_batch(batch_id, jobs)` accepts a nonempty list of already-authorized prepared job arguments (`argv`, `timeout_seconds`, `key_name`). It is an internal API, not an exposed MCP operation. The caller supplies a stable 32-character lowercase hexadecimal batch identifier and must apply the existing operation policy before admission. The same ID and payload return existing evidence without redispatch; a conflicting payload is rejected. Each item is admitted using the existing job capacity checks and receives a distinct preallocated job ID. A storage rejection is recorded independently. An interrupted submission is not replayed: unconfirmed items stay unknown. `batch_status(batch_id)` reads membership and existing job evidence without returning logs; existing history pruning may make old job evidence unavailable. The summary includes rejected items as unknown execution evidence, separately from admission counts. No process exit proves a remote application effect. Batch records live on the existing private job volume; retention and scoped MCP integration are separate follow-up work. No scheduler, worker type, or authorization change is introduced.
