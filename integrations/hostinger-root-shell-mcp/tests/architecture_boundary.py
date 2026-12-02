@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = {"adaptive_workflow", "shell_jobs", "ssh_binding", "chunk_transport",
-        "remote_resources"}
+        "remote_resources", "store_events"}
 APPLICATION = {"application_operations", "wordpress_scripts", "batch_reconciliation",
                "media_reconciliation", "sql_artifact_transport", "remote_transport"}
 LEGACY_INTERFACES = set()

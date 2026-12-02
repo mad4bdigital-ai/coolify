@@ -680,3 +680,7 @@ The three legacy core-to-application import exceptions were removed. `readback_o
 ### In-flight identity and scheduler notifications
 
 Equivalent independently registered readbacks defer within a single plan as well as across plans while a matching attempt is dispatching or running. Each task retains its own fresh execution and receipt; no result reuse or automatic mutation replay is introduced. Unknown attempts and unavailable identities do not suppress fresh reads. Scheduler registrations are protected by a process-local lock, and successful explicit claim reconciliation wakes other enabled plans without enabling the reconciled plan. Periodic scans remain authoritative for cross-process worker receipts.
+
+### Cross-process scheduler wake hints
+
+On Linux, a single nonblocking inotify descriptor watches the existing durable job store directory. Publishing the first result receipt, local drain evidence, remote state observation or recovered remote receipt touches the store directory to wake the coordinator. No job payload, additional service, socket, or execution authority is introduced. The event is only a hint to rescan the durable records under existing locks. Unavailable inotify, missing store, notification failure and watch invalidation fall back to periodic scans; the watcher is retried on subsequent scans and closed on cancellation. The process-local telemetry counter `scheduler_store_wakeup` records callbacks without request data.

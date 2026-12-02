@@ -286,11 +286,18 @@ def _prepare_json_record(directory, data, *, max_bytes=None):
     return temp
 
 
+def _notify_evidence_change():
+    from store_events import notify
+    notify(ROOT)
+
+
 def _write(path, data):
     # Unique temporary files prevent concurrent status writers sharing an inode.
     temp = _prepare_json_record(path.parent, data)
     try:
         os.replace(temp, path)
+        if path.name in ("local-drain.json", "remote-state-observation.json"):
+            _notify_evidence_change()
     finally:
         temp.unlink(missing_ok=True)
 
@@ -305,6 +312,7 @@ def _publish_result(directory, data):
     try:
         # A hard link is atomic and fails if another writer won the race.
         os.link(temp, result)
+        _notify_evidence_change()
         return True
     except FileExistsError:
         return False
@@ -735,6 +743,7 @@ def recover_remote_receipt(job_id):
     try:
         try:
             os.link(temp, target)
+            _notify_evidence_change()
         except FileExistsError:
             existing = json.loads(target.read_text())
             if existing != result:

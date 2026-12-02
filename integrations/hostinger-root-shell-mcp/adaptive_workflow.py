@@ -33,6 +33,7 @@ _METRIC_NAMES = frozenset({
     "advance_manual", "advance_autonomous", "dispatch_attempt", "submission_exception",
     "dispatch_unknown_observed", "lock_contention", "scheduler_wakeup",
     "scheduler_idle_scan", "scheduler_active_scan", "scheduler_scan_error",
+    "scheduler_store_wakeup",
     "defer_capacity", "defer_conflict", "defer_equivalent_readback",
     "defer_adapter", "defer_provider", "defer_observation", "defer_revision",
 })
@@ -1249,8 +1250,8 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, 
     return reports
 
 
-# Notifications are local to the service; periodic scans remain authoritative
-# for cross-process changes and durable worker receipts.
+# Notifications are hints only; periodic scans remain authoritative for
+# cross-process changes, missed notifications and durable worker receipts.
 _scheduler_events = set()
 _scheduler_events_lock = threading.Lock()
 
@@ -1281,10 +1282,18 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
     registration = (asyncio.get_running_loop(), event)
     with _scheduler_events_lock:
         _scheduler_events.add(registration)
+    from store_events import StoreWake
+
+    def store_wakeup():
+        _count("scheduler_store_wakeup")
+        event.set()
+
+    watcher = StoreWake(jobs.ROOT, registration[0], store_wakeup)
     delay = poll_seconds
     try:
         while True:
             event.clear()
+            watcher.start()
             reports = None
             try:
                 reports = await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, report_scan_errors=True)
@@ -1301,8 +1310,11 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
             except asyncio.TimeoutError:
                 pass
     finally:
-        with _scheduler_events_lock:
-            _scheduler_events.discard(registration)
+        try:
+            watcher.close()
+        finally:
+            with _scheduler_events_lock:
+                _scheduler_events.discard(registration)
 
 
 def reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id):
