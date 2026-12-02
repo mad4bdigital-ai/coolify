@@ -11,6 +11,10 @@ services:
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
       INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
       MIGRATION_CHUNK_WORKSPACE: "/run/mad4b/migration-chunks"
+      SHELL_JOB_LOG_BYTES: "${SHELL_JOB_LOG_BYTES:-2097152}"
+      SHELL_JOB_RESPONSE_BYTES: "${SHELL_JOB_RESPONSE_BYTES:-262144}"
+      SHELL_JOB_HISTORY_TARGET: "${SHELL_JOB_HISTORY_TARGET:-500}"
+      SHELL_JOB_MIN_FREE_BYTES: "${SHELL_JOB_MIN_FREE_BYTES:-67108864}"
     volumes:
       # Long-form binds prevent Coolify from interpreting placeholder text as
       # Docker's short source:target:mode syntax. No auto-created key paths.
