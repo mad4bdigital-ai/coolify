@@ -674,6 +674,63 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(report["reason"], "job_store_unreadable")
             self.assertEqual(report["health"], "unavailable")
 
+    def test_observation_summary_preserves_individual_outcome_counts(self):
+        def observed(state, receipt):
+            return {"contract": "registry.execution-evidence.v1",
+                    "execution_state": state, "receipt_state": receipt}
+        observations = [
+            observed("ACCEPTED", "PENDING"),
+            observed("RUNNING_REPORTED", "PENDING"),
+            observed("COMPLETED", "AVAILABLE"),
+            observed("FAILED_REPORTED", "AVAILABLE"),
+            observed("CANCELLATION_REPORTED", "AVAILABLE"),
+            observed("UNKNOWN", "INVALID"),
+        ]
+        before = json.dumps(observations)
+        with patch.object(shell_jobs, "status") as lookup, \
+             patch.object(shell_jobs.subprocess, "run") as remote, \
+             patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            summary = shell_jobs.summarize_execution_observations(observations)
+        self.assertEqual(summary["observation_count"], 6)
+        self.assertEqual(summary["execution_state_counts"], {
+            "ACCEPTED": 1, "RUNNING_REPORTED": 1, "COMPLETED": 1,
+            "FAILED_REPORTED": 1, "CANCELLATION_REPORTED": 1, "UNKNOWN": 1,
+        })
+        self.assertFalse(summary["all_reported_completed"])
+        self.assertFalse(summary["application_effect_verified"])
+        self.assertFalse(summary["automatic_retry"])
+        self.assertEqual(json.dumps(observations), before)
+        lookup.assert_not_called()
+        remote.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_observation_summary_does_not_promote_invalid_evidence(self):
+        valid = {"contract": "registry.execution-evidence.v1",
+                 "execution_state": "COMPLETED", "receipt_state": "AVAILABLE"}
+        observations = [
+            None, [], {},
+            {**valid, "contract": "unknown"},
+            {**valid, "execution_state": []},
+            {**valid, "receipt_state": "INVALID"},
+            {**valid, "receipt_state": "MISSING"},
+            {**valid, "execution_state": "RUNNING_REPORTED"},
+        ]
+        report = shell_jobs.summarize_execution_observations(observations)
+        self.assertEqual(report["execution_state_counts"]["UNKNOWN"], len(observations))
+        self.assertFalse(report["all_reported_completed"])
+
+    def test_observation_summary_distinguishes_empty_and_reported_completion(self):
+        empty = shell_jobs.summarize_execution_observations([])
+        self.assertFalse(empty["all_reported_completed"])
+        self.assertEqual(empty["observation_count"], 0)
+        complete = shell_jobs.summarize_execution_observations([{
+            "contract": "registry.execution-evidence.v1",
+            "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+        }])
+        self.assertTrue(complete["all_reported_completed"])
+        self.assertFalse(complete["application_effect_verified"])
+        self.assertFalse(complete["automatic_retry"])
+
     def test_local_health_reports_capacity_shortage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()):
