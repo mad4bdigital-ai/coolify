@@ -122,12 +122,23 @@ def _path(job_id):
         raise ValueError("invalid_job_id")
     return ROOT / job_id
 
-def _prepare_json_record(directory, data):
+def _prepare_json_record(directory, data, *, max_bytes=None):
     """Prepare a complete private JSON record before atomic publication."""
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
         temp = Path(handle.name)
         try:
-            json.dump(data, handle)
+            if max_bytes is None:
+                json.dump(data, handle)
+            else:
+                # Default ASCII JSON encoding makes the character count
+                # exactly the persisted UTF-8 byte count. Do not materialize
+                # a second complete copy just to calculate its size.
+                remaining = max_bytes
+                for chunk in json.JSONEncoder().iterencode(data):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise OSError("insufficient_inventory_result_storage")
+                    handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
         except BaseException:
@@ -752,18 +763,30 @@ async def execute_inventory_readback(job_id, request, *, stop_check=None, deadli
     if result["state"] == "VERIFIED" and (result.get("scope") != request["scope_id"]
             or result.get("operation") != request["operation"]):
         raise ValueError("inventory_job_identity_mismatch")
-    # Use the existing private atomic record writer, never a truncated log.
-    # Check the available capacity before publication, without a fixed result
-    # size ceiling; concurrent disk exhaustion remains a write failure.
-    encoded = json.dumps(result)
+    # Serialize once into a private temporary record within the available
+    # storage budget, then publish atomically only after a second check.
+    # Concurrent writers can still exhaust shared storage; never claim
+    # that this free-space observation is a global reservation.
     disk = os.statvfs(directory)
-    if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES + len(encoded):
+    available = disk.f_bavail * disk.f_frsize - MIN_FREE_BYTES
+    if available <= 0:
         raise OSError("insufficient_inventory_result_storage")
     if stop_check is not None:
         stop_check()
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("inventory_deadline_exhausted")
-    _write(directory / "inventory-result.json", result)
+    temp = _prepare_json_record(directory, result, max_bytes=available)
+    try:
+        disk = os.statvfs(directory)
+        if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES:
+            raise OSError("insufficient_inventory_result_storage")
+        if stop_check is not None:
+            stop_check()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("inventory_deadline_exhausted")
+        os.replace(temp, directory / "inventory-result.json")
+    finally:
+        temp.unlink(missing_ok=True)
     if deadline is not None and time.monotonic() >= deadline:
         # A complete artifact may be available, but do not report an
         # on-budget completion after synchronous persistence exceeded it.

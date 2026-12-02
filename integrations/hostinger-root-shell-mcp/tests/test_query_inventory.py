@@ -221,3 +221,60 @@ class InventoryBudgetBoundaryTests(unittest.IsolatedAsyncioTestCase):
         samples = [{"elapsed_seconds": 30, "payload_bytes": 100000}] * 3
         self.assertEqual(remote_transport.resolve_readback_timeout("query_inventory", {},
                          observations=samples, expected_payload_bytes=10**500), 86400)
+
+
+class InventoryStorageBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_streamed_record_matches_original_json_encoding(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        data = {"items": [{"name": "مرحبا 🚀" * 1000, "id": i} for i in range(10)]}
+        encoded = json.dumps(data).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = shell_jobs._prepare_json_record(Path(tmp), data, max_bytes=len(encoded))
+            self.assertEqual(path.read_bytes(), encoded)
+            path.unlink()
+            with self.assertRaisesRegex(OSError, "insufficient_inventory_result_storage"):
+                shell_jobs._prepare_json_record(Path(tmp), data, max_bytes=len(encoded)-1)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    async def test_insufficient_storage_never_publishes_partial_inventory_artifact(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        job_id = "d" * 32
+        request = {"target_id": "site", "scope_id": "site:staging:example",
+                   "operation": "query_inventory", "post_id": 0}
+        response = {"contract": "mad4b.registry-remote-wpcli.v1", "state": "VERIFIED",
+                    "scope": request["scope_id"], "operation": request["operation"],
+                    "result": {"items": [{"name": "X" * 10000}]}, "mutation_performed": False}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch(
+                "remote_transport.remote_wpcli", new=AsyncMock(return_value=response)):
+            directory = Path(tmp) / job_id
+            directory.mkdir()
+            disk = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 100, "f_frsize": 1})()
+            with patch.object(shell_jobs.os, "statvfs", return_value=disk):
+                with self.assertRaisesRegex(OSError, "insufficient_inventory_result_storage"):
+                    await shell_jobs.execute_inventory_readback(job_id, request)
+            self.assertEqual(list(directory.iterdir()), [])
+
+    async def test_free_space_drop_before_publication_discards_temporary_record(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        job_id = "e" * 32
+        request = {"target_id": "site", "scope_id": "site:staging:example",
+                   "operation": "query_inventory", "post_id": 0}
+        response = {"contract": "mad4b.registry-remote-wpcli.v1", "state": "VERIFIED",
+                    "scope": request["scope_id"], "operation": request["operation"],
+                    "result": {"items": []}, "mutation_performed": False}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch(
+                "remote_transport.remote_wpcli", new=AsyncMock(return_value=response)):
+            directory = Path(tmp) / job_id
+            directory.mkdir()
+            before = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 10000, "f_frsize": 1})()
+            after = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES - 1, "f_frsize": 1})()
+            with patch.object(shell_jobs.os, "statvfs", side_effect=[before, after]):
+                with self.assertRaisesRegex(OSError, "insufficient_inventory_result_storage"):
+                    await shell_jobs.execute_inventory_readback(job_id, request)
+            self.assertEqual(list(directory.iterdir()), [])
