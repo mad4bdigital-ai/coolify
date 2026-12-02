@@ -291,7 +291,7 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
 @server.tool()
 def get_shell_job(job_id: str, stream: str = "", offset: int = 0,
                   limit: int = 4096, snapshot: str = "") -> dict:
-    """Poll job state or page its retained stdout/stderr using a snapshot token.
+    """Poll job state or page stdout, stderr or a verified inventory artifact using a snapshot token.
 
     Omit stream for the existing status response. For a log page, use its
     next_offset and snapshot in the next request. A changed snapshot requires
@@ -330,7 +330,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                                page_size: int = 100, default_timeout_seconds: int | None = None) -> dict:
     """Submit registered scoped readbacks. Discover capabilities with get_readback_operation_catalog.
 
-    Each item has target_id, scope_id, operation, registered parameters and optional timeout_seconds.
+    Each item has target_id, scope_id, operation, registered parameters and optional timeout_seconds. Inventory operations also accept an optional expected_payload_bytes timing and storage hint.
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
