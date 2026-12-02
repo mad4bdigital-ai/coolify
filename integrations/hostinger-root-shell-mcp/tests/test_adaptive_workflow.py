@@ -62,6 +62,40 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    async def test_deployment_observation_distinguishes_active_and_unresolved(self):
+        self.create([read("a")])
+        w.set_autorun(self.id, True)
+        await self.advance()
+        health = {"health": "attention_required", "jobs_seen": 7,
+                  "state_counts": {"running": 1, "recovery_required": 2},
+                  "execution_state_counts": {"RUNNING_REPORTED": 1, "UNKNOWN": 2},
+                  "jobs_with_evidence_gaps": 1, "capacity": {"capacity_available": True}}
+        before = (w._directory(self.id) / "checkpoint.json").read_bytes()
+        with patch.object(jobs, "local_health_summary", return_value=health):
+            report = w.deployment_observation()
+        self.assertEqual(report["active_jobs_observed"], 1)
+        self.assertEqual(report["unknown_execution_jobs"], 2)
+        self.assertEqual(report["active_workflow_tasks"], 1)
+        self.assertEqual(report["autorun_enabled_plans"], 1)
+        self.assertIn("active_execution_observed", report["reasons"])
+        self.assertIn("unresolved_execution_evidence", report["reasons"])
+        self.assertFalse(report["deployment_authorized"])
+        self.assertFalse(report["drain_lock_held"])
+        self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_deployment_observation_never_certifies_unavailable_snapshot(self):
+        health = {"health": "unavailable", "jobs_seen": 0, "state_counts": {},
+                  "execution_state_counts": {}, "jobs_with_evidence_gaps": 0, "capacity": None}
+        with patch.object(jobs, "local_health_summary", return_value=health):
+            with patch.object(w, "_checkpoint_and_wave_telemetry", side_effect=OSError("fixture")):
+                report = w.deployment_observation()
+        self.assertEqual(report["state"], "ATTENTION_REQUIRED")
+        self.assertIn("workflow_observation_incomplete", report["reasons"])
+        self.assertIn("job_store_observation_unavailable", report["reasons"])
+        self.assertFalse(report["deployment_authorized"])
+        self.assertEqual(self.calls, [])
+
     async def test_retention_preserves_checkpoint_and_active_fence(self):
         self.create([read("a"), read("b", ("a",))])
         await self.advance()

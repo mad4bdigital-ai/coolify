@@ -26,6 +26,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             await TransportDiagnostics(app)(scope, receive, send)
         record = json.loads(logs.records[0].getMessage())
         self.assertTrue(record["response_complete"])
+        self.assertFalse(record["disconnect_before_completion_observed"])
         self.assertEqual(record["http_status"], 200)
         self.assertEqual(record["upstream_request_sha256"], hashlib.sha256(b"private-proxy-id").hexdigest())
         self.assertEqual(dict(sent[0]["headers"])[b"x-registry-trace-id"].decode(), record["trace_id"])
@@ -45,6 +46,23 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 await TransportDiagnostics(app)({"type": "http", "path": "/mcp", "method": "POST"}, receive, send)
         record = json.loads(logs.records[0].getMessage())
         self.assertTrue(record["disconnect_observed"])
+        self.assertTrue(record["disconnect_before_completion_observed"])
         self.assertFalse(record["response_complete"])
         self.assertEqual(record["exception_type"], "OSError")
         self.assertNotIn("private", str(logs.output))
+
+    async def test_disconnect_after_final_body_is_not_early_disconnect(self):
+        async def receive():
+            return {"type": "http.disconnect"}
+        async def send(message):
+            pass
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            await receive()
+        with self.assertLogs("uvicorn.error", level="INFO") as logs:
+            await TransportDiagnostics(app)({"type": "http", "path": "/mcp", "method": "POST"}, receive, send)
+        record = json.loads(logs.records[0].getMessage())
+        self.assertTrue(record["response_complete"])
+        self.assertTrue(record["disconnect_observed"])
+        self.assertFalse(record["disconnect_before_completion_observed"])

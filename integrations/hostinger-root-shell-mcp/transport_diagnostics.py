@@ -24,13 +24,16 @@ class TransportDiagnostics:
         header_ms = None
         complete = False
         disconnected = False
+        early_disconnect = False
         failure = None
 
         async def observed_receive():
-            nonlocal disconnected
+            nonlocal disconnected, early_disconnect
             message = await receive()
             if message["type"] == "http.disconnect":
                 disconnected = True
+                if not complete:
+                    early_disconnect = True
             return message
 
         async def observed_send(message):
@@ -62,6 +65,7 @@ class TransportDiagnostics:
                       "http_status": status, "headers_ms": header_ms,
                       "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
                       "response_complete": complete, "disconnect_observed": disconnected,
+                      "disconnect_before_completion_observed": early_disconnect,
                       "exception_type": failure}
             logger = logging.getLogger("uvicorn.error")
             logger.log(logging.WARNING if failure or not complete or (status or 0) >= 500 else logging.INFO,

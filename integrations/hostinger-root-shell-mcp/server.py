@@ -725,6 +725,21 @@ def get_bulk_resource_capacity() -> dict:
 
 
 @server.tool()
+def get_registry_deployment_status() -> dict:
+    """Observe local active jobs and unresolved evidence before service replacement.
+
+    Advisory only: does not drain, stop, authorize deployment or issue SSH.
+    """
+    from adaptive_workflow import deployment_observation
+    try:
+        return deployment_observation()
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"contract": "registry.deployment-observation.v1",
+                "state": "UNAVAILABLE", "deployment_authorized": False,
+                "mutation_performed": False, "automatic_retry": False}
+
+
+@server.tool()
 def get_readback_operation_catalog() -> dict:
     """Discover registered native bulk readbacks and effective default timeouts."""
     from remote_transport import list_readback_operations

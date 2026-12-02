@@ -60,6 +60,55 @@ def telemetry():
             "dispatch_attempt_is_not_execution_receipt": True}
 
 
+def deployment_observation():
+    """Read-only advisory for replacing the service/container, not a drain lock.
+
+    Local reservations, active work and uncertain effects are distinct.
+    A quiet snapshot cannot exclude concurrent admissions or prove that
+    an SSH operation or a remote process tree has settled.
+    """
+    health = jobs.local_health_summary()
+    snapshot = None
+    try:
+        snapshot = _checkpoint_and_wave_telemetry()["checkpoint_snapshot"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    executions = health["execution_state_counts"]
+    states = health["state_counts"]
+    active_jobs = max(states.get("queued", 0) + states.get("running", 0),
+                      executions.get("ACCEPTED", 0) + executions.get("RUNNING_REPORTED", 0))
+    unknown = executions.get("UNKNOWN", 0)
+    active_tasks = (sum(snapshot["task_states"].get(state, 0)
+                        for state in ("dispatching", "running")) if snapshot is not None else None)
+    enabled = snapshot["autorun_enabled_plans"] if snapshot is not None else None
+    uncertain_tasks = snapshot["task_states"].get("unknown", 0) if snapshot is not None else None
+    reasons = []
+    if health["health"] == "unavailable":
+        reasons.append("job_store_observation_unavailable")
+    if snapshot is None or not snapshot["complete"]:
+        reasons.append("workflow_observation_incomplete")
+    if active_jobs or active_tasks:
+        reasons.append("active_execution_observed")
+    if enabled:
+        reasons.append("autorun_enabled")
+    if unknown or uncertain_tasks or health["jobs_with_evidence_gaps"]:
+        reasons.append("unresolved_execution_evidence")
+    capacity = health.get("capacity")
+    if capacity is None or not capacity.get("capacity_available"):
+        reasons.append("capacity_unconfirmed_or_insufficient")
+    return {"contract": "registry.deployment-observation.v1",
+            "scope": "local_advisory_snapshot", "observed_at_epoch": time.time(),
+            "state": "ATTENTION_REQUIRED" if reasons else "NO_LOCAL_BLOCKERS_OBSERVED",
+            "reasons": reasons, "jobs_seen": health["jobs_seen"],
+            "active_jobs_observed": active_jobs, "unknown_execution_jobs": unknown,
+            "jobs_with_evidence_gaps": health["jobs_with_evidence_gaps"],
+            "active_workflow_tasks": active_tasks, "unknown_workflow_tasks": uncertain_tasks,
+            "autorun_enabled_plans": enabled,
+            "drain_lock_held": False, "remote_process_tree_verified": False,
+            "deployment_authorized": False, "mutation_performed": False,
+            "automatic_retry": False}
+
+
 def _directory(plan_id):
     jobs._path(plan_id)
     return jobs.ROOT / "_workflows" / plan_id
