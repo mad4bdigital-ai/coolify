@@ -143,3 +143,69 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
             (directory / "status.json").write_text(json.dumps({"job_id": jid, "state": "queued",
                 "job_kind": "native", "native_request": request}))
             self.assertNotIn("private-value", json.dumps(jobs.status(jid, include_logs=False)))
+
+
+    def sql_request(self, predicates):
+        return {"operation": "sql_execute", "target_id": "fixture", "scope_id": "fixture:site",
+                "filename": "fixture.sql", "expected_sha256": DIGEST, "acceptance": predicates}
+
+    def registered_result(self, op, value, family="wpcli"):
+        return {"contract": "mad4b.registry-remote-wpcli.v1" if family == "wpcli" else "mad4b.registry-remote-exec.v1",
+                "state": "VERIFIED", "scope": "fixture:site", "target": "fixture",
+                "operation": op, "result": value, "mutation_performed": False}
+
+    def predicate(self, op, params, value):
+        return {"kind": "registered_readback", "operation": op, "parameters": params,
+                "expected_sha256": native._digest(value)}
+
+    async def test_mixed_registered_acceptance_uses_existing_scoped_readers(self):
+        page = {"kind": "queries", "inventory_total": 1, "items": [{"id": 7}], "next_cursor": None}
+        request = self.sql_request([
+            self.predicate("file_sha256", {"filename": "fixture.zip"}, DIGEST),
+            self.predicate("core_version", {}, "6.9"),
+            self.predicate("query_inventory", {"post_id": 0}, page)])
+        result = {"contract": "mad4b.registry-sql-artifact.v1", "state": "EXECUTED_REQUIRES_READBACK",
+                  "scope": request["scope_id"], "operation": request["operation"], "sha256": DIGEST}
+        with patch.object(native, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
+                native, "remote_exec", new=AsyncMock(return_value=self.registered_result("file_sha256", DIGEST, "simple"))) as file_read, patch.object(
+                native, "remote_wpcli", new=AsyncMock(side_effect=[
+                    self.registered_result("core_version", "6.9"), self.registered_result("query_inventory", page)])) as wp:
+            receipt = await native.execute(request)
+        self.assertTrue(native.verified_receipt(request, receipt))
+        self.assertEqual(receipt["verified_predicates"], 3)
+        run.assert_awaited_once()
+        file_read.assert_awaited_once_with("fixture", "fixture:site", "file_sha256", filename="fixture.zip")
+        self.assertEqual(wp.await_count, 2)
+
+    async def test_registered_acceptance_rejects_mutating_or_truncated_results(self):
+        predicate = self.predicate("site_root", {}, "x" * 4096)
+        request = self.sql_request([predicate])
+        for result in (self.registered_result("site_root", "x" * 4096, "simple"),
+                       {**self.registered_result("site_root", "x", "simple"), "mutation_performed": True},
+                       {**self.registered_result("site_root", "x", "simple"), "target": "other"}):
+            with patch.object(native, "remote_exec", new=AsyncMock(return_value=result)):
+                self.assertFalse(await native._readback(request, predicate))
+        for bad in (self.predicate("database_backup", {}, "ok"),
+                    self.predicate("file_sha256", {"filename": "../fixture.zip"}, DIGEST),
+                    self.predicate("core_version", {"post_id": 1}, "6.9")):
+            with self.assertRaises(ValueError):
+                native.validate(self.sql_request([bad]))
+
+    async def test_template_cas_requires_fresh_readback(self):
+        request = {"operation": "template_cas", "target_id": "fixture", "scope_id": "fixture:site",
+                   "post_id": 7, "expected_sha256": "1" * 64, "replacement_sha256": DIGEST,
+                   "value_base64": "W10="}
+        result = {"contract": "mad4b.registry-remote-database-write.v1", "state": "APPLIED_VERIFIED",
+                  "scope": request["scope_id"], "post_id": 7, "sha256": DIGEST, "readback_verified": True}
+        for observed, accepted in ((DIGEST, True), ("0" * 64, False)):
+            with patch.object(native, "remote_database_write", new=AsyncMock(return_value=result)) as write, patch.object(
+                    native, "remote_wpcli", new=AsyncMock(return_value=self.registered_result("template_meta_sha256", observed))) as read:
+                receipt = await native.execute(request)
+            self.assertEqual(native.verified_receipt(request, receipt), accepted)
+            write.assert_awaited_once()
+            read.assert_awaited_once_with("fixture", "fixture:site", "template_meta_sha256", post_id=7)
+
+    async def test_catalog_tracks_registered_families(self):
+        available = native.acceptance_catalog()["registered_readback"]["operations"]
+        self.assertIn("elementor_inventory", {spec["operation"] for spec in available})
+        self.assertNotIn("database_backup", {spec["operation"] for spec in available})

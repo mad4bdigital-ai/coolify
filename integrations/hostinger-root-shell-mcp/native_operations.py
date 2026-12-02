@@ -9,7 +9,9 @@ import os
 import re
 from pathlib import Path
 from chunk_transport import assemble
-from remote_transport import transfer_verified_local_artifact, reconcile_row
+from remote_transport import (transfer_verified_local_artifact, reconcile_row, remote_exec,
+                              remote_wpcli, readback_operation_spec, READBACK_OPERATION_REGISTRY,
+                              remote_database_write, FILENAME)
 from sql_artifact_transport import execute_sql_artifact
 
 CONTRACT = "registry.native-artifact-receipt.v1"
@@ -133,31 +135,103 @@ def _validate_row(request):
         raise ValueError("native_row_payload_too_large")
 
 
+def _registered_predicate(item):
+    if (not isinstance(item, dict) or set(item) != {"kind", "operation", "parameters", "expected_sha256"}
+            or item["kind"] != "registered_readback" or not isinstance(item["operation"], str)
+            or not isinstance(item["parameters"], dict) or not _is_digest(item["expected_sha256"])):
+        raise ValueError("invalid_registered_acceptance")
+    spec = readback_operation_spec(item["operation"])
+    if spec["family"] not in ("simple", "wpcli", "inventory"):
+        raise ValueError("unsupported_acceptance_family")
+    params = item["parameters"]
+    if set(params) != set(spec["parameters"]):
+        raise ValueError("invalid_acceptance_parameters")
+    for key, value in params.items():
+        if key == "post_id":
+            if (type(value) is not int or not 0 <= value <= 2147483647
+                    or (spec["family"] == "wpcli" and value == 0)):
+                raise ValueError("invalid_acceptance_parameters")
+        elif key == "filename":
+            if not isinstance(value, str) or not FILENAME.fullmatch(value):
+                raise ValueError("invalid_acceptance_parameters")
+        else:
+            raise ValueError("unsupported_acceptance_parameter")
+    return spec
+
+
+def _validate_acceptance(predicates):
+    if not isinstance(predicates, list) or not predicates:
+        raise ValueError("sql_requires_independent_acceptance")
+    seen = set()
+    for item in predicates:
+        if isinstance(item, dict) and item.get("kind") == "registered_readback":
+            _registered_predicate(item)
+            identity = _digest([item["kind"], item["operation"], item["parameters"]])
+        else:
+            _row_predicate(item)
+            identity = _digest(["row", item["table"], item["key"]])
+        if identity in seen:
+            raise ValueError("duplicate_row_acceptance")
+        seen.add(identity)
+
+
+def acceptance_catalog():
+    return {
+        "row_digest": {"parameters": ["table", "key", "row_digest"], "digest": "native_row_digest_or_absent"},
+        "registered_readback": {"parameters": ["kind", "operation", "parameters", "expected_sha256"],
+            "digest": "sha256_of_canonical_json_result",
+            "canonical_json": "UTF-8; Python json.dumps(sort_keys=True,separators=(',',':'),ensure_ascii=True)",
+            "scope": "same_target_and_scope_as_mutation",
+            "inventory_scope": "one_verified_cursor_page_not_entire_inventory",
+            "operations": [{"operation": name, "family": spec["family"], "parameters": list(spec["parameters"])}
+                           for name, spec in sorted(READBACK_OPERATION_REGISTRY.items())
+                           if spec["family"] in ("simple", "wpcli", "inventory")
+                           and set(spec["parameters"]) <= {"filename", "post_id"}]}}
+
+
 def _validate_sql(request):
     if (not isinstance(request["filename"], str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.sql(?:\.gz)?", request["filename"])
             or not _is_digest(request["expected_sha256"])):
         raise ValueError("invalid_sql_artifact_request")
-    predicates = request["acceptance"]
-    if not isinstance(predicates, list) or not predicates:
-        raise ValueError("sql_requires_independent_acceptance")
-    seen = set()
-    for item in predicates:
-        _row_predicate(item)
-        identity = _digest([item["table"], item["key"]])
-        if identity in seen:
-            raise ValueError("duplicate_row_acceptance")
-        seen.add(identity)
+    _validate_acceptance(request["acceptance"])
 
 
 def _predicates(request):
     if request["operation"] == "row_reconciliation":
         return [{"table": request["table"], "key": request["key"],
                  "row_digest": request["expected_row_digest"]}]
+    if request["operation"] == "template_cas":
+        return [{"kind": "registered_readback", "operation": "template_meta_sha256",
+                 "parameters": {"post_id": request["post_id"]},
+                 "expected_sha256": _digest(request["replacement_sha256"])}]
     return request["acceptance"]
 
 
 async def _readback(request, predicate):
+    if predicate.get("kind") == "registered_readback":
+        spec = _registered_predicate(predicate)
+        op = predicate["operation"]
+        params = predicate["parameters"]
+        if spec["family"] == "simple":
+            result = await remote_exec(request["target_id"], request["scope_id"], op, **params)
+            contract = "mad4b.registry-remote-exec.v1"
+        else:
+            result = await remote_wpcli(request["target_id"], request["scope_id"], op, **params)
+            contract = "mad4b.registry-remote-wpcli.v1"
+        if (not isinstance(result, dict) or result.get("contract") != contract
+                or result.get("state") != "VERIFIED" or result.get("scope") != request["scope_id"]
+                or result.get("operation") != op or result.get("mutation_performed") is not False
+                or "result" not in result
+                or (spec["family"] == "simple" and result.get("target") != request["target_id"])):
+            return False
+        # Simple RPC output has a 4096-character cap. Refuse ambiguous tails.
+        value = result["result"]
+        if spec["family"] != "inventory" and (not isinstance(value, str) or len(value) >= 4096):
+            return False
+        if spec["family"] == "inventory" and not isinstance(value, dict):
+            return False
+        return _digest(value) == predicate["expected_sha256"]
     result = await reconcile_row(request["target_id"], request["scope_id"],
                                  predicate["table"], predicate["key"], "inspect", "", {})
     return (isinstance(result, dict) and result.get("state") == "VERIFIED"
@@ -188,6 +262,24 @@ async def _execute_sql(request):
             and result.get("sha256") == request["expected_sha256"])
 
 
+def _validate_template(request):
+    if (type(request["post_id"]) is not int or not 1 <= request["post_id"] <= 2147483647
+            or not _is_digest(request["expected_sha256"]) or not _is_digest(request["replacement_sha256"])
+            or not isinstance(request["value_base64"], str)
+            or len(request["value_base64"]) > 4 * 1024 * 1024 // 3 + 8):
+        raise ValueError("invalid_template_request")
+
+
+async def _execute_template(request):
+    result = await remote_database_write(request["target_id"], request["scope_id"], request["post_id"],
+                                         request["expected_sha256"], request["replacement_sha256"], request["value_base64"])
+    return (isinstance(result, dict) and result.get("contract") == "mad4b.registry-remote-database-write.v1"
+            and result.get("state") in ("APPLIED_VERIFIED", "ALREADY_APPLIED")
+            and result.get("scope") == request["scope_id"] and result.get("post_id") == request["post_id"]
+            and result.get("sha256") == request["replacement_sha256"]
+            and result.get("readback_verified") is True)
+
+
 # Trusted server-side registration. Clients select a registered name and
 # parameters only; no module, callable, SQL text or additional authority.
 _ADAPTERS = {
@@ -200,11 +292,16 @@ _ADAPTERS = {
                  "acceptance": "independent_exact_row_digest", "effect": "enrolled_row_cas", "automatic_retry": False},
         "validate": _validate_row, "execute": _execute_row},
 }
+_ADAPTERS["template_cas"] = {
+    "spec": {"operation": "template_cas", "provider": "registry",
+             "parameters": ["target_id", "scope_id", "post_id", "expected_sha256", "replacement_sha256", "value_base64"],
+             "acceptance": "independent_template_meta_sha256", "effect": "enrolled_template_cas", "automatic_retry": False},
+    "validate": _validate_template, "execute": _execute_template}
 for _operation in ("database_import", "sql_execute"):
     _ADAPTERS[_operation] = {
         "spec": {"operation": _operation, "provider": "registry",
                  "parameters": ["target_id", "scope_id", "filename", "expected_sha256", "acceptance"],
-                 "acceptance": "all_declared_independent_row_digests", "effect": "enrolled_sql_artifact",
+                 "acceptance": "all_declared_independent_predicates", "effect": "enrolled_sql_artifact",
                  "automatic_retry": False},
         "validate": _validate_sql, "execute": _execute_sql}
 

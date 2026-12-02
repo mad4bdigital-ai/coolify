@@ -574,12 +574,13 @@ async def _submit_native_workflow_batch(batch_id, operations):
 @server.tool()
 def get_adaptive_workflow_operation_catalog() -> dict:
     """Discover executable workflow kinds and native adapter readiness."""
-    from native_operations import catalog
+    from native_operations import catalog, acceptance_catalog
     from remote_transport import list_readback_operations
     return {"contract": "registry.workflow-operation-catalog.v1",
             "native_adapters": [{**spec, "workflow_dispatch_supported": True}
                                 for spec in catalog().values()],
             "readback": list_readback_operations(),
+            "acceptance": acceptance_catalog(),
             "shell": {"kind": "shell", "independent_readback_required": True},
             "cross_provider_runtime": False}
 
