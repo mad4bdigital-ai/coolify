@@ -257,7 +257,7 @@ def adapters():
                      "acceptance": "all_declared_independent_predicates", "effect": "enrolled_sql_artifact",
                      "automatic_retry": False},
             "validate": _validate_sql, "execute": _execute_sql}
-    
+
     definitions["template_cas"]["effect_model"] = _template_effect
     definitions["template_cas"]["readback_identity"] = ("template_meta_sha256", "post_id")
     for adapter in definitions.values():

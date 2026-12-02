@@ -15,6 +15,42 @@ SCOPE = "hosting-2:staging"
 ROOT = "/home/u948953904/domains/allroyalegypt.com/public_html/staging"
 
 class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_packaged_wordpress_scripts_match_eval_contract(self):
+        import remote_transport as transport
+        from wordpress_scripts import script_body
+        scripts = {
+            "template_read.php": (transport.TEMPLATE_READ_PHP, "MAD4B_TEMPLATE_ID"),
+            "template_write.php": (transport.TEMPLATE_WRITE_PHP, "PRECONDITION_FAILED"),
+            "content_inventory.php": (transport.CONTENT_INVENTORY_PHP, "MAD4B_INVENTORY_OFFSET"),
+            "row_reconcile.php": (transport.ROW_RECONCILE_PHP, "row_digest"),
+        }
+        for name, (body, marker) in scripts.items():
+            with self.subTest(name=name):
+                self.assertEqual(script_body(name), body)
+                self.assertTrue(body.startswith("\n"))
+                self.assertNotIn("<?php", body)
+                self.assertIn(marker, body)
+        for name in ("../remote_transport.py", "/etc/passwd", "missing.php"):
+            with self.assertRaisesRegex(ValueError, "wordpress_script_not_registered"):
+                script_body(name)
+
+    def test_packaged_wordpress_script_missing_or_malformed_fails_closed(self):
+        from wordpress_scripts import script_body
+        with tempfile.TemporaryDirectory() as tmp, patch("wordpress_scripts._DIRECTORY", Path(tmp)):
+            path = Path(tmp) / "template_read.php"
+            with self.assertRaisesRegex(ValueError, "wordpress_script_missing"):
+                script_body(path.name)
+            path.write_bytes(b"not PHP")
+            with self.assertRaisesRegex(ValueError, "wordpress_script_invalid"):
+                script_body(path.name)
+            path.write_bytes(b"<?php\nfixture\n")
+            self.assertEqual(script_body(path.name), "\nfixture\n")
+            other = Path(tmp) / "other.php"
+            path.rename(other)
+            path.symlink_to(other)
+            with self.assertRaisesRegex(ValueError, "wordpress_script_missing"):
+                script_body(path.name)
+
     def test_legacy_alias_uses_matching_managed_site(self):
         from remote_transport import SCOPES, PRODUCTION_READ_SCOPES, scope_for
         for env, aliases in (("staging", SCOPES), ("production", PRODUCTION_READ_SCOPES)):

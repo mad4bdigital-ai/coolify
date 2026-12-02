@@ -664,3 +664,7 @@ get_adaptive_workflow_telemetry answers: how many plans and tasks are pending/ru
 ### Native application adapter boundary
 
 The native operation dispatcher owns registered operation lookup, common scope and argument admission, and routing to adapter execution and receipt verification. Database row, SQL artifact and WordPress template mutation/acceptance implementations live in `application_operations.py`. The coordinator derives exact readback dependency keys from trusted adapter declarations rather than WordPress-specific operation names. Existing operation names, receipt contracts, scope enforcement and no-replay semantics are unchanged. No runtime registration or client-selected callable is introduced.
+
+### Packaged WordPress scripts
+
+The four existing fixed WP-CLI PHP payloads live in `application_scripts/wordpress/`. The private application loader accepts only its server-owned script names and removes the PHP opening tag for the existing `wp eval` transport. The payload bodies, scope checks, request parameters, receipt contracts and SSH execution paths are unchanged. Docker bundles the directory; CI syntax-checks the PHP files and exercises the loader. No new client-selected script, path, eval, or authority is introduced.
