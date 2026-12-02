@@ -285,3 +285,58 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.returncode, expected_code)
                 if expected_code == 0:
                     self.assertEqual(result.stdout, "MAD4B_SYSTEMD_READY_V1 " + rid + "\n")
+
+
+class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
+    def row(self, identity="a", mounts=None):
+        return {"Id": identity * 64, "State": "running",
+                "Mounts": [] if mounts is None else mounts}
+
+    def receipt(self, rows):
+        import json
+        return {"state": "completed", "exit_code": 0, "output_state": "available",
+                "stdout_truncated": False, "execution_evidence": {"execution_state": "COMPLETED"},
+                "stdout": json.dumps(rows)}
+
+    async def test_single_native_request_and_stable_fingerprint(self):
+        mount = {"Type": "bind", "Source": "/fixture/tree", "Destination": "/app"}
+        rows = [self.row("b"), self.row("a", [mount])]
+        execute = AsyncMock(return_value=self.receipt(rows))
+        first = await rr.observe_root_docker_inventory(execute, "fixture", "a"*32)
+        execute.assert_awaited_once_with(rr._DOCKER_INVENTORY_COMMAND, "fixture", 30, "a"*32)
+        self.assertIn("/containers/json?all=true", rr._DOCKER_INVENTORY_COMMAND)
+        self.assertNotIn("docker inspect", rr._DOCKER_INVENTORY_COMMAND)
+        self.assertEqual(first["state"], "OBSERVED")
+        self.assertEqual(first["container_count"], 2)
+        self.assertEqual(first["containers"][0]["mounts"][0]["source"], "/fixture/tree")
+        self.assertFalse(first["snapshot_consistent"])
+        self.assertFalse(first["dependency_absence_verified"])
+        self.assertFalse(first["mutation_performed"])
+        second = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt(rows[::-1])))
+        self.assertEqual(first["observation_sha256"], second["observation_sha256"])
+
+    async def test_disappearing_container_is_changed_observation(self):
+        first = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt([self.row()])))
+        second = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt([])))
+        self.assertEqual(second["state"], "OBSERVED")
+        self.assertNotEqual(first["observation_sha256"], second["observation_sha256"])
+        self.assertFalse(second["dependency_absence_verified"])
+
+    async def test_invalid_and_duplicate_rows_fail_closed(self):
+        for rows in ([self.row(), self.row()], [{"Id": "short"}],
+                     [self.row(mounts=[{"Type": "bind", "Source": "relative", "Destination": "/app"}])],
+                     [dict(self.row(), Mounts=None)]):
+            observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt(rows)))
+            self.assertEqual(observed["state"], "UNAVAILABLE")
+            self.assertEqual(observed["containers"], [])
+            self.assertNotIn("observation_sha256", observed)
+
+    async def test_failed_or_truncated_receipt_never_becomes_empty_inventory(self):
+        for changes in ({"exit_code": 22}, {"stdout_truncated": True},
+                        {"execution_evidence": {"execution_state": "UNKNOWN"}},
+                        {"output_state": "expired_or_unavailable"}):
+            execute = AsyncMock(return_value={**self.receipt([]), **changes})
+            observed = await rr.observe_root_docker_inventory(execute)
+            self.assertEqual(observed["state"], "UNAVAILABLE")
+            self.assertFalse(observed["dependency_absence_verified"])
+            execute.assert_awaited_once()
