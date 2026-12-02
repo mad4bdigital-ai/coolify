@@ -658,6 +658,33 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                          "BATCH_MEMBER_CONFLICT")
         self.assertEqual(jobs._historical_batch_binding(job, {})["state"], "NO_BATCH_RECORDED")
 
+    async def test_historical_direct_request_matches_nested_wrapper_only_by_digest(self):
+        import shlex
+        batch, job = "a"*32, "b"*32
+        directory = jobs._path(job)
+        directory.mkdir()
+        command = "printf '%s' 'private fixture'"
+        inner = "bash -lc " + shlex.quote(command)
+        outer = jobs._remote_wrapper(inner, job, 30)
+        jobs._write(directory / "input.json", {"argv": ["ssh", "root@example.invalid", outer],
+                    "timeout": 30})
+        metadata = {"batch_id": batch, "job_kind": "direct_shell",
+                    "timeout_seconds": 30, "key_name": "fixture"}
+        path = jobs._batch_path(batch)
+        path.mkdir(parents=True)
+        manifest = {"contract": "registry.durable-job-batch.v1", "batch_id": batch,
+                    "job_ids": [job], "request_sha256": jobs._batch_request_digest(
+                        jobs.shell_request_identity(command, "fixture", 30))}
+        jobs._write(path / "manifest.json", manifest)
+        with patch.object(jobs.subprocess, "run") as remote:
+            result = jobs._historical_batch_binding(job, metadata)
+            self.assertEqual(result["direct_request_identity_state"], "EXACT_REQUEST_MATCHED")
+            self.assertNotIn("private fixture", str(result))
+            jobs._write(path / "manifest.json", {**manifest, "request_sha256": "0"*64})
+            self.assertEqual(jobs._historical_batch_binding(job, metadata)["direct_request_identity_state"],
+                             "REQUEST_NOT_RECONSTRUCTED")
+            remote.assert_not_called()
+
     async def test_reconciliation_refuses_changed_member_and_wrong_attempt(self):
         self.create([read("a")])
         first = await self.advance()

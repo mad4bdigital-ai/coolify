@@ -1995,6 +1995,61 @@ def local_health_summary():
     return report
 
 
+def _historical_direct_request_state(job_id, data, manifest):
+    """Match historical direct request identity without interpreting or exposing effects.
+
+    Older wrappers nested the submitted command inside more than one bash
+    invocation. Parse shell quoting as data only, never execute it. Only
+    an exact immutable manifest digest is accepted as a reconstructed identity.
+    """
+    if data.get("job_kind") != "direct_shell":
+        return "NOT_APPLICABLE"
+    if (len(manifest["job_ids"]) != 1 or
+            manifest.get("request_contract") not in (None, "registry.direct-root-shell.v1")):
+        return "REQUEST_CONTRACT_UNSUPPORTED"
+    try:
+        path = _path(job_id) / "input.json"
+        if path.is_symlink():
+            return "INPUT_UNAVAILABLE"
+        payload = json.loads(path.read_text())
+        argv = payload["argv"]
+        timeout = data["timeout_seconds"]
+        key = data["key_name"]
+        if (not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh"
+                or not isinstance(argv[-1], str) or not isinstance(key, str)
+                or type(timeout) is not int or payload.get("timeout") != timeout):
+            return "INPUT_UNAVAILABLE"
+        candidates = {argv[-1]}
+        frontier = list(candidates)
+        matches = set()
+        # Bound parsing of the historical transport wrapper. The manifest
+        # digest, not the presence of bash syntax, proves exact identity.
+        for _ in range(5):
+            following = []
+            for value in frontier:
+                if value.strip() and "\x00" not in value:
+                    for key_name in (key, ""):
+                        identity = shell_request_identity(value, key_name, timeout, "direct")
+                        if _batch_request_digest(identity) == manifest["request_sha256"]:
+                            matches.add(value)
+                try:
+                    tokens = shlex.split(value)
+                except ValueError:
+                    continue
+                for index in range(len(tokens) - 2):
+                    nested = tokens[index + 2]
+                    if (tokens[index] == "bash" and tokens[index + 1] in ("-lc", "-c")
+                            and nested not in candidates):
+                        candidates.add(nested)
+                        following.append(nested)
+            if not following:
+                break
+            frontier = following
+        return "EXACT_REQUEST_MATCHED" if len(matches) == 1 else "REQUEST_NOT_RECONSTRUCTED"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "INPUT_UNAVAILABLE"
+
+
 def _historical_batch_binding(job_id, data):
     """Correlate a job with its immutable batch membership, never its command."""
     batch_id = data.get("batch_id")
@@ -2006,7 +2061,8 @@ def _historical_batch_binding(job_id, data):
             return {"state": "BATCH_MEMBER_CONFLICT", "batch_id": batch_id}
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
                 "request_sha256": manifest["request_sha256"],
-                "member_count": len(manifest["job_ids"])}
+                "member_count": len(manifest["job_ids"]),
+                "direct_request_identity_state": _historical_direct_request_state(job_id, data, manifest)}
     except BatchError as exc:
         return {"state": "BATCH_UNAVAILABLE", "reason": str(exc)}
     except (OSError, ValueError, TypeError, KeyError):
