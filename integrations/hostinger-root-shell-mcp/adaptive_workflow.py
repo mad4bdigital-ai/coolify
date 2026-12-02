@@ -1460,7 +1460,17 @@ def _wake_scheduler():
 
 
 def _next_poll_delay(base, current, reports):
-    if reports is None or reports:
+    # A wave with only observed dependency churn makes no progress. Back off
+    # boundedly until a store notification or a fresh periodic observation.
+    # Mixed waves, active jobs and unknown receipts retain normal cadence.
+    dependency_wait = bool(reports) and all(
+        report.get("dispatch", {}).get("deferred")
+        and not report["dispatch"].get("submitted_intents")
+        and set(report["dispatch"]["deferred"].values()) == {"native_dependency_changed"}
+        and not any(node.get("state") in ACTIVE for node in report.get("nodes", {}).values())
+        and not report.get("scan_deferred")
+        for report in reports)
+    if reports is None or (reports and not dependency_wait):
         return base
     return min(max(base, 30.0), current * 2)
 
