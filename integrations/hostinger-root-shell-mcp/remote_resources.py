@@ -240,3 +240,71 @@ async def prove_root_systemd_readiness(execute, key_name, request_id):
         return {**base, "reason": "unit_membership_unconfirmed"}
     return {**base, "state": "PROBE_VERIFIED", "unit_membership_verified": True,
             "runtime_limit_requested_seconds": 10, "kill_mode_requested": "control-group"}
+
+
+# Native Docker list includes mount summaries in a single Engine response.
+# Explicit local Unix socket avoids accidentally observing a different daemon
+# via a CLI context or DOCKER_HOST. This command performs no mutation.
+_DOCKER_INVENTORY_COMMAND = (
+    "curl --silent --show-error --fail --max-time 20 "
+    "--unix-socket /var/run/docker.sock "
+    "'http://localhost/containers/json?all=true'"
+)
+
+
+def parse_docker_inventory(raw):
+    import json
+    rows = json.loads(raw)
+    if not isinstance(rows, list):
+        raise ValueError("invalid_docker_inventory")
+    containers = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid_docker_inventory")
+        identity = row.get("Id")
+        if (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)
+                or identity in containers or not isinstance(row.get("Mounts"), list)
+                or not isinstance(row.get("State"), str)):
+            raise ValueError("invalid_docker_inventory")
+        mounts = []
+        for mount in row["Mounts"]:
+            if not isinstance(mount, dict):
+                raise ValueError("invalid_docker_mount")
+            kind, source, destination = (mount.get(key) for key in ("Type", "Source", "Destination"))
+            if (not isinstance(kind, str) or not kind
+                    or not isinstance(destination, str) or not destination.startswith("/")
+                    or not isinstance(source, str)
+                    or (kind in ("bind", "volume") and not source.startswith("/"))):
+                raise ValueError("invalid_docker_mount")
+            mounts.append({"type": kind, "source": source, "destination": destination})
+        containers[identity] = {"id": identity, "state": row["State"],
+                                "mounts": sorted(mounts, key=lambda x: (x["type"], x["source"], x["destination"]))}
+    return [containers[key] for key in sorted(containers)]
+
+
+async def observe_root_docker_inventory(execute, key_name="", request_id=""):
+    """Use existing root SSH receipts; no caller-selected socket or command."""
+    import json
+    base = {"contract": "registry.docker-inventory.v1", "state": "UNAVAILABLE",
+            "containers": [], "snapshot_consistent": False,
+            "dependency_absence_verified": False, "mutation_performed": False,
+            "automatic_retry": False}
+    try:
+        result = await execute(_DOCKER_INVENTORY_COMMAND, key_name, 30, request_id)
+    except (OSError, ValueError, TimeoutError):
+        return {**base, "reason": "probe_execution_unconfirmed"}
+    for field in ("request_id", "job_id", "selection_required", "choices"):
+        if field in result:
+            base[field] = result[field]
+    if (result.get("state") != "completed" or type(result.get("exit_code")) is not int
+            or result["exit_code"] != 0 or result.get("output_state") != "available"
+            or result.get("stdout_truncated") is not False
+            or (result.get("execution_evidence") or {}).get("execution_state") != "COMPLETED"):
+        return {**base, "reason": "probe_execution_unconfirmed"}
+    try:
+        containers = parse_docker_inventory(result.get("stdout"))
+    except (ValueError, TypeError):
+        return {**base, "reason": "invalid_docker_inventory"}
+    digest = hashlib.sha256(json.dumps(containers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {**base, "state": "OBSERVED", "containers": containers,
+            "container_count": len(containers), "observation_sha256": digest}
