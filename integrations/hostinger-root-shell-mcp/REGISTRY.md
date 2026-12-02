@@ -205,6 +205,12 @@ require attention. A clean report describes the inspected local records only;
 it does not establish remote readiness, worker identity or application-level
 verification. Concurrent job changes can affect this observational snapshot.
 
+If free-space observation raises an I/O error, local record inspection still
+runs independently where possible. Health remains unavailable with reason
+capacity_unreadable and a null capacity; the reported counts are observations,
+not a complete readiness verdict. An inaccessible record store is reported
+separately. Neither condition changes execution admission or retries.
+
 ## Responsibility boundary
 
 Registry owns transport, existing authorization and target scope enforcement,
