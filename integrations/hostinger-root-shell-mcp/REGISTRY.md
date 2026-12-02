@@ -223,3 +223,18 @@ application readback. Existing operation-specific validation, authorization,
 digest checks and readback contracts remain in force. Transport success alone
 does not verify application effects. Local diagnostics are observational and
 do not authorize, replay or automatically promote execution.
+
+### Execution evidence and connection loss
+
+Treat client connectivity, process lifecycle, receipt availability and
+application effects as separate observations. A missing response is not
+evidence that a command failed or that its effects are absent. A valid
+integer exit status is process evidence, not proof of application success.
+Existing job identifiers identify existing work, not permission to start it.
+
+The current recovery contract never automatically replays a command or
+changes execution authority. A denied operation remains denied; a transport
+or response error must not be interpreted as permission to use another
+channel. Application-specific postconditions remain the responsibility of
+the authorized application engine. Health and provenance observations are
+diagnostic, not substitutes for authentication or authorization.
