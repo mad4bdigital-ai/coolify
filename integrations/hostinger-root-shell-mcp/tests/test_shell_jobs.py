@@ -94,6 +94,8 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["recovered"], 1)
             self.assertEqual(state["state"], "interrupted")
             self.assertTrue(state["remote_process_gone"])
+            self.assertFalse(state["remote_process_tree_verified"])
+            self.assertEqual(state["remote_cancel_observation"]["observation"], "TRACKED_IDENTITY_NOT_PRESENT")
 
     def test_startup_recovery_keeps_uncertain_state_explicit(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
@@ -423,3 +425,30 @@ class DurableJobTests(unittest.TestCase):
                     (job / "local-drain.json").write_text(json.dumps({**valid, **changes}))
                     self.assertIsNone(shell_jobs._local_drain_evidence(job))
                     self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
+    def test_remote_cancel_observations_never_claim_tree_verification(self):
+        for code, expected in ((0, "SIGNAL_SEQUENCE_REPORTED"),
+                               (6, "TRACKED_IDENTITY_NOT_PRESENT"),
+                               (4, "PROCESS_MARKER_MISSING"),
+                               (5, "PROCESS_MARKER_INVALID"),
+                               (255, "REMOTE_STATE_UNCONFIRMED")):
+            with self.subTest(code=code):
+                evidence = shell_jobs._remote_cancel_evidence(code)
+                self.assertEqual(evidence["observation"], expected)
+                self.assertEqual(evidence["remote_exit_code"], code)
+                self.assertFalse(evidence["remote_process_tree_verified"])
+                self.assertFalse(evidence["effect_verified"])
+
+    def test_recovery_signal_delivery_is_not_tree_termination(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "host", "remote"]}))
+            with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 0})()):
+                shell_jobs.recover_active_jobs()
+            receipt = json.loads((job / "result.json").read_text())
+            self.assertTrue(receipt["remote_cancel_reported"])
+            self.assertNotIn("remote_process_terminated", receipt)
+            self.assertFalse(receipt["remote_process_tree_verified"])
+            self.assertEqual(receipt["remote_cancel_observation"]["observation"], "SIGNAL_SEQUENCE_REPORTED")
