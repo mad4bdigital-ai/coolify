@@ -235,6 +235,39 @@ class DurableJobTests(unittest.TestCase):
             spawn.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_capacity_observation_tracks_disk_pressure_without_mutating_evidence(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            reservation = 8 * shell_jobs.MAX_LOG_BYTES
+            (job / "status.json").write_text(json.dumps({
+                "state": "running", "job_id": job.name,
+                "storage_reservation_bytes": reservation,
+            }))
+            (job / "result.json").write_text("{")
+            (job / "stdout.log").write_bytes(b"fixture evidence")
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            needed = shell_jobs.MIN_FREE_BYTES + reservation + 4 * shell_jobs.MAX_LOG_BYTES
+            readings = (needed + 1, needed, needed - 1, 0, needed + 1)
+            with patch.object(shell_jobs.os, "statvfs", side_effect=[
+                SimpleNamespace(f_bavail=value, f_frsize=1) for value in readings
+            ]) as observe, patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                for free in readings:
+                    with self.subTest(free=free):
+                        report = shell_jobs.resource_status()
+                        self.assertEqual(report["free_bytes"], free)
+                        self.assertEqual(report["required_free_bytes"], needed)
+                        self.assertEqual(report["reserved_bytes"], reservation)
+                        self.assertEqual(report["pending_reservation_count"], 1)
+                        self.assertEqual(report["capacity_available"], free >= needed)
+                self.assertEqual(observe.call_count, len(readings))
+                remote.assert_not_called()
+                spawn.assert_not_called()
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
     def test_pending_job_budget_survives_configuration_change(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             pending = Path(tmp) / ("a" * 32)
