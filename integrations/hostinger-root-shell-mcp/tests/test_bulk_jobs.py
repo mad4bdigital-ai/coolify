@@ -559,3 +559,133 @@ class BulkJobTests(unittest.TestCase):
         print(f"bulk_local_stress: batches={count} workers={count * batch_size} "
               f"stdout_payload_bytes={count * batch_size * payload_size} "
               f"elapsed_seconds={time.monotonic() - started:.3f}")
+
+
+    def test_concurrent_inventory_workers_verify_fragments_and_isolate_corruption(self):
+        """Real independent worker processes; only the remote SSH boundary is a fixture."""
+        import subprocess
+        import sys
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        import remote_transport
+
+        # This program runs inside each independently launched worker process,
+        # using the actual scope verifier, fragment assembler and artifact writer.
+        fixture = r"""
+import base64
+import hashlib
+import json
+import re
+import sys
+from unittest.mock import patch
+import remote_transport
+import shell_jobs
+
+job_id = sys.argv[1]
+request = json.loads((shell_jobs.ROOT / job_id / "input.json").read_text())["inventory"]
+target_id = request["target_id"]
+kind = remote_transport.INVENTORY_OPERATIONS[request["operation"]]
+scope = {"root": "/fixture/site", "origin": "https://example.invalid", "environment": "production"}
+payload = {"kind": kind, "inventory_total": 3,
+           "items": [{"id": 1, "name": target_id + ":" + kind + ":" + "x" * (256 * 1024)}],
+           "next_cursor": None}
+data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+digest = hashlib.sha256(data).hexdigest()
+
+async def ssh(target, command, *, max_output=8192, timeout_seconds=None):
+    assert timeout_seconds is not None and timeout_seconds > 0
+    if command.startswith("realpath "):
+        return "/fixture/site/wp-content/uploads"
+    if command.endswith("option get home"):
+        return scope["origin"]
+    if "wp_get_environment_type()" in command:
+        return "production"
+    offset = int(re.search(r"MAD4B_INVENTORY_OFFSET=(\d+)", command).group(1))
+    assert max_output == 131072
+    fragment_digest = "0" * 64 if request["post_id"] == 9 and offset else digest
+    return json.dumps({"offset": offset, "total": len(data), "sha256": fragment_digest,
+                       "data": base64.b64encode(data[offset:offset + 49152]).decode("ascii")})
+
+with patch.object(remote_transport, "scope_for", return_value=({}, scope)), patch.object(
+        remote_transport, "ssh", new=ssh):
+    shell_jobs.run_worker(job_id)
+"""
+        actual_popen = subprocess.Popen
+        workers = []
+        def spawn(argv, **kwargs):
+            self.assertEqual(Path(argv[1]), Path(shell_jobs.__file__).resolve())
+            proc = actual_popen([sys.executable, "-c", fixture, argv[2]],
+                                cwd=str(Path(shell_jobs.__file__).parent), **kwargs)
+            workers.append(proc)
+            return proc
+
+        batches = []
+        for index in range(2):
+            batch_id = format(index + 1, "032x")
+            target = f"fixture-{index}"
+            jobs = [{"inventory": {"target_id": target, "scope_id": target + ":site",
+                                   "operation": operation, "post_id": 9 if position == 3 else 0},
+                     "timeout_seconds": 30, "key_name": target,
+                     "expected_payload_bytes": 270000}
+                    for position, operation in enumerate(remote_transport.INVENTORY_OPERATIONS)]
+            batches.append((batch_id, jobs))
+        started = time.monotonic()
+        try:
+            with patch.object(shell_jobs.subprocess, "Popen", side_effect=spawn):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    reports = list(pool.map(lambda entry: shell_jobs.start_batch(*entry), batches))
+            self.assertEqual(len(workers), 8)
+            deadline = time.monotonic() + 30
+            for proc in workers:
+                self.assertEqual(proc.wait(timeout=max(.1, deadline - time.monotonic())), 0)
+            verified_bytes = 0
+            fragments = 0
+            for (batch_id, jobs), initial in zip(batches, reports):
+                report = shell_jobs.batch_status(batch_id)
+                self.assertEqual(report["submission_counts"]["submitted"], 4)
+                counts = report["summary"]["execution_state_counts"]
+                self.assertEqual(counts["COMPLETED"], 3)
+                self.assertEqual(counts["FAILED_REPORTED"], 1)
+                self.assertFalse(report["summary"]["application_effect_verified"])
+                for job, item in zip(jobs, report["items"]):
+                    job_id = item["job_id"]
+                    request = job["inventory"]
+                    kind = remote_transport.INVENTORY_OPERATIONS[request["operation"]]
+                    page = shell_jobs.read_log_page(job_id, "inventory", limit=16384)
+                    chunks = [page["text"]]
+                    while page["next_offset"] is not None:
+                        page = shell_jobs.read_log_page(job_id, "inventory", page["next_offset"],
+                                                        16384, page["snapshot"])
+                        chunks.append(page["text"])
+                    response = json.loads("".join(chunks))
+                    receipt = json.loads((shell_jobs.ROOT / job_id / "result.json").read_text())
+                    if request["post_id"] == 9:
+                        self.assertEqual(response["state"], "DENIED")
+                        self.assertEqual(response["reason"], "inventory_changed_during_read")
+                        self.assertNotIn("inventory_measurement", receipt)
+                        self.assertNotIn("result", response)
+                    else:
+                        self.assertEqual(response["state"], "VERIFIED")
+                        self.assertEqual(response["scope"], request["scope_id"])
+                        expected = {"kind": kind, "inventory_total": 3,
+                                    "items": [{"id": 1, "name": request["target_id"] + ":" + kind + ":" + "x" * (256 * 1024)}],
+                                    "next_cursor": None}
+                        self.assertEqual(response["result"], expected)
+                        observed = receipt["inventory_measurement"]
+                        self.assertEqual(observed["payload_bytes"], len(json.dumps(expected, ensure_ascii=False).encode("utf-8")))
+                        self.assertGreater(observed["fragment_count"], 1)
+                        self.assertGreater(observed["peak_worker_rss_bytes"], 0)
+                        verified_bytes += observed["payload_bytes"]
+                        fragments += observed["fragment_count"]
+                with patch.object(shell_jobs.subprocess, "Popen", side_effect=AssertionError("unexpected replay")):
+                    replay = shell_jobs.start_batch(batch_id, jobs)
+                self.assertEqual([item["job_id"] for item in replay["items"]],
+                                 [item["job_id"] for item in initial["items"]])
+            print(f"bulk_inventory_stress: batches=2 workers=8 verified=6 denied=2 "
+                  f"verified_payload_bytes={verified_bytes} verified_fragments={fragments} "
+                  f"elapsed_seconds={time.monotonic() - started:.3f}")
+        finally:
+            for proc in workers:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)
