@@ -51,6 +51,8 @@ jobs:
           for script in application_scripts/wordpress/*.php; do
             php -l "$script" || exit 1
           done
+      - name: Enforce Registry architecture boundaries
+        run: PYTHONPATH=. python tests/architecture_boundary.py -v
       - name: Run dependency-free tests
         run: PYTHONPATH=. python -m unittest discover -s tests -v
       - name: Validate modules included in container image
