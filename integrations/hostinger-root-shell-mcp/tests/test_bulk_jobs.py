@@ -73,3 +73,31 @@ class BulkJobTests(unittest.TestCase):
             shell_jobs.start_batch("../bad", self.jobs)
         with self.assertRaises(ValueError):
             shell_jobs.start_batch(self.batch_id, [])
+
+    def test_partial_capacity_rejection_does_not_erase_accepted_job(self):
+        free = shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES
+        disk = type("Disk", (), {"f_bavail": free, "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(report["submission_counts"], {"submitted": 1, "rejected": 1, "unknown": 0})
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(report["items"][1]["admission"]["error"], "insufficient_job_storage")
+
+    def test_concurrent_identical_submission_has_only_one_dispatch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(shell_jobs.start_batch, self.batch_id, self.jobs) for _ in range(2)]
+                results = [future.result() for future in futures]
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual([x["job_id"] for x in results[0]["items"]],
+                         [x["job_id"] for x in results[1]["items"]])
+
+    def test_first_batch_creates_private_job_root(self):
+        root = shell_jobs.ROOT / "new-store"
+        with patch.object(shell_jobs, "ROOT", root), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((root / "_batches").stat().st_mode & 0o777, 0o700)

@@ -926,7 +926,8 @@ def start_batch(batch_id, jobs):
                 or not isinstance(job["key_name"], str)):
             raise ValueError("invalid_prepared_job")
     digest = hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.parent.mkdir(mode=0o700, exist_ok=True)
     # Claim and publish intent before any worker can start. An interrupted
     # publisher never resumes execution automatically.
     fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -970,10 +971,13 @@ def batch_status(batch_id):
     """Read persisted membership and existing job evidence; never replay."""
     directory = _batch_path(batch_id)
     manifest = json.loads((directory / "manifest.json").read_text())
-    if (manifest.get("contract") != "registry.durable-job-batch.v1"
+    if (not isinstance(manifest, dict)
+            or manifest.get("contract") != "registry.durable-job-batch.v1"
             or manifest.get("batch_id") != batch_id
             or not isinstance(manifest.get("job_ids"), list)
-            or not manifest["job_ids"]):
+            or not manifest["job_ids"]
+            or not all(isinstance(value, str) for value in manifest["job_ids"])
+            or len(set(manifest["job_ids"])) != len(manifest["job_ids"])):
         raise ValueError("invalid_batch_manifest")
     counts = {"submitted": 0, "rejected": 0, "unknown": 0}
     items, observations = [], []
