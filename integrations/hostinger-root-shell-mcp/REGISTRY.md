@@ -180,3 +180,17 @@ reader reports log_snapshot_changed rather than combining versions.
 Only the already-retained stream is readable; evicted bytes are unavailable.
 This is a read-only extension of the existing authenticated job status
 interface, not a new execution or arbitrary filesystem access capability.
+
+## Independent local stream settlement
+
+The worker writes local-drain.json after waiting for its local subprocess,
+draining both streams, and publishing their final retained logs. The
+get_shell_job response exposes this evidence as local_drain. Its contract
+and job identity are checked before releasing the estimated local log
+storage budget, including when cancellation won the first-receipt race.
+The original result.json remains unchanged. Missing or invalid local
+drain evidence does not release an unresolved reservation.
+
+Local drain evidence proves neither termination of the worker process
+itself nor termination of every remote descendant. It is not application
+readback, does not grant execution authority, and never triggers replay.
