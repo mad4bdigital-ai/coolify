@@ -53,6 +53,7 @@ def resource_status():
             receipt = json.loads((directory / "result.json").read_text())
             if (isinstance(receipt, dict)
                     and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
+                    and receipt.get("local_worker_exit_verified") is not False
                     and (directory / "status.json").is_file()):
                 continue
         except (OSError, ValueError):
@@ -379,7 +380,8 @@ def cancel(job_id):
     # Never signal a locally stored PID without proving its identity.
     # The worker can drain the existing SSH stream and settle on its own.
     _publish_result(directory, {"state": "cancelled", "remote_cancel_confirmed": True,
-                                "local_worker_exit_verified": False})
+                                "local_worker_exit_verified": False,
+                                "remote_process_tree_verified": False})
     return status(job_id)
 
 def run_worker(job_id):
