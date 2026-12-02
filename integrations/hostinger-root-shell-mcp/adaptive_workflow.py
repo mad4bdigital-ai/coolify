@@ -304,17 +304,24 @@ def _observe(attempt, task, phase):
                 return "unknown", "native_acceptance_unconfirmed"
             attempt["acceptance"] = native
             return "verified", None
-        # Readback comparison is against exact retained bytes, not decoded
-        # output. A full-sized tail may have discarded earlier bytes.
+        # Prefer the worker's complete binary stream digest, including
+        # bytes discarded by bounded log retention or later history pruning.
+        # Legacy workers require complete retained bytes and drain evidence.
         expected = (task["verification"]["expected_stdout_sha256"] if phase == "verify"
                     else task.get("expected_stdout_sha256"))
         if expected is not None:
-            directory = jobs._path(item["job_id"])
-            with (directory / "stdout.log").open("rb") as handle:
-                raw = handle.read(jobs.MAX_LOG_BYTES)
-            if len(raw) >= jobs.MAX_LOG_BYTES or not evidence.get("local_streams_drained"):
-                return "unknown", "complete_stdout_not_proven"
-            actual = hashlib.sha256(raw).hexdigest()
+            streams = evidence.get("complete_streams")
+            if streams is not None:
+                if not jobs._valid_stream_evidence(streams) or evidence.get("local_streams_drained") is not True:
+                    return "unknown", "complete_stdout_not_proven"
+                actual = streams["stdout"]["sha256"]
+            else:
+                directory = jobs._path(item["job_id"])
+                with (directory / "stdout.log").open("rb") as handle:
+                    raw = handle.read(jobs.MAX_LOG_BYTES)
+                if len(raw) >= jobs.MAX_LOG_BYTES or not evidence.get("local_streams_drained"):
+                    return "unknown", "complete_stdout_not_proven"
+                actual = hashlib.sha256(raw).hexdigest()
             attempt["acceptance"] = {"expected_sha256": expected, "observed_sha256": actual,
                                      "matched": actual == expected}
             return ("verified", None) if actual == expected else ("verification_failed", "readback_mismatch")

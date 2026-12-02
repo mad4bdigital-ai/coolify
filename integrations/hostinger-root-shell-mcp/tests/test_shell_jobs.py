@@ -1070,4 +1070,11 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(result[stream].encode(), expected[-response_limit:])
                 self.assertEqual(result[stream + "_retained_bytes"], limit)
                 self.assertEqual(result[stream + "_response_truncated"], response_limit < limit)
+                import hashlib
+                digest = hashlib.sha256()
+                for _ in range(repetitions):
+                    digest.update(byte * block)
+                digest.update(marker)
+                self.assertEqual(result["execution_evidence"]["complete_streams"][stream],
+                                 {"sha256": digest.hexdigest(), "bytes": repetitions * block + len(marker)})
             self.assertFalse(result["outcome"]["effect_verified"])

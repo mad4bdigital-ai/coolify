@@ -103,6 +103,33 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.advance()
         self.assertEqual((await self.advance(other))["dispatch"]["submitted_intents"], ["other"])
 
+    async def test_verifier_accepts_complete_digest_without_retained_logs(self):
+        self.create([write("write")])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        bid = self.calls[1]
+        report = self.report(bid, "COMPLETED")
+        report["items"][0]["execution_evidence"]["complete_streams"] = {
+            "stdout": {"sha256": DIGEST, "bytes": 3},
+            "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}}
+        self.records[bid] = report
+        self.assertFalse((self.root / bid).exists())
+        self.assertEqual((await self.advance())["closure"], "CLOSED")
+
+    async def test_invalid_stream_evidence_does_not_fall_back_to_tail(self):
+        self.create([write("write")])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        bid = self.calls[1]
+        self.finish(bid)
+        self.records[bid]["items"][0]["execution_evidence"]["complete_streams"] = {
+            "stdout": {"sha256": DIGEST, "bytes": -1}}
+        report = await self.advance()
+        self.assertNotEqual(report["closure"], "CLOSED")
+        self.assertNotEqual(report["nodes"]["write"]["state"], "verified")
+
     async def test_readback_retry_only_after_reported_failure(self):
         self.create([read("a")])
         await self.advance()

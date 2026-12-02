@@ -199,6 +199,32 @@ class BulkJobTests(unittest.TestCase):
         shell_jobs._write(path, archived)
         self.assertIsNone(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"])
 
+    def test_full_stream_evidence_survives_history_pruning(self):
+        import hashlib
+        import sys
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        raw = b"binary\\x00payload" * 10000
+        # Run the real local worker, with a deterministic subprocess fixture.
+        shell_jobs._write(job / "input.json", {"argv": [sys.executable, "-c",
+                          "import sys;sys.stdout.buffer.write(b'binary\\\\x00payload'*10000)"], "timeout": 5})
+        with patch.object(shell_jobs, "MAX_LOG_BYTES", 65536):
+            shell_jobs.run_worker(job.name)
+            self.assertEqual((job / "stdout.log").stat().st_size, 65536)
+            with patch.object(shell_jobs, "MAX_JOBS", 1):
+                shell_jobs._prune()
+        self.assertFalse(job.exists())
+        evidence = shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"]
+        self.assertEqual(evidence["complete_streams"]["stdout"],
+                         {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)})
+        self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+        archive = shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")
+        record = json.loads(archive.read_text())
+        record["execution_evidence"]["complete_streams"]["stdout"]["bytes"] += 1
+        shell_jobs._write(archive, record)
+        self.assertIsNone(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"])
+
     def test_failed_archive_retains_live_job(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
             report = shell_jobs.start_batch(self.batch_id, self.jobs)

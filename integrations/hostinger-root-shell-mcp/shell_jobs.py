@@ -38,6 +38,16 @@ MAX_JOBS = _resource_setting("SHELL_JOB_HISTORY_TARGET", 500, 1, 100000)
 MIN_FREE_BYTES = _resource_setting("SHELL_JOB_MIN_FREE_BYTES", 64 * 1024 * 1024, 1048576, 1024 ** 4)
 
 
+def _valid_stream_evidence(streams):
+    if not isinstance(streams, dict) or set(streams) != {"stdout", "stderr"}:
+        return False
+    return all(isinstance(item, dict) and set(item) == {"sha256", "bytes"}
+               and isinstance(item["sha256"], str) and len(item["sha256"]) == 64
+               and all(ch in "0123456789abcdef" for ch in item["sha256"])
+               and type(item["bytes"]) is int and item["bytes"] >= 0
+               for item in streams.values())
+
+
 def _local_drain_evidence(directory):
     """Read evidence written by the worker after waiting and flushing both streams."""
     try:
@@ -49,7 +59,8 @@ def _local_drain_evidence(directory):
             or evidence.get("job_id") != directory.name
             or evidence.get("local_streams_drained") is not True
             or type(evidence.get("local_process_exit_code")) is not int
-            or evidence.get("remote_process_tree_verified") is not False):
+            or evidence.get("remote_process_tree_verified") is not False
+            or ("streams" in evidence and not _valid_stream_evidence(evidence["streams"]))):
         return None
     return evidence
 
@@ -713,9 +724,15 @@ def project_execution_evidence(data, receipt_present, issues):
     else:
         execution = "UNKNOWN"
 
+    drain = data.get("local_drain") or {}
+    streams = drain.get("streams")
+    stream_verified = (execution == "COMPLETED" and category == "PROCESS_EXIT_SUCCESS"
+                       and drain.get("local_process_exit_code") == data.get("exit_code")
+                       and _valid_stream_evidence(streams))
     return {
         "contract": "registry.execution-evidence.v1",
         "execution_state": execution,
+        **({"complete_streams": streams} if stream_verified else {}),
         "failure_observation": _failure_observation(execution, receipt_state, category, issues),
         "client_connection_state": "UNOBSERVED",
         "receipt_state": receipt_state,
@@ -1193,6 +1210,7 @@ def run_worker(job_id):
         capture_prefix = payload.get("capture_prefix") is True
         prefixes = {name: bytearray() for name in buffers} if capture_prefix else {}
         totals = {name: 0 for name in buffers}
+        digests = {name: hashlib.sha256() for name in buffers}
         dirty = set(buffers)
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
@@ -1223,8 +1241,9 @@ def run_worker(job_id):
                         key.fileobj.close()
                         continue
                     tail = buffers[key.data]
+                    totals[key.data] += len(chunk)
+                    digests[key.data].update(chunk)
                     if capture_prefix:
-                        totals[key.data] += len(chunk)
                         prefix = prefixes[key.data]
                         prefix.extend(chunk[:max(0, DIRECT_PREFIX_BYTES - len(prefix))])
                     dirty.add(key.data)
@@ -1245,6 +1264,8 @@ def run_worker(job_id):
             "job_id": job_id,
             "local_streams_drained": True,
             "local_process_exit_code": proc.returncode,
+            "streams": {name: {"sha256": digest.hexdigest(), "bytes": totals[name]}
+                        for name, digest in digests.items()},
             "remote_process_tree_verified": False,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         })
@@ -1365,6 +1386,9 @@ def _archive_batch_completion(batch_id, job_id):
             record["evidence_sha256"] = _batch_request_digest(record)
         elif evidence.get("application_effect_state") != "UNKNOWN":
             return False
+        elif _valid_stream_evidence(evidence.get("complete_streams")):
+            record["contract"] = "registry.batch-archived-evidence.v2"
+            record["evidence_sha256"] = _batch_request_digest(record)
         _write(directory / (job_id + ".archived.json"), record)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -1391,15 +1415,21 @@ def _archived_batch_completion(directory, batch_id, job_id):
         contract = record.get("contract")
         if (contract == "registry.batch-archived-evidence.v1"
                 and evidence.get("application_effect_state") == "UNKNOWN"
-                and "native_receipt" not in evidence):
+                and "native_receipt" not in evidence
+                and "complete_streams" not in evidence):
             return evidence
         if (contract == "registry.batch-archived-evidence.v2"
                 and set(record) == {"contract", "batch_id", "job_id", "execution_evidence", "evidence_sha256"}
                 and record["evidence_sha256"] == _batch_request_digest(
                     {k: v for k, v in record.items() if k != "evidence_sha256"})
-                and evidence.get("application_effect_state") == "VERIFIED"
-                and isinstance(evidence.get("native_receipt"), dict)
-                and evidence["native_receipt"].get("state") == "VERIFIED"):
+                and ((evidence.get("application_effect_state") == "VERIFIED"
+                      and isinstance(evidence.get("native_receipt"), dict)
+                      and evidence["native_receipt"].get("state") == "VERIFIED"
+                      and "complete_streams" not in evidence)
+                     or (evidence.get("application_effect_state") == "UNKNOWN"
+                         and "native_receipt" not in evidence
+                         and evidence.get("local_streams_drained") is True
+                         and _valid_stream_evidence(evidence.get("complete_streams"))))):
             return evidence
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
