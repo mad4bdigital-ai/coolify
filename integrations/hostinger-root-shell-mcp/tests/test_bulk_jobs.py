@@ -91,6 +91,52 @@ class BulkJobTests(unittest.TestCase):
             self.assertEqual(cross_mode["state"], "IDENTITY_CONFLICT")
         self.assertEqual(spawn.call_count, 1)
 
+    def test_batch_identity_preserves_existing_manifest_digests(self):
+        items = [{"operation": "fixture", "timeout_seconds": 20}]
+        examples = (
+            ("shell", "", None, {"contract": "registry.root-shell-batch.v1", "jobs": items,
+                                  "default_key_name": "", "default_timeout_seconds": None}),
+            ("shell", "fixture", 60, {"contract": "registry.root-shell-batch.v1", "jobs": items,
+                                      "default_key_name": "fixture", "default_timeout_seconds": 60}),
+            ("readback", "", None, {"contract": "registry.scoped-readback-batch.v1", "operations": items}),
+            ("readback", "", 60, {"contract": "registry.scoped-readback-batch.v1", "operations": items,
+                                   "default_timeout_seconds": 60}),
+            ("native", "", None, {"contract": "registry.native-workflow-batch.v1", "operations": items}),
+        )
+        for kind, key, timeout, old in examples:
+            self.assertEqual(shell_jobs._batch_request_digest(
+                shell_jobs.batch_request_identity(kind, items, key, timeout)),
+                shell_jobs._batch_request_digest(old))
+
+    def test_prepared_bulk_identity_recovers_exact_request_and_rejects_changed_intent(self):
+        items = [{"command": "printf private"}, {"command": "printf second"}]
+        token = "3"*32
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            prepared = shell_jobs.prepare_batch_request_identity("shell", items, token, "fixture", 60)
+            self.assertEqual(prepared["state"], "UNCLAIMED")
+            self.assertEqual(prepared["next_tool"], "start_shell_batch")
+            self.assertFalse(prepared["reservation_created"])
+            self.assertEqual(list(shell_jobs.ROOT.iterdir()), [])
+            spawn.assert_not_called()
+            first = shell_jobs.start_batch(prepared["batch_id"], self.jobs,
+                request_identity=shell_jobs.batch_request_identity("shell", items, "fixture", 60))
+            exact = shell_jobs.prepare_batch_request_identity("shell", items, token, "fixture", 60)
+            self.assertEqual(exact["state"], "EXISTING_EXACT_REQUEST")
+            self.assertEqual(exact["next_tool"], "get_job_batch")
+            self.assertEqual(exact["existing_member_count"], 2)
+            for changed in (shell_jobs.prepare_batch_request_identity("shell", items[::-1], token, "fixture", 60),
+                            shell_jobs.prepare_batch_request_identity("shell", items, token, "fixture", 61),
+                            shell_jobs.prepare_batch_request_identity("readback", [{"operation": "fixture"}], token)):
+                self.assertEqual(changed["state"], "IDENTITY_CONFLICT")
+                self.assertEqual(changed["batch_id"], first["batch_id"])
+                self.assertFalse(changed["conflicting_request_dispatched"])
+                self.assertNotIn("printf private", str(changed))
+            fresh = shell_jobs.prepare_batch_request_identity("readback", [{"operation": "fixture"}], "4"*32)
+            self.assertEqual(fresh["state"], "UNCLAIMED")
+            self.assertEqual(fresh["next_tool"], "start_readback_batch")
+            self.assertNotEqual(fresh["batch_id"], first["batch_id"])
+        self.assertEqual(spawn.call_count, 2)
+
     def test_storage_rejection_is_per_item_and_persisted(self):
         disk = type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()
         with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(shell_jobs.subprocess, "Popen") as spawn:

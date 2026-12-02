@@ -2903,34 +2903,83 @@ def shell_request_identity(command, key_name, timeout_seconds, mode="direct"):
             "timeout_seconds": timeout}
 
 
-def prepare_shell_request_identity(command, key_name, timeout_seconds, mode="direct", operation_id=""):
-    """Optional pre-dispatch identity preparation. No job, reservation or SSH call.
+def batch_request_identity(kind, items, default_key_name="", default_timeout_seconds=None):
+    """Canonical persisted identities, compatible with existing v1 manifests."""
+    if kind == "shell":
+        return {"contract": "registry.root-shell-batch.v1", "jobs": items,
+                "default_key_name": default_key_name,
+                "default_timeout_seconds": default_timeout_seconds}
+    if kind == "readback":
+        identity = {"contract": "registry.scoped-readback-batch.v1", "operations": items}
+        if default_timeout_seconds is not None:
+            identity["default_timeout_seconds"] = default_timeout_seconds
+        return identity
+    if kind == "native":
+        return {"contract": "registry.native-workflow-batch.v1", "operations": items}
+    raise ValueError("invalid_batch_request_kind")
 
-    Persist the returned operation_id and request_id before submission. The
-    identity is bound to the logical operation token, not its mutable content.
-    Changed intent with the same token must conflict rather than silently replay.
-    """
-    identity = shell_request_identity(command, key_name, timeout_seconds, mode)
+
+def _prepare_operation_identity(identity, operation_id, next_tool, recovery_tool, *, single):
+    """Observe an opaque operation token without reserving or dispatching it."""
     operation_id = operation_id or uuid.uuid4().hex
-    _batch_path(operation_id)  # validate the opaque client token
+    _batch_path(operation_id)
     request_id = _batch_request_digest(["registry.client-operation.v1", operation_id])[:32]
-    base = {"contract": "registry.shell-request-preparation.v1",
-            "operation_id": operation_id, "request_id": request_id,
-            "mode": mode, "effective_timeout_seconds": identity["timeout_seconds"],
+    base = {"operation_id": operation_id, "request_id": request_id,
             "execution_dispatched": False, "reservation_created": False,
             "automatic_retry": False}
     try:
         manifest = _load_batch_manifest(request_id)
     except BatchError as exc:
         if str(exc) == "batch_not_found":
-            return {**base, "state": "UNCLAIMED", "next_tool": "exec_root_shell" if mode == "direct" else "start_shell_job"}
+            return {**base, "state": "UNCLAIMED", "next_tool": next_tool}
         raise
     if manifest["request_sha256"] != _batch_request_digest(identity):
         return {**base, **BatchConflict(manifest, identity).response(),
                 "state": "IDENTITY_CONFLICT"}
-    return {**base, "state": "EXISTING_EXACT_REQUEST", "next_tool": "get_shell_request",
-            "existing_job_id": manifest["job_ids"][0] if len(manifest["job_ids"]) == 1 else None}
+    result = {**base, "state": "EXISTING_EXACT_REQUEST", "next_tool": recovery_tool}
+    if single:
+        result["existing_job_id"] = manifest["job_ids"][0] if len(manifest["job_ids"]) == 1 else None
+    else:
+        result["existing_member_count"] = len(manifest["job_ids"])
+    return result
 
+
+def prepare_shell_request_identity(command, key_name, timeout_seconds, mode="direct", operation_id=""):
+    """Optional pre-dispatch identity preparation. No job, reservation or SSH call."""
+    identity = shell_request_identity(command, key_name, timeout_seconds, mode)
+    return {"contract": "registry.shell-request-preparation.v1",
+            "mode": mode, "effective_timeout_seconds": identity["timeout_seconds"],
+            **_prepare_operation_identity(identity, operation_id,
+                "exec_root_shell" if mode == "direct" else "start_shell_job",
+                "get_shell_request", single=True)}
+
+
+def prepare_batch_request_identity(kind, items, operation_id="", default_key_name="", default_timeout_seconds=None):
+    """Prepare a root or scoped batch identifier with existing submission shape."""
+    if kind not in ("shell", "readback"):
+        raise ValueError("invalid_batch_request_kind")
+    if not isinstance(items, list) or not items:
+        raise ValueError("empty_or_invalid_batch")
+    if type(default_key_name) is not str or (kind == "readback" and default_key_name):
+        raise ValueError("invalid_default_key_name")
+    if kind == "shell":
+        valid = all(isinstance(item, dict) and all(type(k) is str and type(v) in (str, int)
+                    for k, v in item.items()) for item in items)
+    else:
+        valid = all(isinstance(item, dict) and all(isinstance(k, str) and
+                    (type(v) is str or (k in ("post_id", "timeout_seconds", "expected_payload_bytes")
+                     and type(v) is int)) for k, v in item.items()) for item in items)
+    if not valid:
+        raise ValueError("invalid_batch_shape")
+    if default_timeout_seconds is not None:
+        from remote_transport import validate_readback_timeout
+        validate_readback_timeout(default_timeout_seconds)
+    identity = batch_request_identity(kind, items, default_key_name, default_timeout_seconds)
+    result = _prepare_operation_identity(identity, operation_id,
+                 "start_shell_batch" if kind == "shell" else "start_readback_batch",
+                 "get_job_batch", single=False)
+    return {"contract": "registry.batch-request-preparation.v1", "kind": kind,
+            **result, "batch_id": result["request_id"]}
 
 def replay_batch(batch_id, request_identity, *, page_limit=None):
     """Return an existing batch for the same request without dispatch or preflight."""

@@ -428,6 +428,28 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
 
 
 @server.tool()
+def prepare_batch_request_identity(kind: str, items: list[dict[str, str | int]],
+                                   operation_id: str = "", default_key_name: str = "",
+                                   default_timeout_seconds: int | None = None) -> dict:
+    """Optional stable bulk identity for a new logical shell or scoped readback batch.
+
+    Persist the token and batch ID before submission. Use identical items and
+    defaults with the indicated existing submit tool; pagination is independent.
+    An existing exact request is recovered with get_job_batch. No reservation,
+    authorization, operation validation or execution is performed by preparation.
+    Native workflows retain their internal attempt identities and admission path.
+    """
+    from shell_jobs import prepare_batch_request_identity as prepare, BatchError
+    try:
+        return prepare(kind, items, operation_id, default_key_name, default_timeout_seconds)
+    except BatchError as exc:
+        return {"error": str(exc), "execution_dispatched": False, "automatic_retry": False}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "batch_identity_preparation_unavailable",
+                "execution_dispatched": False, "automatic_retry": False}
+
+
+@server.tool()
 async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
                             default_key_name: str = "", default_timeout_seconds: int | None = None,
                             page_size: int = 100) -> dict:
@@ -440,7 +462,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
     Batch members are independent and may execute concurrently, not in order.
     """
     import math
-    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history
+    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, batch_request_identity
     from remote_transport import validate_readback_timeout
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
@@ -456,9 +478,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
             validate_readback_timeout(default_timeout_seconds)
         except ValueError:
             return {"error": "invalid_readback_timeout"}
-    identity = {"contract": "registry.root-shell-batch.v1", "jobs": jobs,
-                "default_key_name": default_key_name,
-                "default_timeout_seconds": default_timeout_seconds}
+    identity = batch_request_identity("shell", jobs, default_key_name, default_timeout_seconds)
     try:
         existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
         if existing is not None:
@@ -649,7 +669,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
-    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
+    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, estimate_inventory_memory, batch_request_identity
     from remote_transport import (readback_operation_spec, readback_timeout_policy,
                                   resolve_readback_timeout, validate_readback_timeout,
                                   prepare_durable_readback, validate_inventory_operation)
@@ -661,13 +681,12 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                                                (type(v) is str or (k in ("post_id", "timeout_seconds", "expected_payload_bytes") and type(v) is int))
                                                for k, v in item.items()) for item in operations):
         return {"error": "invalid_batch_shape"}
-    identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
     if default_timeout_seconds is not None:
         try:
             validate_readback_timeout(default_timeout_seconds)
         except ValueError:
             return {"error": "invalid_readback_timeout"}
-        identity["default_timeout_seconds"] = default_timeout_seconds
+    identity = batch_request_identity("readback", operations, default_timeout_seconds=default_timeout_seconds)
     try:
         existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
         if existing is not None:
@@ -841,8 +860,8 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
 
 async def _submit_native_workflow_batch(batch_id, operations):
     from native_operations import validate
-    from shell_jobs import replay_batch, start_batch
-    identity = {"contract": "registry.native-workflow-batch.v1", "operations": operations}
+    from shell_jobs import replay_batch, start_batch, batch_request_identity
+    identity = batch_request_identity("native", operations)
     existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=1)
     if existing is not None:
         return existing

@@ -570,12 +570,7 @@ def _operation(task, phase):
 
 
 def _batch_identity(kind, args):
-    if kind == "shell":
-        return {"contract": "registry.root-shell-batch.v1", "jobs": [args],
-                "default_key_name": "", "default_timeout_seconds": None}
-    if kind == "native":
-        return {"contract": "registry.native-workflow-batch.v1", "operations": [args]}
-    return {"contract": "registry.scoped-readback-batch.v1", "operations": [args]}
+    return jobs.batch_request_identity(kind, [args])
 
 
 def _observe(attempt, task, phase):
