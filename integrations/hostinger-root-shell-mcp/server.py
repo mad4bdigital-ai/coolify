@@ -561,6 +561,16 @@ def compact_shell_local_output(job_id: str, stream: str = "stdout",
 
 
 @server.tool()
+def get_local_output_retention_status(min_age_seconds: int = 86400) -> dict:
+    """Read-only preview of eligible complete duplicate output and logical bytes."""
+    from shell_jobs import local_compaction_tick
+    try:
+        return local_compaction_tick(min_age_seconds, 1, False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "local_compaction_observation_unavailable", "automatic_retry": False}
+
+
+@server.tool()
 async def read_shell_remote_output(job_id: str, stream: str = "stdout", offset: int = 0,
                                   limit: int = 65536, snapshot: str = "") -> dict:
     """Read one binary-safe retained remote output page; no command replay."""
@@ -1142,7 +1152,7 @@ async def run_registry_service(transport="streamable-http"):
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
-    from shell_jobs import remote_retention_loop, receipt_recovery_loop, _resource_setting
+    from shell_jobs import remote_retention_loop, receipt_recovery_loop, local_compaction_loop, _resource_setting
     retention_interval = _resource_setting("SHELL_REMOTE_RETENTION_INTERVAL_SECONDS", 0, 0, 86400)
     retention_age = _resource_setting("SHELL_REMOTE_RETENTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     retention_streams = _resource_setting("SHELL_REMOTE_RETENTION_STREAMS_PER_TICK", 4, 1, 1000)
@@ -1150,12 +1160,17 @@ async def run_registry_service(transport="streamable-http"):
     recovery_reads = _resource_setting("SHELL_RECEIPT_RECOVERY_READS_PER_TICK", 4, 1, 1000)
     recovery_delay = _resource_setting("SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS", 60, 1, 86400)
     recovery_max_delay = _resource_setting("SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS", 3600, recovery_delay, 31536000)
+    compaction_interval = _resource_setting("SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS", 300, 0, 86400)
+    compaction_age = _resource_setting("SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
+    compaction_streams = _resource_setting("SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK", 16, 1, 1000)
     from remote_transport import readback_semantic_identity
     coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity))
     maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams))
                    if retention_interval else None)
     recovery = (asyncio.create_task(receipt_recovery_loop(recovery_interval, recovery_reads, recovery_delay, recovery_max_delay))
                 if recovery_interval else None)
+    compaction = (asyncio.create_task(local_compaction_loop(compaction_interval, compaction_age, compaction_streams))
+                  if compaction_interval else None)
     try:
         if transport == "stdio":
             await server.run_stdio_async()
@@ -1164,7 +1179,7 @@ async def run_registry_service(transport="streamable-http"):
         else:
             raise ValueError("invalid_registry_transport")
     finally:
-        running = [task for task in (coordinator, maintenance, recovery) if task is not None]
+        running = [task for task in (coordinator, maintenance, recovery, compaction) if task is not None]
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)

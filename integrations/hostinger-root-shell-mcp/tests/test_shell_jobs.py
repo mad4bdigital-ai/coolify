@@ -336,6 +336,7 @@ class DurableJobTests(unittest.TestCase):
             before = shell_jobs.direct_result(job.name)
             receipts = {n: (job / n).read_bytes() for n in ("result.json", "remote-receipt.json", "input.json")}
             self.assertEqual(shell_jobs.compact_local_direct_output(job.name)["state"], "ELIGIBLE")
+            self.assertEqual(shell_jobs.local_compaction_tick(86400, 1)["eligible_streams"], 1)
             self.assertNotEqual((job / "stdout.log").stat().st_ino, (job / "stdout.prefix").stat().st_ino)
             (job / "stdout.prefix").write_bytes(b"not-identical!")
             self.assertEqual(shell_jobs.compact_local_direct_output(job.name, apply=True)["state"], "INELIGIBLE")
@@ -343,8 +344,25 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.compact_local_direct_output(job.name, apply=True)["state"], "COMPACTED")
             self.assertEqual((job / "stdout.log").stat().st_ino, (job / "stdout.prefix").stat().st_ino)
             self.assertEqual(shell_jobs.compact_local_direct_output(job.name, apply=True)["state"], "ALREADY_COMPACTED")
+            self.assertEqual(shell_jobs.local_compaction_tick(86400, 1)["eligible_streams"], 0)
             self.assertEqual(shell_jobs.direct_result(job.name), before)
             self.assertEqual({n: (job / n).read_bytes() for n in receipts}, receipts)
+
+    def test_local_compaction_cycle_preview_and_budget(self):
+        candidates = [{"job_id": "a"*32, "stream": "stdout", "duplicate_bytes": 1024},
+                      {"job_id": "b"*32, "stream": "stderr", "duplicate_bytes": 256}]
+        with patch.object(shell_jobs, "local_compaction_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "compact_local_direct_output",
+                          return_value={"state": "COMPACTED", "bytes_reclaimed": 1024}) as compact:
+            preview = shell_jobs.local_compaction_tick(86400, 1)
+            compact.assert_not_called()
+            self.assertEqual(preview["potential_duplicate_bytes"], 1280)
+            self.assertEqual(preview["attempted_streams"], 0)
+            applied = shell_jobs.local_compaction_tick(86400, 1, True)
+            compact.assert_called_once_with("a"*32, "stdout", True, 86400)
+            self.assertEqual(applied["compacted_streams"], 1)
+            self.assertEqual(applied["logical_duplicate_bytes_reclaimed"], 1024)
+            self.assertFalse(applied["receipt_removal_performed"])
 
     def test_receipt_recovery_budget_is_independent_of_parallel_slots(self):
         capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,

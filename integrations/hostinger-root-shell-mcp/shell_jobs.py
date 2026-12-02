@@ -1218,6 +1218,82 @@ def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_se
         os.close(fd)
 
 
+def local_compaction_candidates(min_age_seconds):
+    """Discover only verified duplicates using the existing preview contract."""
+    if type(min_age_seconds) is not int or min_age_seconds < 1:
+        raise ValueError("invalid_local_compaction_settings")
+    if not ROOT.is_dir():
+        return []
+    candidates = []
+    now = time.time()
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            result = directory / "result.json"
+            receipt = directory / "remote-receipt.json"
+            if (result.is_symlink() or not result.is_file()
+                    or now - result.stat().st_mtime < min_age_seconds
+                    or receipt.is_symlink() or not receipt.is_file()):
+                continue
+            for stream in ("stdout", "stderr"):
+                log = directory / (stream + ".log")
+                prefix = directory / (stream + ".prefix")
+                try:
+                    a, b = log.lstat(), prefix.lstat()
+                    if (not all(stat.S_ISREG(i.st_mode) and i.st_uid == os.geteuid() for i in (a, b))
+                            or a.st_size != b.st_size or not 0 < a.st_size <= DIRECT_PREFIX_BYTES
+                            or a.st_nlink != 1 or b.st_nlink != 1
+                            or a.st_dev != b.st_dev or a.st_ino == b.st_ino):
+                        continue
+                    preview = compact_local_direct_output(directory.name, stream, False, min_age_seconds)
+                    if preview["state"] == "ELIGIBLE":
+                        candidates.append({"job_id": directory.name, "stream": stream,
+                                           "duplicate_bytes": preview["duplicate_bytes"]})
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    continue
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return sorted(candidates, key=lambda item: (-item["duplicate_bytes"], item["job_id"], item["stream"]))
+
+
+def local_compaction_tick(min_age_seconds, max_streams, apply=False):
+    """Revalidate every candidate before lossless local deduplication."""
+    if type(max_streams) is not int or max_streams < 1 or type(apply) is not bool:
+        raise ValueError("invalid_local_compaction_settings")
+    candidates = local_compaction_candidates(min_age_seconds)
+    reports = []
+    if apply:
+        for item in candidates[:max_streams]:
+            try:
+                reports.append(compact_local_direct_output(item["job_id"], item["stream"], True,
+                                                            min_age_seconds))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                reports.append({"job_id": item["job_id"], "stream": item["stream"],
+                                "state": "DEFERRED", "bytes_reclaimed": 0})
+    return {"contract": "registry.local-compaction-cycle.v1", "apply": apply,
+            "eligible_streams": len(candidates),
+            "potential_duplicate_bytes": sum(item["duplicate_bytes"] for item in candidates),
+            "attempted_streams": len(reports),
+            "compacted_streams": sum(item["state"] == "COMPACTED" for item in reports),
+            "logical_duplicate_bytes_reclaimed": sum(item.get("bytes_reclaimed", 0) for item in reports),
+            "receipt_removal_performed": False, "automatic_command_retry": False}
+
+
+async def local_compaction_loop(interval, min_age_seconds, max_streams):
+    """Service-owned maintenance; no extra process or remote connection."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            report = await asyncio.to_thread(local_compaction_tick, min_age_seconds, max_streams, True)
+            if report["attempted_streams"]:
+                logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
+                                                report["compacted_streams"],
+                                                report["logical_duplicate_bytes_reclaimed"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("local compaction deferred exception_type=%s", type(exc).__name__)
+
+
 def remote_retention_candidates(min_age_seconds):
     """Local-only candidate discovery; the existing cleanup verifies eligibility."""
     candidates = []
