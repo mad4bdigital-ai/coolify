@@ -614,3 +614,14 @@ class DurableJobTests(unittest.TestCase):
                 self.assertFalse(mismatched.get("local_worker_identity_observed", False))
                 self.assertFalse(mismatched["outcome"]["effect_verified"])
                 signal.assert_not_called()
+
+    def test_invalid_exit_evidence_cannot_be_classified_as_process_success(self):
+        for state, code in (("completed", False), ("completed", 0.0),
+                            ("completed", "0"), ("failed", 255.0),
+                            ("failed", True), ("failed", "255")):
+            with self.subTest(state=state, code=code):
+                outcome = shell_jobs.classify_job_outcome({"state": state, "exit_code": code})
+                self.assertEqual(outcome["category"], "UNKNOWN_EXECUTION_STATE")
+                self.assertFalse(outcome["process_exit_observed"])
+                self.assertFalse(outcome["effect_verified"])
+                self.assertFalse(outcome["automatic_retry"])
