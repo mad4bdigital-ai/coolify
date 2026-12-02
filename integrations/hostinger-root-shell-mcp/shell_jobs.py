@@ -331,21 +331,36 @@ def status(job_id):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
     result = directory / "result.json"
-    if result.exists():
-        data.update(json.loads(result.read_text()))
-    else:
+    record_issues = []
+    receipt_present = False
+    try:
+        receipt = json.loads(result.read_text())
+        receipt_present = True
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid_receipt")
+        data.update(receipt)
+    except FileNotFoundError:
         pidfile = directory / "worker.pid"
         if pidfile.exists():
-            pid = int(pidfile.read_text())
             try:
-                os.kill(pid, 0)
-                # A killed worker can remain a zombie until PID 1 reaps it.
-                # kill(pid, 0) succeeds for zombies, so inspect /proc state.
-                stat = Path("/proc") / str(pid) / "stat"
-                if stat.exists() and stat.read_text().rsplit(") ", 1)[1].split()[0] in ("Z", "X"):
+                pid = int(pidfile.read_text())
+                if pid <= 0:
+                    raise ValueError("invalid_worker_pid")
+                # Inspect only local process metadata; do not signal a PID.
+                process_stat = (Path("/proc") / str(pid) / "stat").read_text()
+                fields = process_stat.rsplit(") ", 1)[1].split()
+                if fields[0] in ("Z", "X"):
                     data["state"] = "interrupted"
-            except ProcessLookupError:
+                else:
+                    record_issues.append("WORKER_IDENTITY_UNVERIFIED")
+            except FileNotFoundError:
                 data["state"] = "interrupted"
+            except (OSError, ValueError, IndexError):
+                record_issues.append("WORKER_MARKER_UNREADABLE")
+    except (OSError, ValueError):
+        receipt_present = True
+        data["state"] = "recovery_required"
+        record_issues.append("FINAL_RECEIPT_UNREADABLE")
     for stream in ("stdout", "stderr"):
         path = directory / (stream + ".log")
         try:
@@ -362,7 +377,9 @@ def status(job_id):
             data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
     data["outcome"] = classify_job_outcome(data)
-    data["diagnostics"] = diagnose_job_records(directory, data, result.exists())
+    data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
+    data["diagnostics"]["issues"].extend(record_issues)
+    data["diagnostics"]["evidence_gap_count"] = len(data["diagnostics"]["issues"])
     return data
 
 def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
