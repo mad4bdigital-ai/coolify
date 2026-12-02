@@ -22,12 +22,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Validate committed patch formatting
-        run: git diff --check HEAD^ HEAD -- .
+        working-directory: ${{ github.workspace }}
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --check "$PR_BASE...$PR_HEAD" -- integrations/hostinger-root-shell-mcp/ .github/workflows/hostinger-infrastructure-registry.yml
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            git diff --check "$PUSH_BEFORE" "$PUSH_AFTER" -- integrations/hostinger-root-shell-mcp/ .github/workflows/hostinger-infrastructure-registry.yml
+          else
+            git show --check "$PUSH_AFTER" -- integrations/hostinger-root-shell-mcp/ .github/workflows/hostinger-infrastructure-registry.yml
+          fi
       - name: Validate Python syntax
         run: python -m compileall -q .
       - name: Run dependency-free tests
