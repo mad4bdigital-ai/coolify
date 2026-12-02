@@ -406,3 +406,43 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
                          ["/fixture/new", "/fixture/old", "/fixture/volume"])
         self.assertEqual(delta["affected_volume_names"], ["native-volume"])
         self.assertFalse(delta["dependency_absence_verified"])
+
+
+    async def test_selective_dependency_observations_distinguish_unrelated_changes(self):
+        import json
+        bind = {"Type": "bind", "Source": "/fixture/tree", "Destination": "/app"}
+        volume = {"Type": "volume", "Source": "/fixture/data", "Destination": "/data",
+                  "Name": "volume-a"}
+        first = [self.row("a", [bind]), self.row("b", [volume])]
+        second = [self.row("a", [bind]), self.row("b", [{**volume, "Name": "volume-b"}])]
+        receipt = self.receipt(first)
+        receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+                                        "first": first, "second": second})
+        execute = AsyncMock(return_value=receipt)
+        observed = await rr.observe_root_docker_inventory(execute, paths=[
+            "/fixture/tree/child", "/fixture", "/fixture/tree-other"], volume_names=["volume-a", "volume-b"])
+        self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+        by_value = {row["value"]: row for row in observed["dependency_observations"]}
+        self.assertEqual(by_value["/fixture/tree/child"]["state"], "MATCH_OBSERVED")
+        self.assertEqual(by_value["/fixture"]["state"], "CHANGED")
+        self.assertEqual(by_value["/fixture/tree-other"]["state"], "NO_OBSERVED_MATCH")
+        self.assertEqual(by_value["volume-a"]["state"], "CHANGED")
+        self.assertEqual(by_value["volume-b"]["state"], "CHANGED")
+        self.assertTrue(all(not row["dependency_absence_verified"] for row in by_value.values()))
+        execute.assert_awaited_once_with(rr._DOCKER_INVENTORY_COMMAND, "", 30, "")
+
+    async def test_invalid_dependency_selectors_never_dispatch(self):
+        execute = AsyncMock()
+        for paths, volumes in ((["relative"], []), (["/fixture/../other"], []),
+                               ([], ["../volume"]), ("not-a-list", [])):
+            observed = await rr.observe_root_docker_inventory(execute, paths=paths, volume_names=volumes)
+            self.assertEqual(observed["state"], "UNAVAILABLE")
+            self.assertEqual(observed["reason"], "invalid_dependency_selectors")
+        execute.assert_not_awaited()
+
+    async def test_unavailable_inventory_does_not_return_dependency_absence(self):
+        execute = AsyncMock(return_value={**self.receipt([]), "stdout_truncated": True})
+        observed = await rr.observe_root_docker_inventory(execute, paths=["/fixture/tree"])
+        self.assertEqual(observed["state"], "UNAVAILABLE")
+        self.assertNotIn("dependency_observations", observed)
+        self.assertFalse(observed["dependency_absence_verified"])
