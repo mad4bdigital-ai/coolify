@@ -257,3 +257,18 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["expected_payload_bytes"], 900000)
         self.assertEqual(job["timeout_seconds"], 200)
         self.assertNotIn("expected_payload_bytes", job["inventory"])
+
+
+    async def test_memory_reservation_derived_from_verified_history_not_caller_parameters(self):
+        history = {("fixture", "fixture:site", "query_inventory"): [
+            {"elapsed_seconds": 20, "payload_bytes": 100000, "peak_worker_rss_bytes": 50000000}]}
+        item = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory",
+                "expected_payload_bytes": 200000}
+        with patch("registry.load_registry", return_value={}), patch.object(
+                shell_jobs, "readback_duration_history", return_value=history), patch.object(
+                shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            await handler("start_readback_batch")("a" * 32, [item])
+        job = start.call_args.args[1][0]
+        self.assertEqual(job["memory_reservation_bytes"], 100000000)
+        self.assertNotIn("memory_reservation_bytes", job["inventory"])

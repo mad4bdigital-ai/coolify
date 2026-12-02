@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import selectors
+import resource
 import shlex
 import subprocess
 import sys
@@ -52,7 +53,76 @@ def _local_drain_evidence(directory):
     return evidence
 
 
-def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
+def local_compute_capacity():
+    """Observe visible local Linux resources, not remote host capacity."""
+    available = None
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    base = Path("/sys/fs/cgroup")
+    groups = [base]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                relative = Path(line[3:].lstrip("/"))
+                if ".." not in relative.parts:
+                    current = base / relative
+                    groups += [current, *[parent for parent in current.parents if base in parent.parents]]
+                break
+    except OSError:
+        pass
+    headrooms, quotas = [], []
+    for group in dict.fromkeys(groups):
+        try:
+            limit = (group / "memory.max").read_text().strip()
+            used = int((group / "memory.current").read_text())
+            if limit != "max":
+                headrooms.append(max(0, int(limit) - used))
+        except (OSError, ValueError):
+            pass
+        try:
+            quota, period = (group / "cpu.max").read_text().split()
+            if quota != "max" and int(quota) > 0 and int(period) > 0:
+                quotas.append(int(quota) / int(period))
+        except (OSError, ValueError):
+            pass
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (OSError, AttributeError):
+        affinity = os.cpu_count()
+    effective = min([float(affinity), *quotas]) if affinity else min(quotas, default=None)
+    try:
+        load = os.getloadavg()[0]
+    except (OSError, AttributeError):
+        load = None
+    memory = [value for value in [available, *headrooms] if value is not None]
+    return {"available_memory_bytes": min(memory) if memory else None,
+            "host_available_memory_bytes": available,
+            "visible_cgroup_memory_headroom_bytes": min(headrooms, default=None),
+            "effective_cpu_count": effective, "host_load_1m": load,
+            "scope": "local_visible_linux_resources", "cpu_admission_enforced": False}
+
+
+def estimate_inventory_memory(observations, expected_payload_bytes):
+    """Scale measured worker RSS conservatively; unknown stays unknown."""
+    estimates = []
+    for sample in observations:
+        if not isinstance(sample, dict):
+            continue
+        rss, size = sample.get("peak_worker_rss_bytes"), sample.get("payload_bytes")
+        if type(rss) is not int or rss <= 0 or type(size) is not int or size <= 0:
+            continue
+        expected = max(size, expected_payload_bytes or 0)
+        estimates.append((rss * expected + size - 1) // size)
+    return max(estimates, default=None)
+
+
+def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
+                    include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
     disk = os.statvfs(ROOT)
     free = disk.f_bavail * disk.f_frsize
@@ -60,6 +130,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
     per_job = 4 * MAX_LOG_BYTES
     requested = per_job if new_job_reservation_bytes is None else max(per_job, new_job_reservation_bytes)
     reserved = 0
+    reserved_memory = 0
     pending = 0
     for directory in ROOT.iterdir():
         try:
@@ -71,6 +142,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
         # Read status once; corrupt or mismatched identity evidence must not
         # be treated as a settled reservation.
         budget = per_job
+        memory_budget = 0
         try:
             metadata = json.loads((directory / "status.json").read_text())
             if not isinstance(metadata, dict):
@@ -78,6 +150,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
             recorded = metadata.get("storage_reservation_bytes")
             if type(recorded) is int and recorded > 0:
                 budget = max(budget, recorded)
+            recorded_memory = metadata.get("memory_reservation_bytes")
+            if type(recorded_memory) is int and recorded_memory > 0:
+                memory_budget = recorded_memory
             status_valid = metadata.get("job_id", directory.name) == directory.name
         except (OSError, ValueError):
             status_valid = False
@@ -105,9 +180,10 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
         # Missing or contradictory evidence retains a conservative budget.
         # This does not establish that the remote operation is still running.
         reserved += budget
+        reserved_memory += memory_budget
         pending += 1
     needed = MIN_FREE_BYTES + reserved + requested
-    return {
+    result = {
         "free_bytes": free,
         "required_free_bytes": needed,
         "pending_reservation_count": pending,
@@ -118,6 +194,16 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None):
         "log_bytes_per_stream": MAX_LOG_BYTES,
         "history_target": MAX_JOBS,
     }
+    if include_compute or new_job_memory_bytes is not None:
+        compute = local_compute_capacity()
+        available = compute["available_memory_bytes"]
+        required = reserved_memory + (new_job_memory_bytes or 0)
+        compute.update(pending_memory_reservation_bytes=reserved_memory,
+                       new_job_memory_reservation_bytes=new_job_memory_bytes,
+                       memory_capacity_available=(available >= required if available is not None
+                                                  and new_job_memory_bytes is not None else None))
+        result["compute"] = compute
+    return result
 
 def _path(job_id):
     if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
@@ -292,28 +378,35 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None):
     _prune()
     reservation = None
     if inventory is not None and expected_payload_bytes is not None:
         # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
         # worker/log overhead. This is an estimate, not a payload limit.
         reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
-    capacity = resource_status(new_job_reservation_bytes=reservation) if reservation is not None else resource_status()
+    capacity_options = {}
+    if reservation is not None:
+        capacity_options["new_job_reservation_bytes"] = reservation
+    if inventory is not None and memory_reservation_bytes is not None:
+        capacity_options["new_job_memory_bytes"] = memory_reservation_bytes
+    capacity = resource_status(**capacity_options)
     if not capacity["capacity_available"]:
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
+    if capacity.get("compute", {}).get("memory_capacity_available") is False:
+        return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
     job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
@@ -335,6 +428,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:
             metadata["expected_payload_bytes"] = expected_payload_bytes
+        if memory_reservation_bytes is not None:
+            metadata["memory_reservation_bytes"] = memory_reservation_bytes
     if timing_context is not None:
         metadata["readback_timing_context"] = timing_context
         metadata["timeout_seconds"] = timeout
@@ -906,6 +1001,7 @@ def _run_inventory_worker(directory, payload):
                   "exit_code": 0 if verified else 1,
                   "inventory_result_state": "VERIFIED" if verified else "DENIED"}
         if verified and measurement:
+            measurement["peak_worker_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
             result["inventory_measurement"] = measurement
     except InventoryStopRequested:
         result = {"state": "interrupted", "inventory_stop_observed": True,
@@ -1210,6 +1306,9 @@ def readback_duration_history(*, include_volume=False):
                 measured = receipt.get("inventory_measurement", {})
                 if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
                     sample["payload_bytes"] = measured["payload_bytes"]
+                    rss = measured.get("peak_worker_rss_bytes")
+                    if type(rss) is int and rss > 0:
+                        sample["peak_worker_rss_bytes"] = rss
             samples.append((ended.timestamp(), sample))
             samples.sort(key=lambda entry: entry[0], reverse=True)
             del samples[10:]
@@ -1232,13 +1331,15 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
     for job in jobs:
         if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
             continue
-        if isinstance(job, dict) and set(job) in (
-                {"inventory", "timeout_seconds", "key_name"},
-                {"inventory", "timeout_seconds", "key_name", "expected_payload_bytes"}):
+        if (isinstance(job, dict) and {"inventory", "timeout_seconds", "key_name"} <= set(job)
+                and set(job) <= {"inventory", "timeout_seconds", "key_name",
+                                 "expected_payload_bytes", "memory_reservation_bytes"}):
             _validate_inventory_request(job["inventory"])
             expected = job.get("expected_payload_bytes")
+            memory = job.get("memory_reservation_bytes")
             if (type(job["timeout_seconds"]) is not int or not isinstance(job["key_name"], str)
-                    or (expected is not None and (type(expected) is not int or expected <= 0))):
+                    or (expected is not None and (type(expected) is not int or expected <= 0))
+                    or (memory is not None and (type(memory) is not int or memory <= 0))):
                 raise ValueError("invalid_prepared_job")
             continue
         if (not isinstance(job, dict)

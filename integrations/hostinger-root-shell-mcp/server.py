@@ -334,7 +334,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
-    from shell_jobs import replay_batch, start_batch, readback_duration_history
+    from shell_jobs import replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
     from remote_transport import (readback_operation_spec, readback_timeout_policy,
                                   resolve_readback_timeout, validate_readback_timeout,
                                   prepare_durable_readback, validate_inventory_operation)
@@ -409,6 +409,9 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                     estimate = max([expected_bytes or 0, *measured])
                     if estimate:
                         job["expected_payload_bytes"] = estimate
+                    memory = estimate_inventory_memory(comparable, estimate)
+                    if memory is not None:
+                        job["memory_reservation_bytes"] = memory
                 else:
                     job = await prepare_durable_readback(**request)
                 jobs.append({**job, "timeout_seconds": timeout})
@@ -420,6 +423,18 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                                        page_limit=page_size, timing_contexts=contexts)
     except ValueError as exc:
         return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+def get_bulk_resource_capacity() -> dict:
+    """Observe local disk reservations, visible memory headroom and CPU availability."""
+    from shell_jobs import ROOT, resource_status, local_compute_capacity
+    try:
+        if not ROOT.is_dir():
+            return {"compute": local_compute_capacity(), "storage_state": "not_initialized"}
+        return resource_status(include_compute=True)
     except OSError:
         return {"error": "job_storage_unavailable"}
 

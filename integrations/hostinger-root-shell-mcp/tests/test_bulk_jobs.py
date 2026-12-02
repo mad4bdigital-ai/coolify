@@ -448,3 +448,32 @@ class BulkJobTests(unittest.TestCase):
                 "timeout_seconds": 10, "key_name": "fixture", "expected_payload_bytes": 1000000}])
         self.assertEqual(report["submission_counts"]["rejected"], 1)
         spawn.assert_not_called()
+
+
+    def test_measured_memory_reservation_shared_across_concurrent_admissions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "query_inventory", "post_id": 0}
+        memory = 100 * 1024 * 1024
+        job = {"inventory": request, "timeout_seconds": 10, "key_name": "fixture",
+               "memory_reservation_bytes": memory}
+        disk = type("Disk", (), {"f_bavail": 10**10, "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs, "local_compute_capacity", return_value={"available_memory_bytes": memory * 2}), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                reports = list(pool.map(lambda i: shell_jobs.start_batch(format(i+1, "032x"), [job]), range(4)))
+            capacity = shell_jobs.resource_status(include_compute=True)
+        self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports), 2)
+        self.assertEqual(sum(report["submission_counts"]["rejected"] for report in reports), 2)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual(capacity["compute"]["pending_memory_reservation_bytes"], memory * 2)
+        self.assertTrue(all(report["items"][0]["admission"].get("error") == "insufficient_job_memory"
+                            for report in reports if report["submission_counts"]["rejected"]))
+
+    def test_memory_estimation_scales_measured_worker_peak(self):
+        samples = [{"payload_bytes": 100, "peak_worker_rss_bytes": 400},
+                   {"payload_bytes": 200, "peak_worker_rss_bytes": 600}]
+        self.assertEqual(shell_jobs.estimate_inventory_memory(samples, 300), 1200)
+        self.assertEqual(shell_jobs.estimate_inventory_memory(samples, 50), 600)
+        self.assertIsNone(shell_jobs.estimate_inventory_memory([{"payload_bytes": 100}], 300))
