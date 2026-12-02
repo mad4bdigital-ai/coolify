@@ -35,6 +35,67 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["local_drain"]["local_process_exit_code"], 0)
             self.assertFalse(result["local_drain"]["remote_process_tree_verified"])
 
+    def test_systemd_backend_admission_persists_choice_and_no_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            argv = ["ssh", "-p", "22", "root@example.invalid", "printf fixture"]
+            with patch.object(shell_jobs, "_resolve_systemd_backend", return_value="b"*32), \
+                 patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()), \
+                 patch.object(shell_jobs, "_remote_wrapper") as legacy:
+                started = shell_jobs.start(argv, 25, "fixture")
+                legacy.assert_not_called()
+            payload = json.loads((Path(tmp) / started["job_id"] / "input.json").read_text())
+            self.assertEqual(payload["containment_backend"], "systemd")
+            self.assertEqual(payload["readiness_request_id"], "b"*32)
+            self.assertIn("systemd-run", payload["argv"][-1])
+            self.assertIn("KillMode=control-group", payload["argv"][-1])
+            self.assertEqual(shell_jobs.status(started["job_id"])["containment_backend"], "systemd")
+            with patch.dict(os.environ, {"SHELL_SYSTEMD_READINESS_REQUEST_ID": ""}):
+                cancel = shell_jobs._cancel_argv(payload, started["job_id"])
+                self.assertIn("systemctl stop", cancel[-1])
+                self.assertIn("mad4b-job-" + started["job_id"], cancel[-1])
+                self.assertNotIn("kill -TERM", cancel[-1])
+            with patch.object(shell_jobs, "_resolve_systemd_backend", side_effect=ValueError), \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                self.assertEqual(shell_jobs.start(argv, 25, "fixture")["error"],
+                                 "systemd_readiness_unconfirmed")
+                spawn.assert_not_called()
+
+    def test_systemd_readiness_requires_exact_batch_and_same_connection(self):
+        import remote_resources
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.dict(os.environ, {"SHELL_SYSTEMD_READINESS_REQUEST_ID": "a"*32}):
+            proof_id, job_id = "a"*32, "b"*32
+            job = Path(tmp) / job_id
+            job.mkdir()
+            argv = ["ssh", "-p", "22", "root@example.invalid", "printf fixture"]
+            shell_jobs._write(job / "input.json", {"argv": [*argv[:-1], "wrapped proof"], "capture_prefix": True})
+            report = {"pagination": {"total": 1}, "items": [{"job_id": job_id, "admission": {"state": "submitted"}}]}
+            receipt = {"state": "completed", "exit_code": 0, "output_state": "available",
+                       "stdout_truncated": False, "stdout": "MAD4B_SYSTEMD_READY_V1 " + proof_id + chr(10),
+                       "execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE"}}
+            with patch.object(shell_jobs, "replay_batch", return_value=report) as replay, \
+                 patch.object(shell_jobs, "direct_result", return_value=receipt):
+                self.assertEqual(shell_jobs._resolve_systemd_backend(argv, "fixture"), proof_id)
+                self.assertEqual(replay.call_args.args[1], {"contract": "registry.direct-root-shell.v1",
+                    "command": remote_resources.systemd_readiness_command(proof_id),
+                    "key_name": "fixture", "timeout_seconds": 25})
+                with self.assertRaisesRegex(ValueError, "systemd_readiness_unconfirmed"):
+                    shell_jobs._resolve_systemd_backend(["ssh", "-p", "23", "root@example.invalid", "true"], "fixture")
+            with patch.object(shell_jobs, "replay_batch", return_value=report), \
+                 patch.object(shell_jobs, "direct_result", return_value={**receipt, "stdout_truncated": True}):
+                with self.assertRaisesRegex(ValueError, "systemd_readiness_unconfirmed"):
+                    shell_jobs._resolve_systemd_backend(argv, "fixture")
+
+    def test_systemd_cancel_observation_does_not_claim_tree_verified(self):
+        for code, expected in ((11, "SYSTEMD_UNIT_STOP_REPORTED"),
+                               (12, "SYSTEMD_UNIT_IDENTITY_OR_STOP_UNCONFIRMED"),
+                               (13, "SYSTEMD_UNIT_NOT_LOADED")):
+            evidence = shell_jobs._remote_cancel_evidence(code)
+            self.assertEqual(evidence["observation"], expected)
+            self.assertFalse(evidence["remote_process_tree_verified"])
+        with self.assertRaisesRegex(ValueError, "unknown_containment_backend"):
+            shell_jobs._cancel_argv({"containment_backend": "unknown", "argv": ["ssh", "fixture", "true"]}, "a"*32)
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

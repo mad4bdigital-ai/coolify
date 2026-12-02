@@ -416,7 +416,82 @@ def _remote_cancel(argv, job_id, *, private_home=False):
     shell = "bash -c " if private_home else "bash -lc "
     return argv[:-1] + [shell + shlex.quote(script)]
 
+def _systemd_unit(job_id):
+    _path(job_id)
+    return "mad4b-job-" + job_id + ".service"
+
+
+def _systemd_job_wrapper(command, job_id, timeout):
+    unit = _systemd_unit(job_id)
+    return "bash -lc " + shlex.quote(
+        "exec systemd-run --quiet --wait --pipe --collect "
+        "--unit=" + unit + " --property=Type=exec "
+        "--property=Description=" + shlex.quote("MAD4B durable job " + job_id) + " "
+        "--property=RuntimeMaxSec=" + str(timeout) + "s "
+        "--property=TimeoutStopSec=5s --property=KillMode=control-group "
+        "-- /bin/bash -lc " + shlex.quote(command))
+
+
+def _systemd_cancel(argv, job_id):
+    unit = _systemd_unit(job_id)
+    description = "MAD4B durable job " + job_id
+    script = (
+        "set -eu; unit=" + shlex.quote(unit) + "; "
+        'id=$(systemctl show --property=Id --value "$unit") || exit 12; '
+        'load=$(systemctl show --property=LoadState --value "$unit") || exit 12; '
+        '[[ "$load" = loaded ]] || exit 13; '
+        'desc=$(systemctl show --property=Description --value "$unit") || exit 12; '
+        '[[ "$id" = "$unit" && "$desc" = ' + shlex.quote(description) + ' ]] || exit 12; '
+        'systemctl stop "$unit" >/dev/null 2>&1 || exit 12; '
+        'exit 11'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _resolve_systemd_backend(argv, key_name):
+    """Verify the exact durable readiness intent for the same enrolled SSH argv.
+
+    A configured proof is required before any contained dispatch. This is
+    local evidence, not a live cancellation or delegation guarantee.
+    """
+    proof_id = os.environ.get("SHELL_SYSTEMD_READINESS_REQUEST_ID", "")
+    if not proof_id:
+        return None
+    from remote_resources import systemd_readiness_command
+    try:
+        command = systemd_readiness_command(proof_id)
+        identity = {"contract": "registry.direct-root-shell.v1", "command": command,
+                    "key_name": key_name, "timeout_seconds": 25}
+        report = replay_batch(proof_id, identity, page_limit=1)
+        if not report or report["pagination"]["total"] != 1:
+            raise ValueError("systemd_readiness_unconfirmed")
+        member = report["items"][0]
+        proof_job = member["job_id"]
+        payload = json.loads((_path(proof_job) / "input.json").read_text())
+        if (member["admission"]["state"] != "submitted"
+                or payload.get("capture_prefix") is not True
+                or payload["argv"][:-1] != argv[:-1]):
+            raise ValueError("systemd_readiness_unconfirmed")
+        result = direct_result(proof_job)
+        evidence = result.get("execution_evidence") or {}
+        if (result.get("state") != "completed" or result.get("exit_code") != 0
+                or result.get("output_state") != "available"
+                or result.get("stdout_truncated") is not False
+                or evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"
+                or result.get("stdout") != "MAD4B_SYSTEMD_READY_V1 " + proof_id + "\n"):
+            raise ValueError("systemd_readiness_unconfirmed")
+        return proof_id
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise ValueError("systemd_readiness_unconfirmed") from None
+
+
 def _cancel_argv(payload, job_id):
+    backend = payload.get("containment_backend", "legacy_process_group")
+    if backend == "systemd":
+        return _systemd_cancel(payload["argv"], job_id)
+    if backend != "legacy_process_group":
+        raise ValueError("unknown_containment_backend")
     if payload.get("private_home") is True:
         return _remote_cancel(payload["argv"], job_id, private_home=True)
     return _remote_cancel(payload["argv"], job_id)
@@ -468,6 +543,16 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     if capacity.get("compute", {}).get("memory_capacity_available") is False:
         return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
+    proof_id = None
+    # Only existing asynchronous root SSH admission can opt in. Direct
+    # requests (including readiness probes) and scoped/non-SSH jobs retain
+    # their original behavior.
+    if (native is None and inventory is None and not private_home and not capture_prefix
+            and argv and argv[0] == "ssh" and len(argv) >= 3 and argv[-2].startswith("root@")):
+        try:
+            proof_id = _resolve_systemd_backend(argv, key_name)
+        except ValueError:
+            return {"state": "rejected", "error": "systemd_readiness_unconfirmed"}
     job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
@@ -477,10 +562,15 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     elif inventory is not None:
         payload = {"inventory": inventory, "timeout": timeout}
     else:
-        wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
-                   if private_home else _remote_wrapper(argv[-1], job_id, timeout))
+        if proof_id is not None:
+            wrapped = _systemd_job_wrapper(argv[-1], job_id, timeout)
+        else:
+            wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
+                       if private_home else _remote_wrapper(argv[-1], job_id, timeout))
         argv = argv[:-1] + [wrapped]
         payload = {"argv": argv, "timeout": timeout}
+        if proof_id is not None:
+            payload.update(containment_backend="systemd", readiness_request_id=proof_id)
         if private_home:
             payload["private_home"] = True
         if capture_prefix:
@@ -489,6 +579,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
+    if proof_id is not None:
+        metadata.update(containment_backend="systemd", readiness_request_id=proof_id)
     if inventory is not None:
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:
@@ -1106,6 +1198,12 @@ def _remote_cancel_evidence(returncode):
         observation = "SIGNAL_SEQUENCE_REPORTED"
     elif returncode == 10:
         observation = "PROCESS_GROUP_NOT_OBSERVED_AFTER_SIGNAL"
+    elif returncode == 11:
+        observation = "SYSTEMD_UNIT_STOP_REPORTED"
+    elif returncode == 12:
+        observation = "SYSTEMD_UNIT_IDENTITY_OR_STOP_UNCONFIRMED"
+    elif returncode == 13:
+        observation = "SYSTEMD_UNIT_NOT_LOADED"
     elif returncode == 8:
         observation = "PROCESS_GROUP_STILL_OBSERVED"
     elif returncode == 9:
@@ -1208,7 +1306,7 @@ def cancel(job_id):
                                     "remote_cancel_observation": _remote_cancel_evidence(remote.returncode),
                                     "remote_process_tree_verified": False})
         return status(job_id)
-    if remote.returncode not in (0, 10):
+    if remote.returncode not in ((11,) if payload.get("containment_backend") == "systemd" else (0, 10)):
         return {**status(job_id), "cancel_error": "remote_process_not_confirmed",
                 "remote_exit_code": remote.returncode,
                 "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)}
@@ -1403,7 +1501,7 @@ def recover_active_jobs():
             remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
             _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
-            if remote.returncode in (0, 10):
+            if remote.returncode in ((11,) if payload.get("containment_backend") == "systemd" else (0, 10)):
                 outcome = {"state": "interrupted", "remote_cancel_reported": True}
                 recovered += 1
             elif remote.returncode == 6:
