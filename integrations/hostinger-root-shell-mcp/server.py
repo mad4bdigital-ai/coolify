@@ -862,9 +862,19 @@ def extend_adaptive_workflow(plan_id: str, extension_id: str, expected_revision:
 
 @server.tool()
 def get_adaptive_workflow_telemetry() -> dict:
-    """Read bounded current-process coordinator counters, without request contents."""
+    """Aggregate durable checkpoint states and process-lifetime wave metrics.
+
+    No task IDs, arguments, paths, logs, credentials, remote reads or dispatch.
+    Invalid checkpoints are counted, not repaired or silently deemed healthy.
+    """
     from adaptive_workflow import telemetry
-    return telemetry()
+    try:
+        return telemetry()
+    except ValueError as exc:
+        return {"error": "workflow_coordinator_busy" if str(exc) == "workflow_coordinator_busy"
+                else "workflow_telemetry_unavailable"}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_telemetry_unavailable"}
 
 
 @server.tool()

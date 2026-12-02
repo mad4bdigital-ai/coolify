@@ -34,7 +34,7 @@ async def smoke():
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
-                            "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
+                            "get_adaptive_workflow", "get_adaptive_workflow_telemetry", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
                             "extend_adaptive_workflow",
                             "recheck_adaptive_workflow_verifier", "reconcile_adaptive_workflow_claim", "get_root_containment_capabilities",
                             "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output", "cleanup_shell_remote_output"}
@@ -45,6 +45,10 @@ async def smoke():
                 invalid_claim = response(await session.call_tool("reconcile_adaptive_workflow_claim",
                     {"plan_id": "invalid", "task_id": "fixture", "expected_revision": 0, "expected_batch_id": "0"*32}))
                 assert "error" in invalid_claim
+                telemetry = response(await session.call_tool("get_adaptive_workflow_telemetry", {}))
+                assert telemetry["contract"] == "registry.workflow-telemetry.v1"
+                assert telemetry["execution_dispatched"] is False
+                assert telemetry["remote_readback_performed"] is False
                 cleanup = response(await session.call_tool("cleanup_shell_remote_output", {"job_id": "invalid"}))
                 assert cleanup["error"] == "remote_cleanup_unavailable"
                 output = response(await session.call_tool("read_shell_remote_output",

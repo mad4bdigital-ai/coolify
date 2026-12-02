@@ -78,6 +78,58 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             w._count("secret-unregistered-label")
             self.assertNotIn("secret-unregistered-label", json.dumps(w.telemetry()))
 
+    async def test_telemetry_local_snapshot_and_wave_metrics_without_request_content(self):
+        from collections import Counter
+        import json
+        self.create([read("private-task"), read("dependent", ["private-task"])])
+        with patch.object(w, "_wave_metrics", {"manual": Counter(), "scheduler": Counter()}):
+            before = w.telemetry()
+            self.assertEqual(before["checkpoint_snapshot"]["ready_tasks"], 1)
+            self.assertEqual(before["checkpoint_snapshot"]["task_states"], {"pending": 2})
+            await self.advance()
+            self.finish(self.calls[0])
+            await self.advance()
+            report = w.telemetry()
+        snapshot = report["checkpoint_snapshot"]
+        self.assertEqual(snapshot["readable_plans"], 1)
+        self.assertEqual(snapshot["task_states"], {"completed": 1, "running": 1})
+        self.assertEqual(snapshot["attempts"], 2)
+        manual = report["wave_metrics"]["by_entry_point"]["manual"]
+        self.assertEqual(manual["waves"], 2)
+        self.assertEqual(manual["submitted"], 2)
+        self.assertEqual(sum(v for k,v in manual.items() if k.startswith("duration:")), 2)
+        self.assertNotIn("private-task", json.dumps(report))
+        self.assertNotIn(self.id, json.dumps(report))
+        self.assertFalse(report["execution_dispatched"])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_telemetry_counts_invalid_checkpoints_without_repair(self):
+        self.create([read("a")])
+        other = w._directory("b"*32)
+        other.mkdir()
+        (other / "checkpoint.json").write_text("malformed")
+        result = w.telemetry()["checkpoint_snapshot"]
+        self.assertEqual(result["readable_plans"], 1)
+        self.assertEqual(result["invalid_plans"], 1)
+        self.assertFalse(result["complete"])
+        self.assertEqual((other / "checkpoint.json").read_text(), "malformed")
+        self.assertEqual(self.calls, [])
+
+    async def test_wave_metrics_use_bounded_labels_and_do_not_change_dispatch(self):
+        from collections import Counter
+        with patch.object(w, "_wave_metrics", {"manual": Counter(), "scheduler": Counter()}):
+            w._record_wave("manual", 0.2, {"dispatch": {"deferred": {
+                "a": "provider_rate_limited", "b": "secret raw provider text"}}}, "returned")
+            counts = w.telemetry()["wave_metrics"]["by_entry_point"]["manual"]
+            self.assertEqual(counts["deferred:provider_rate_limited"], 1)
+            self.assertEqual(counts["deferred:other"], 1)
+            self.assertNotIn("deferred:secret raw provider text", counts)
+        self.create([read("a")])
+        with patch.object(w, "_record_wave", side_effect=OSError("fixture")):
+            result = await self.advance()
+        self.assertEqual(result["dispatch"]["submitted_intents"], ["a"])
+        self.assertEqual(len(self.calls), 1)
+
     async def test_workflow_creation_publishes_complete_checkpoint_atomically(self):
         original = w._save
         final = w._directory(self.id)

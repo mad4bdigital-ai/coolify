@@ -51,7 +51,8 @@ def _count(name):
 def telemetry():
     with _metrics_lock:
         counts = {name: _metrics[name] for name in sorted(_METRIC_NAMES)}
-    return {"contract": "registry.workflow-telemetry.v1",
+    report = _checkpoint_and_wave_telemetry()
+    return {**report, "contract": "registry.workflow-telemetry.v1",
             "scope": "current_registry_process",
             "uptime_seconds": max(0, int(time.monotonic() - _metrics_started)),
             "persistent": False, "counts": counts,
@@ -808,7 +809,125 @@ def _observation_requests(record, submit_native):
     return list(keys)
 
 
+_TELEMETRY_REASONS = frozenset({
+    "no_available_dispatch_slot", "coordinated_execution_conflict", "opaque_write_claim",
+    "equivalent_readback_inflight", "native_adapter_unavailable", "resource_observation_required",
+    "remote_resource_pressure", "remote_capacity_unverified", "external_durable_execution_conflict",
+    "revision_changed_during_observation", "revision_changed_during_submission",
+    "provider_rate_limited", "provider_unavailable", "provider_authentication_or_access_denied",
+    "provider_session_busy", "provider_backpressure_state_invalid", "provider_transport_unavailable",
+    "dispatch_receipt_missing", "dispatch_member_identity_conflict", "execution_evidence_missing",
+    "process_failure_reported", "execution_outcome_unconfirmed", "native_acceptance_unconfirmed",
+    "complete_stdout_not_proven", "receipt_readback_unavailable", "readback_mismatch",
+    "eligible_readback_retry", "resource_deferred", "dependency_not_accepted",
+    "explicit_verifier_recheck", "dependency_recheck", "admission_rejected",
+}) | RESOURCE_REJECTIONS
+_DURATION_BUCKETS = (0.01, 0.05, 0.1, 0.5, 1, 5, 15, 30, 60, 300)
+_wave_metrics = {"manual": Counter(), "scheduler": Counter()}
+
+
+def _reason_label(reason):
+    return reason if isinstance(reason, str) and reason in _TELEMETRY_REASONS else "other"
+
+
+def _record_wave(entry, elapsed, report, outcome):
+    dispatch = (report or {}).get("dispatch", {})
+    reasons = Counter(_reason_label(value) for value in dispatch.get("deferred", {}).values())
+    submitted = len(dispatch.get("submitted_intents", []))
+    bucket = next((str(value) for value in _DURATION_BUCKETS if elapsed <= value), "overflow")
+    with _metrics_lock:
+        counts = _wave_metrics[entry]
+        counts["waves"] += 1
+        counts["outcome:" + outcome] += 1
+        counts["submitted"] += submitted
+        counts["duration:" + bucket] += 1
+        for label, count in reasons.items():
+            counts["deferred:" + label] += count
+    # Avoid repeated log lines for idle polling. No raw request data or
+    # user-controlled labels are emitted; counters retain every observed wave.
+    if submitted or outcome != "returned":
+        logging.getLogger(__name__).info(json.dumps({
+            "event": "workflow_wave", "entry_point": entry, "outcome": outcome,
+            "elapsed_seconds": round(elapsed, 6), "submitted": submitted,
+            "deferred": dict(reasons)}, sort_keys=True))
+
+
+def _checkpoint_and_wave_telemetry():
+    """Local-only aggregate; does not refresh receipts, dispatch or alter plans."""
+    states, closures, kinds, reasons = Counter(), Counter(), Counter(), Counter()
+    plans = invalid = ready_tasks = attempts = enabled = 0
+    records = []
+    base = jobs.ROOT / "_workflows"
+    # The normal coordinator lock makes the plan snapshot coherent. Never
+    # initialize storage solely to answer telemetry.
+    if base.is_dir():
+        with _lock():
+            for directory in base.iterdir():
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                try:
+                    jobs._path(directory.name)
+                except ValueError:
+                    continue
+                try:
+                    record = _load(directory)
+                except (OSError, ValueError, KeyError, TypeError):
+                    invalid += 1
+                    continue
+                records.append(record)
+            for record in records:
+                plans += 1
+                nodes = record["nodes"]
+                closures[_view(record)["closure"]] += 1
+                enabled += bool(record.get("autorun", {}).get("enabled"))
+                for task in record["intent"]["tasks"]:
+                    node = nodes[task["id"]]
+                    states[node["state"]] += 1
+                    kinds[task["kind"] if task["kind"] in ("shell", "native", "readback") else "other"] += 1
+                    attempts += len(node["attempts"])
+                    if node.get("reason"):
+                        reasons[_reason_label(node["reason"])] += 1
+                    if node["state"] == "pending" and all(
+                            nodes.get(dep, {}).get("state") in SUCCESS for dep in task.get("depends_on", [])):
+                        ready_tasks += 1
+    with _metrics_lock:
+        metrics = {entry: dict(counts) for entry, counts in _wave_metrics.items()}
+    return {"observed_at_epoch": time.time(),
+            "checkpoint_snapshot": {"readable_plans": plans, "invalid_plans": invalid,
+                "complete": invalid == 0, "closures": dict(closures), "task_states": dict(states),
+                "task_kinds": dict(kinds), "node_reasons": dict(reasons),
+                "ready_tasks": ready_tasks, "attempts": attempts, "autorun_enabled_plans": enabled},
+            "wave_metrics": {"scope": "current_process_since_start", "duration_unit": "seconds",
+                "duration_bucket_upper_bounds": list(_DURATION_BUCKETS), "buckets_cumulative": False,
+                "by_entry_point": metrics},
+            "remote_readback_performed": False, "execution_dispatched": False}
+
+
 async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
+    started = time.monotonic()
+    report = None
+    outcome = "returned"
+    try:
+        report = await _advance(plan_id, submit_shell, submit_readback, autonomous=autonomous,
+                                submit_native=submit_native, observe_remote=observe_remote,
+                                identify_readback=identify_readback)
+        return report
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        try:
+            _record_wave("scheduler" if autonomous else "manual", time.monotonic() - started,
+                         report, outcome)
+        except Exception:
+            # Observability failure must never change admission or receipts.
+            pass
+
+
+async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
     _count("advance_autonomous" if autonomous else "advance_manual")
     directory = _directory(plan_id)
     observations = {}
