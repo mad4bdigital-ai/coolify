@@ -77,6 +77,61 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "workflow_id_conflict"):
             self.create([read("different")])
 
+    async def test_extension_preserves_completed_attempt_and_is_idempotent(self):
+        original = [read("first")]
+        self.create(original)
+        await self.advance()
+        self.finish(self.calls[0])
+        closed = await self.advance()
+        extension = "b"*32
+        additions = [read("second", ["first"])]
+        report = w.extend(self.id, extension, closed["revision"], additions, CATALOG)
+        self.assertEqual(report["closure"], "OPEN")
+        self.assertEqual(report["nodes"]["first"], closed["nodes"]["first"])
+        self.assertEqual(report["nodes"]["second"]["state"], "pending")
+        self.assertFalse(report["autorun"]["enabled"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.create(original)["extension_count"], 1)
+        repeated = w.extend(self.id, extension, closed["revision"], additions, CATALOG)
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(repeated["revision"], report["revision"])
+        with self.assertRaisesRegex(ValueError, "workflow_extension_id_conflict"):
+            w.extend(self.id, extension, closed["revision"], [read("different")], CATALOG)
+        self.assertEqual((await self.advance())["dispatch"]["submitted_intents"], ["second"])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_extension_checks_revision_graph_and_pauses_autorun(self):
+        self.create([read("first")])
+        enabled = w.set_autorun(self.id, True)
+        with self.assertRaisesRegex(ValueError, "workflow_revision_conflict"):
+            w.extend(self.id, "b"*32, 0, [read("next")], CATALOG)
+        for tasks, reason in (([read("first")], "invalid_or_duplicate_task_id"),
+                              ([read("next", ["missing"])], "unknown_dependency"),
+                              ([read("next", ["last"]), read("last", ["next"])], "dependency_cycle")):
+            with self.assertRaisesRegex(ValueError, reason):
+                w.extend(self.id, "b"*32, enabled["revision"], tasks, CATALOG)
+        self.assertEqual(w.inspect(self.id), enabled)
+        extended = w.extend(self.id, "b"*32, enabled["revision"], [read("next", ["first"])], CATALOG)
+        self.assertFalse(extended["autorun"]["enabled"])
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+        self.assertEqual(self.calls, [])
+
+    async def test_extension_discovery_does_not_rewrite_existing_dependencies(self):
+        catalog = self.discovery_catalog()
+        consumer = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "file_sha256", "filename": "a.zip"}}
+        producer = self.artifact_task("delivery", "a.zip", "1"*64)
+        initial = w.create(self.id, [consumer], None, 1, catalog)
+        with self.assertRaisesRegex(ValueError, "workflow_extension_changes_existing_dependencies"):
+            w.extend(self.id, "b"*32, initial["revision"], [producer], catalog, infer_dependencies=True)
+        other = "c"*32
+        initial = w.create(other, [producer], None, 1, catalog)
+        result = w.extend(other, "d"*32, initial["revision"], [consumer], catalog, infer_dependencies=True)
+        self.assertEqual(result["extension"]["inferred_edges"], [
+            {"producer": "delivery", "consumer": "check", "operation": "file_sha256"}])
+        report = await w.advance(other, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["delivery"])
+
     async def test_cycle_and_missing_verifier_rejected(self):
         with self.assertRaisesRegex(ValueError, "dependency_cycle"):
             self.create([read("a", ["b"]), read("b", ["a"])])

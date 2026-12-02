@@ -836,6 +836,26 @@ def create_adaptive_workflow(plan_id: str, tasks: list[dict], max_parallel: int 
 
 
 @server.tool()
+def extend_adaptive_workflow(plan_id: str, extension_id: str, expected_revision: int,
+                             tasks: list[dict], infer_dependencies: bool = False) -> dict:
+    """Append tasks using an exact revision and stable extension ID; never dispatch.
+
+    Existing tasks, dependencies and attempts are immutable. Successful
+    extensions pause autorun; enabling execution is a separate action.
+    """
+    from adaptive_workflow import extend
+    from remote_transport import list_readback_operations
+    try:
+        catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        return extend(plan_id, extension_id, expected_revision, tasks, catalog,
+                      infer_dependencies=infer_dependencies)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_or_catalog_unavailable"}
+
+
+@server.tool()
 def get_adaptive_workflow(plan_id: str) -> dict:
     """Read a saved workflow checkpoint and receipts; no dispatch or secret arguments."""
     from adaptive_workflow import inspect

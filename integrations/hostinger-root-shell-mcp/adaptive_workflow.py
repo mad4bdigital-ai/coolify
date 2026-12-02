@@ -203,7 +203,7 @@ def create(plan_id, tasks, max_parallel, readback_retries, catalog):
     with _lock():
         if (directory / "checkpoint.json").exists():
             record = _load(directory)
-            if record["intent_sha256"] != digest:
+            if digest not in (record["intent_sha256"], record.get("initial_intent_sha256")):
                 raise ValueError("workflow_id_conflict")
             return _view(record)
         _validate(tasks, max_parallel, readback_retries, catalog)
@@ -221,6 +221,54 @@ def create(plan_id, tasks, max_parallel, readback_retries, catalog):
         return _view(record)
 
 
+def extend(plan_id, extension_id, expected_revision, tasks, catalog, *, infer_dependencies=False):
+    """Append a validated graph revision without dispatch or editing existing nodes."""
+    directory = _directory(plan_id)
+    jobs._path(extension_id)
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("invalid_workflow_revision")
+    if type(infer_dependencies) is not bool or not isinstance(tasks, list) or not tasks:
+        raise ValueError("invalid_workflow_extension")
+    request_digest = _digest({"tasks": tasks, "infer_dependencies": infer_dependencies,
+                              "expected_revision": expected_revision})
+    with _lock():
+        record = _load(directory)
+        extensions = record.get("extensions", {})
+        existing = extensions.get(extension_id)
+        if existing is not None:
+            if existing["request_sha256"] != request_digest:
+                raise ValueError("workflow_extension_id_conflict")
+            return {**_view(record), "extension": existing, "idempotent": True}
+        if record["revision"] != expected_revision:
+            raise ValueError("workflow_revision_conflict")
+        old_tasks = record["intent"]["tasks"]
+        combined = [*old_tasks, *tasks]
+        parallel = record["intent"]["max_parallel"]
+        retries = record["intent"]["readback_retries"]
+        _validate(combined, parallel, retries, catalog)
+        edges = []
+        if infer_dependencies:
+            planned, edges = discover_dependencies(combined, parallel, retries, catalog)
+            if planned[:len(old_tasks)] != old_tasks:
+                raise ValueError("workflow_extension_changes_existing_dependencies")
+            combined = planned
+        new_tasks = combined[len(old_tasks):]
+        record.setdefault("initial_intent_sha256", record["intent_sha256"])
+        record["intent"] = {**record["intent"], "tasks": combined}
+        record["intent_sha256"] = _digest(record["intent"])
+        record["nodes"].update({task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
+                                for task in new_tasks})
+        record["revision"] += 1
+        # Approval of earlier autorun is not approval of newly added work.
+        record["autorun"] = {"enabled": False, "state": "paused"}
+        entry = {"extension_id": extension_id, "request_sha256": request_digest,
+                 "revision": record["revision"], "added_task_ids": [t["id"] for t in new_tasks],
+                 "inferred_edges": edges}
+        record["extensions"] = {**extensions, extension_id: entry}
+        _save(directory, record)
+        return {**_view(record), "extension": entry, "idempotent": False}
+
+
 def _view(record):
     nodes = record["nodes"]
     counts = dict(Counter(node["state"] for node in nodes.values()))
@@ -229,6 +277,8 @@ def _view(record):
                "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
     return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
             "closure": closure, "counts": counts, "nodes": nodes,
+            "intent_sha256": record["intent_sha256"],
+            "extension_count": len(record.get("extensions", {})),
             "autorun": record.get("autorun", {"enabled": False, "state": "disabled"}),
             "application_effect_verified": False,
             "all_declared_acceptance_conditions_met": closure == "CLOSED",
