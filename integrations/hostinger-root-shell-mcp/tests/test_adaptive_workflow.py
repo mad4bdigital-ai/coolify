@@ -677,6 +677,19 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(*self.calls)
 
+    async def test_same_plan_equivalent_readbacks_defer_without_reusing_results(self):
+        self.create([read("a"), read("b")])
+        identify = lambda _: "1"*64
+        first = await w.advance(self.id, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(first["dispatch"]["submitted_intents"], ["a"])
+        self.assertEqual(first["dispatch"]["deferred"]["b"], "equivalent_readback_inflight")
+        self.assertEqual(first["nodes"]["b"]["attempts"], [])
+        self.finish(self.calls[0])
+        second = await w.advance(self.id, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(second["dispatch"]["submitted_intents"], ["b"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(*self.calls)
+
     async def test_changed_binding_identity_does_not_suppress_fresh_read(self):
         other = "b"*32
         self.create([read("a")])

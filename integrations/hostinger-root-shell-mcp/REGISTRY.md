@@ -676,3 +676,7 @@ The offline architecture gate parses orchestration, durable jobs, SSH binding, r
 ### Readback adapter boundary closure
 
 The three legacy core-to-application import exceptions were removed. `readback_operations.py` owns registered readback classification and inventory request/receipt validation. Durable workers retain storage, deadlines, stop checks and publication. The architecture gate now permits no direct application imports in the five monitored core modules. The offline regression job installs HTTPX explicitly for the provider exception-class tests; those tests remain enabled and use mocked transport.
+
+### In-flight identity and scheduler notifications
+
+Equivalent independently registered readbacks defer within a single plan as well as across plans while a matching attempt is dispatching or running. Each task retains its own fresh execution and receipt; no result reuse or automatic mutation replay is introduced. Unknown attempts and unavailable identities do not suppress fresh reads. Scheduler registrations are protected by a process-local lock, and successful explicit claim reconciliation wakes other enabled plans without enabling the reconciled plan. Periodic scans remain authoritative for cross-process worker receipts.

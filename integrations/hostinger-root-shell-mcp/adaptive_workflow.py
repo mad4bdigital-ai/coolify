@@ -819,10 +819,10 @@ def _refresh_workflows(directory, record):
             _save(other, current)
 
 
-def _inflight_readback_identities(plan_id, records):
-    """Only concurrent, independently registered readbacks on other plans."""
+def _inflight_readback_identities(records):
+    """Concurrent independent readbacks across and within plans; no result reuse."""
     return {node["attempts"][-1]["semantic_readback_sha256"]
-            for record in records if record["plan_id"] != plan_id
+            for record in records
             for task in record["intent"]["tasks"]
             for node in [record["nodes"][task["id"]]]
             if task["kind"] == "readback" and node["phase"] == "execute"
@@ -1047,7 +1047,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             return identities[target_id]
 
         target_counts = _active_target_counts(resolve_identity, external_active, records) if observe_remote else Counter()
-        inflight_reads = _inflight_readback_identities(plan_id, records) if identify_readback else set()
+        inflight_reads = _inflight_readback_identities(records) if identify_readback else set()
         if slots <= 0:
             _count("defer_capacity")
             deferred["capacity"] = "no_available_dispatch_slot"
@@ -1185,7 +1185,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             if observe_remote:
                 target_counts = _active_target_counts(resolve_identity, external_active, records)
             if identify_readback:
-                inflight_reads = _inflight_readback_identities(plan_id, records)
+                inflight_reads = _inflight_readback_identities(records)
         if autonomous and record.get("autorun", {}).get("enabled"):
             control = record["autorun"]
             view = _view(record)
@@ -1252,11 +1252,14 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, 
 # Notifications are local to the service; periodic scans remain authoritative
 # for cross-process changes and durable worker receipts.
 _scheduler_events = set()
+_scheduler_events_lock = threading.Lock()
 
 
 def _wake_scheduler():
     _count("scheduler_wakeup")
-    for loop, event in tuple(_scheduler_events):
+    with _scheduler_events_lock:
+        registrations = tuple(_scheduler_events)
+    for loop, event in registrations:
         try:
             loop.call_soon_threadsafe(event.set)
         except RuntimeError:
@@ -1276,7 +1279,8 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
         raise ValueError("invalid_workflow_poll_seconds")
     event = asyncio.Event()
     registration = (asyncio.get_running_loop(), event)
-    _scheduler_events.add(registration)
+    with _scheduler_events_lock:
+        _scheduler_events.add(registration)
     delay = poll_seconds
     try:
         while True:
@@ -1297,7 +1301,8 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
             except asyncio.TimeoutError:
                 pass
     finally:
-        _scheduler_events.discard(registration)
+        with _scheduler_events_lock:
+            _scheduler_events.discard(registration)
 
 
 def reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id):
@@ -1335,6 +1340,9 @@ def reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id):
         if changed:
             record["revision"] += 1
             _save(directory, record)
+            # Other enabled plans may now be able to proceed. This does not
+            # resume the reconciled plan or authorize a new mutation.
+            _wake_scheduler()
         return {**_view(record), "reconciliation": {
             "task_id": task_id, "batch_id": expected_batch_id, "previous_state": previous,
             "state": node["state"], "phase": node["phase"], "reason": node.get("reason"),
