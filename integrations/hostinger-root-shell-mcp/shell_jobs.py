@@ -185,6 +185,19 @@ def _prune():
             children = list(directory.iterdir())
             if any(child.is_symlink() or not child.is_file() for child in children):
                 continue
+            # Never remove contradictory evidence or records whose local
+            # settlement has explicitly not been verified.
+            if (receipt.get("job_id", directory.name) != directory.name
+                    or receipt.get("local_worker_exit_verified") is False):
+                continue
+            try:
+                metadata = json.loads((directory / "status.json").read_text())
+            except FileNotFoundError:
+                # Older completed receipts may lack a separate status record.
+                metadata = {}
+            if (not isinstance(metadata, dict)
+                    or metadata.get("job_id", directory.name) != directory.name):
+                continue
             for child in children:
                 child.unlink()
             directory.rmdir()
