@@ -375,6 +375,31 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
         }
 
 
+def _remote_cancel_evidence(returncode):
+    """Interpret only the cancellation wrapper's observed exit contract.
+
+    Neither successful signal delivery nor disappearance of the tracked
+    leader proves that every descendant has terminated.
+    """
+    if returncode == 0:
+        observation = "SIGNAL_SEQUENCE_REPORTED"
+    elif returncode == 6:
+        observation = "TRACKED_IDENTITY_NOT_PRESENT"
+    elif returncode == 4:
+        observation = "PROCESS_MARKER_MISSING"
+    elif returncode == 5:
+        observation = "PROCESS_MARKER_INVALID"
+    else:
+        observation = "REMOTE_STATE_UNCONFIRMED"
+    return {
+        "contract": "registry.remote-cancel-observation.v1",
+        "observation": observation,
+        "remote_exit_code": returncode,
+        "remote_process_tree_verified": False,
+        "effect_verified": False,
+    }
+
+
 def cancel(job_id):
     directory = _path(job_id)
     state = status(job_id)
@@ -394,15 +419,20 @@ def cancel(job_id):
     if remote.returncode == 6:
         # PID/start-time mismatch means the original process is no longer alive.
         # Do not signal a reused PID; mark the job as interrupted, not cancelled.
-        _publish_result(directory, {"state": "interrupted", "remote_process_gone": True})
+        _publish_result(directory, {"state": "interrupted", "remote_process_gone": True,
+                                    "remote_cancel_observation": _remote_cancel_evidence(remote.returncode),
+                                    "remote_process_tree_verified": False})
         return status(job_id)
     if remote.returncode != 0:
-        return {**status(job_id), "cancel_error": "remote_process_not_confirmed", "remote_exit_code": remote.returncode}
+        return {**status(job_id), "cancel_error": "remote_process_not_confirmed",
+                "remote_exit_code": remote.returncode,
+                "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)}
     # Never signal a locally stored PID without proving its identity.
     # The worker can drain the existing SSH stream and settle on its own.
     _publish_result(directory, {"state": "cancelled", "remote_cancel_confirmed": True,
                                 "local_worker_exit_verified": False,
-                                "remote_process_tree_verified": False})
+                                "remote_process_tree_verified": False,
+                                "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)})
     return status(job_id)
 
 def run_worker(job_id):
@@ -495,7 +525,7 @@ def recover_active_jobs():
             remote = subprocess.run(_remote_cancel(payload["argv"], directory.name),
                                     capture_output=True, timeout=20)
             if remote.returncode == 0:
-                outcome = {"state": "interrupted", "remote_process_terminated": True}
+                outcome = {"state": "interrupted", "remote_cancel_reported": True}
                 recovered += 1
             elif remote.returncode == 6:
                 outcome = {"state": "interrupted", "remote_process_gone": True}
@@ -505,6 +535,8 @@ def recover_active_jobs():
                            "recovery_error": "remote_state_unconfirmed",
                            "remote_exit_code": remote.returncode}
                 uncertain += 1
+            outcome["remote_cancel_observation"] = _remote_cancel_evidence(remote.returncode)
+            outcome["remote_process_tree_verified"] = False
             _publish_result(directory, outcome)
         except Exception as exc:
             uncertain += 1
