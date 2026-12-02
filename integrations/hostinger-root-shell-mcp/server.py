@@ -53,7 +53,10 @@ server = FastMCP(
     "Hostinger VPS root shell",
     host="0.0.0.0",
     port=8000,
-    json_response=True,
+    # The OAuth proxy v2.1.0 has a fixed 30-second upstream response-header
+    # deadline. SSE sends headers before awaiting a tool's result; JSON
+    # mode buffers the entire result and loses responses to long operations.
+    json_response=False,
     stateless_http=True,
     instructions="Root-level shell on the enrolled VPS. All commands run as root via SSH. Commands may change or delete production data. Never claim commands are read-only unless they are.",
 )
@@ -572,6 +575,10 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
 
     Executes in a NEW bash shell for each call. Requires an authorized root SSH
     key configured on the VPS. The caller is responsible for command effects.
+    HTTP streaming does not guarantee delivery after a client disconnect.
+    For recoverable long-running work use start_shell_batch with a stable
+    batch ID and poll get_job_batch/get_shell_job. Do not replay an unknown
+    outcome as a new command.
     """
     if not command or not command.strip():
         return {"error": "command is empty"}

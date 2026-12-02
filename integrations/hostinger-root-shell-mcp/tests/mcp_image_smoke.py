@@ -152,10 +152,106 @@ async def root_shell_lifecycle():
                       "active_cancel_attempts=1 local_drain_verified=true replay_same_ids=true remote_calls=0")
 
 
+
+async def streamable_http_header_deadline():
+    """Regression for the proxy's 30s header deadline using the real MCP HTTP server."""
+    import socket
+    import subprocess
+    import sys
+    import time
+    import httpx
+    from mcp.client.streamable_http import streamablehttp_client
+
+    with tempfile.TemporaryDirectory() as directory:
+        env = {**os.environ, "SHELL_SSH_HOST": "example.invalid",
+               "SHELL_JOB_DIRECTORY": str(Path(directory) / "jobs"),
+               "INFRA_REGISTRY_FILE": "/app/infrastructure-registry.json"}
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        # Replace only the subprocess SSH transport with a delayed harmless
+        # process. Do not override FastMCP's response-mode configuration.
+        entry = """
+import asyncio
+import sys
+from pathlib import Path
+import server
+original = asyncio.create_subprocess_exec
+async def fixture(*argv, **kwargs):
+    if argv[0] == "ssh":
+        return await original(sys.executable, "-c",
+                              'import time; time.sleep(31); print("fixture_result")',
+                              **kwargs)
+    return await original(*argv, **kwargs)
+asyncio.create_subprocess_exec = fixture
+server.available_keys = lambda: {"fixture": Path("/fixture/key")}
+server.server.settings.host = "127.0.0.1"
+server.server.settings.port = PORT_PLACEHOLDER
+server.server.run(transport="streamable-http")
+""".replace("PORT_PLACEHOLDER", str(port))
+        process = subprocess.Popen([sys.executable, "-c", entry], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.close()
+                    await writer.wait_closed()
+                    break
+                except OSError:
+                    assert process.poll() is None and time.monotonic() < deadline, "HTTP fixture did not start"
+                    await asyncio.sleep(.05)
+            url = f"http://127.0.0.1:{port}/mcp"
+            async with streamablehttp_client(url) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    initialized = await session.initialize()
+                    tools = {tool.name for tool in (await session.list_tools()).tools}
+                    assert {"exec_root_shell", "start_shell_batch", "get_job_batch"} <= tools
+                    catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
+                    assert catalog["contract"] == "registry.bulk-readback-operation-catalog.v1"
+                    protocol_version = initialized.protocolVersion
+
+            # The current proxy applies its deadline before receiving the
+            # upstream headers, not to the SSE body. Require headers well
+            # before that deadline and a complete result beyond it.
+            headers = {"Accept": "application/json, text/event-stream",
+                       "MCP-Protocol-Version": protocol_version}
+            request = {"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                       "params": {"name": "exec_root_shell", "arguments": {
+                           "command": "printf harmless", "key_name": "fixture", "timeout_seconds": 45}}}
+            async with httpx.AsyncClient(timeout=40, trust_env=False) as client:
+                begin = time.monotonic()
+                async with client.stream("POST", url, headers=headers, json=request) as reply:
+                    header_elapsed = time.monotonic() - begin
+                    assert reply.status_code == 200
+                    assert reply.headers["content-type"].startswith("text/event-stream"), reply.headers
+                    assert header_elapsed < 5, header_elapsed
+                    body = (await reply.aread()).decode()
+                elapsed = time.monotonic() - begin
+            messages = [json.loads(line[6:]) for line in body.splitlines()
+                        if line.startswith("data: ") and line[6:].strip()]
+            result = next(item["result"] for item in messages if item.get("id") == 21)
+            assert not result.get("isError"), result
+            value = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+            assert elapsed >= 30 and value["exit_code"] == 0 and value["timed_out"] is False, value
+            assert value["stdout"] == "fixture_result\n", value
+            print(f"http_header_deadline: headers_seconds={header_elapsed:.3f} "
+                  f"result_seconds={elapsed:.3f} sse=true sdk_discovery=true remote_calls=0")
+        finally:
+            process.terminate()
+            try:
+                await asyncio.to_thread(process.wait, timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                await asyncio.to_thread(process.wait)
+
+
 async def main():
     await smoke()
     await root_shell_lifecycle()
+    await streamable_http_header_deadline()
 
 
 if __name__ == "__main__":
-    asyncio.run(asyncio.wait_for(main(), timeout=90))
+    asyncio.run(asyncio.wait_for(main(), timeout=150))
