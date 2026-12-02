@@ -466,6 +466,41 @@ def project_execution_evidence(data, receipt_present, issues):
     }
 
 
+def summarize_execution_observations(observations):
+    """Summarize already-obtained evidence; never look up or submit jobs.
+
+    Counts describe supplied observations, not independently verified jobs.
+    Unknown or malformed evidence cannot count as completed.
+    """
+    counts = {
+        "ACCEPTED": 0, "RUNNING_REPORTED": 0, "COMPLETED": 0,
+        "FAILED_REPORTED": 0, "CANCELLATION_REPORTED": 0, "UNKNOWN": 0,
+    }
+    for observation in observations:
+        state = "UNKNOWN"
+        if (isinstance(observation, dict)
+                and observation.get("contract") == "registry.execution-evidence.v1"):
+            candidate = observation.get("execution_state")
+            receipt = observation.get("receipt_state")
+            if isinstance(candidate, str) and candidate in counts:
+                if candidate in ("ACCEPTED", "RUNNING_REPORTED") and receipt == "PENDING":
+                    state = candidate
+                elif (candidate in ("COMPLETED", "FAILED_REPORTED", "CANCELLATION_REPORTED")
+                      and receipt == "AVAILABLE"):
+                    state = candidate
+        counts[state] += 1
+    total = sum(counts.values())
+    return {
+        "contract": "registry.execution-observation-summary.v1",
+        "scope": "supplied_observations_only",
+        "observation_count": total,
+        "execution_state_counts": counts,
+        "all_reported_completed": total > 0 and counts["COMPLETED"] == total,
+        "application_effect_verified": False,
+        "automatic_retry": False,
+    }
+
+
 def local_health_summary():
     """Aggregate local job evidence without returning commands or log contents.
 
