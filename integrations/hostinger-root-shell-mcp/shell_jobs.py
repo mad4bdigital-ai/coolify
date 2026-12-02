@@ -1284,12 +1284,16 @@ def _batch_path(batch_id):
 
 def _load_batch_manifest(batch_id):
     directory = _batch_path(batch_id)
+    # Observe existence before opening: publication between a failed open
+    # and a later exists() check must not be mistaken for a corrupt claim.
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        raise BatchError("batch_not_found") from None
     try:
         manifest = json.loads((directory / "manifest.json").read_text())
     except FileNotFoundError:
-        if directory.exists():
-            raise BatchError("batch_manifest_missing") from None
-        raise BatchError("batch_not_found") from None
+        raise BatchError("batch_manifest_missing") from None
     except (ValueError, UnicodeError):
         raise BatchError("invalid_batch_manifest") from None
     if (not isinstance(manifest, dict)
