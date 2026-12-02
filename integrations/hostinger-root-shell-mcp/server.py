@@ -326,6 +326,30 @@ def cancel_shell_job(job_id: str) -> dict:
 
 
 @server.tool()
+def get_job_batch(batch_id: str) -> dict:
+    """Return a durable batch's member identifiers and execution evidence, without logs."""
+    from shell_jobs import batch_status
+    try:
+        return batch_status(batch_id)
+    except (FileNotFoundError, ValueError):
+        return {"error": "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+async def cancel_job_batch(batch_id: str) -> dict:
+    """Request cancellation of a durable batch through existing job cancellation."""
+    from shell_jobs import cancel_batch
+    try:
+        return await asyncio.to_thread(cancel_batch, batch_id)
+    except (FileNotFoundError, ValueError):
+        return {"error": "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
 def list_ssh_keys() -> dict:
     """List mounted SSH key choices without exposing secret contents."""
     return {"choices": list(available_keys()), "key_material_included": False}

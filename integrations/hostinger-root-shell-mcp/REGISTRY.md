@@ -351,3 +351,8 @@ deployment is supplied by this diagnostic extension.
 
 
 New batch members carry their batch identifier in the existing job metadata. Before history pruning removes a completed batch job, its minimal projected evidence is archived in the private batch directory. If that publication fails, the job is retained. The archive is consulted only when the live job directory is absent. Logs, input commands and credentials are not archived; application effects remain unverified. Records created by the earlier draft without batch metadata are not retroactively migrated. Batch manifest/archive retention remains operator-managed.
+
+
+### MCP batch lifecycle
+
+`get_job_batch(batch_id)` returns the persisted member IDs, admissions and execution summary without logs. `cancel_job_batch(batch_id)` delegates to the existing batch cancellation function off the async event loop. Both use the existing authenticated Registry MCP boundary and return stable errors for unavailable storage or unknown/invalid batches. This does not add a command submission interface.
