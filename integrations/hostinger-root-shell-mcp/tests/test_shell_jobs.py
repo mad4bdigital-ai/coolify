@@ -268,3 +268,54 @@ class DurableJobTests(unittest.TestCase):
             rejection = next(result for result in results if result["state"] == "rejected")
             self.assertEqual(rejection["error"], "insufficient_job_storage")
             self.assertEqual(rejection["capacity"]["pending_reservation_count"], 1)
+
+    def test_log_pages_preserve_utf8_and_snapshot_identity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("f" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "completed"}))
+            original = "abc\U0001f680\u00e9xyz"
+            (job / "stdout.log").write_bytes(original.encode())
+            offset, snapshot, parts = 0, "", []
+            while offset is not None:
+                page = shell_jobs.read_log_page(job.name, "stdout", offset, 4, snapshot)
+                self.assertEqual(page["state"], "available")
+                self.assertLessEqual(page["page_bytes"], 4)
+                self.assertTrue(page["retained_history_only"])
+                parts.append(page["text"])
+                snapshot = page["snapshot"]
+                offset = page["next_offset"]
+            self.assertEqual("".join(parts), original)
+
+    def test_log_page_rejects_changed_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            path = job / "stdout.log"
+            path.write_bytes(b"old retained log")
+            page = shell_jobs.read_log_page(job.name, "stdout", 0, 4)
+            replacement = job / "stdout.next"
+            replacement.write_bytes(b"new retained log")
+            os.replace(replacement, path)
+            result = shell_jobs.read_log_page(job.name, "stdout", page["next_offset"], 4, page["snapshot"])
+            self.assertEqual(result["reason"], "log_snapshot_changed")
+            self.assertNotIn("text", result)
+
+    def test_log_page_rejects_invalid_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "queued"}))
+            for args, reason in [
+                (("../input", 0, 4, ""), "invalid_log_stream"),
+                (("stdout", -1, 4, ""), "invalid_log_offset"),
+                (("stdout", 0, 3, ""), "invalid_log_page_size"),
+                (("stdout", 0, shell_jobs.MAX_BYTES + 1, ""), "invalid_log_page_size"),
+                (("stdout", 4, 4, ""), "log_snapshot_required"),
+            ]:
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, reason):
+                    shell_jobs.read_log_page(job.name, *args)
+            self.assertEqual(shell_jobs.read_log_page(job.name, "stderr", 0, 4)["state"], "not_available")
+            with self.assertRaises(FileNotFoundError):
+                shell_jobs.read_log_page("c" * 32, "stdout", 0, 4)
