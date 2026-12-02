@@ -861,6 +861,13 @@ def extend_adaptive_workflow(plan_id: str, extension_id: str, expected_revision:
 
 
 @server.tool()
+def get_adaptive_workflow_telemetry() -> dict:
+    """Read bounded current-process coordinator counters, without request contents."""
+    from adaptive_workflow import telemetry
+    return telemetry()
+
+
+@server.tool()
 def get_adaptive_workflow(plan_id: str) -> dict:
     """Read a saved workflow checkpoint and receipts; no dispatch or secret arguments."""
     from adaptive_workflow import inspect

@@ -12,6 +12,8 @@ import os
 import re
 import stat
 import tempfile
+import threading
+import time
 from collections import Counter
 from contextlib import contextmanager
 
@@ -23,6 +25,37 @@ SUCCESS = {"completed", "verified"}
 ACTIVE = {"dispatching", "running", "unknown"}
 TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
 RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict"}
+
+
+# Bounded, process-local diagnostics. Never use task names, arguments,
+# identifiers, exception messages or caller-controlled strings as labels.
+_METRIC_NAMES = frozenset({
+    "advance_manual", "advance_autonomous", "dispatch_attempt", "submission_exception",
+    "dispatch_unknown_observed", "lock_contention", "scheduler_wakeup",
+    "scheduler_idle_scan", "scheduler_active_scan", "scheduler_scan_error",
+    "defer_capacity", "defer_conflict", "defer_equivalent_readback",
+    "defer_adapter", "defer_provider", "defer_observation", "defer_revision",
+})
+_metrics = Counter()
+_metrics_lock = threading.Lock()
+_metrics_started = time.monotonic()
+
+
+def _count(name):
+    if name not in _METRIC_NAMES:
+        return
+    with _metrics_lock:
+        _metrics[name] += 1
+
+
+def telemetry():
+    with _metrics_lock:
+        counts = {name: _metrics[name] for name in sorted(_METRIC_NAMES)}
+    return {"contract": "registry.workflow-telemetry.v1",
+            "scope": "current_registry_process",
+            "uptime_seconds": max(0, int(time.monotonic() - _metrics_started)),
+            "persistent": False, "counts": counts,
+            "dispatch_attempt_is_not_execution_receipt": True}
 
 
 def _directory(plan_id):
@@ -44,6 +77,7 @@ def _lock():
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            _count("lock_contention")
             raise ValueError("workflow_coordinator_busy") from None
         yield fd
     finally:
@@ -54,6 +88,7 @@ def _relock(fd):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        _count("lock_contention")
         raise ValueError("workflow_coordinator_busy") from None
 
 
@@ -774,6 +809,7 @@ def _observation_requests(record, submit_native):
 
 
 async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
+    _count("advance_autonomous" if autonomous else "advance_manual")
     directory = _directory(plan_id)
     observations = {}
     snapshot_revision = None
@@ -825,6 +861,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
         target_counts = _active_target_counts(resolve_identity, external_active, records) if observe_remote else Counter()
         inflight_reads = _inflight_readback_identities(plan_id, records) if identify_readback else set()
         if slots <= 0:
+            _count("defer_capacity")
             deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
             if slots <= 0:
@@ -840,25 +877,30 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.
             if kind != "readback" and any(not _independent_effects(kind, args, c[2], c[4]) for c in other_claims):
+                _count("defer_conflict")
                 deferred[name] = "coordinated_execution_conflict"
                 continue
             if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):
+                _count("defer_conflict")
                 deferred[name] = "opaque_write_claim"
                 continue
             semantic_identity = None
             if task["kind"] == "readback" and node["phase"] == "execute":
                 semantic_identity = _semantic_readback_identity(identify_readback, args)
                 if semantic_identity is not None and semantic_identity in inflight_reads:
+                    _count("defer_equivalent_readback")
                     deferred[name] = "equivalent_readback_inflight"
                     continue
             external_provider = False
             if kind == "native":
                 from native_operations import ready, provider, admission_block
                 if submit_native is None or not ready(args["operation"]):
+                    _count("defer_adapter")
                     deferred[name] = "native_adapter_unavailable"
                     continue
                 blocked = admission_block(args["operation"])
                 if blocked:
+                    _count("defer_provider")
                     deferred[name] = blocked
                     continue
                 external_provider = provider(args["operation"]) != "registry"
@@ -870,12 +912,14 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 if key not in observations:
                     # A newly eligible task must not trigger remote I/O while
                     # holding the coordinator lock. Observe on the next wave.
+                    _count("defer_observation")
                     deferred[name] = "resource_observation_required"
                     continue
                 observation = observations[key]
                 limit = dispatch_limit(observation, mutation=kind == "native")
                 resource_group = resolve_identity(target_id)
                 if target_counts[resource_group] >= limit:
+                    _count("defer_capacity")
                     deferred[name] = "remote_resource_pressure" if observation.get("state") == "OBSERVED" else "remote_capacity_unverified"
                     continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
@@ -889,6 +933,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 reserved, observed_active, observed_unresolved = _reserve_dispatch(
                     directory, record, name, node, attempt, kind)
                 if not reserved:
+                    _count("defer_conflict")
                     deferred[name] = "external_durable_execution_conflict"
                     continue
                 claim_revision = attempt["claim_revision"]
@@ -898,8 +943,10 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 fcntl.flock(coordinator_fd, fcntl.LOCK_UN)
                 try:
                     submit = {"shell": submit_shell, "readback": submit_readback, "native": submit_native}[kind]
+                    _count("dispatch_attempt")
                     await submit(batch_id, [args])
                 except Exception:
+                    _count("submission_exception")
                     # Lost submission response is not a failed command.
                     pass
                 _relock(coordinator_fd)
@@ -916,6 +963,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 # never replace an intervening pause or appended graph.
                 attempt = current
                 state, reason = _observe(attempt, task, node["phase"])
+                if state == "unknown":
+                    _count("dispatch_unknown_observed")
                 attempt.update(state=state, reason=reason)
                 node.update(state=state, reason=reason)
                 if state == "completed" and kind == "shell":
@@ -931,6 +980,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             dispatched.append(name)
             slots -= 1
             if changed_during_submit:
+                _count("defer_revision")
                 deferred["workflow"] = "revision_changed_during_submission"
                 break
             # Other plans may have admitted work while the lock was open.
@@ -1017,6 +1067,7 @@ _scheduler_events = set()
 
 
 def _wake_scheduler():
+    _count("scheduler_wakeup")
     for loop, event in tuple(_scheduler_events):
         try:
             loop.call_soon_threadsafe(event.set)
@@ -1047,6 +1098,10 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
                 reports = await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, report_scan_errors=True)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
+            if reports is None or any(report.get("scan_deferred") for report in reports):
+                _count("scheduler_scan_error")
+            else:
+                _count("scheduler_active_scan" if reports else "scheduler_idle_scan")
             delay = _next_poll_delay(poll_seconds, delay, reports)
             try:
                 await asyncio.wait_for(event.wait(), timeout=delay)

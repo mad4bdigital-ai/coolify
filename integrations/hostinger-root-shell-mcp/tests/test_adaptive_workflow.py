@@ -62,6 +62,22 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    async def test_telemetry_counts_dispatch_without_request_data(self):
+        from collections import Counter
+        import json
+        with patch.object(w, "_metrics", Counter()):
+            self.create([read("private-task-name")])
+            await self.advance()
+            await self.advance()
+            report = w.telemetry()
+            self.assertEqual(report["counts"]["advance_manual"], 2)
+            self.assertEqual(report["counts"]["dispatch_attempt"], 1)
+            self.assertFalse(report["persistent"])
+            self.assertNotIn("private-task-name", json.dumps(report))
+            self.assertNotIn(self.id, json.dumps(report))
+            w._count("secret-unregistered-label")
+            self.assertNotIn("secret-unregistered-label", json.dumps(w.telemetry()))
+
     async def test_workflow_creation_publishes_complete_checkpoint_atomically(self):
         original = w._save
         final = w._directory(self.id)
