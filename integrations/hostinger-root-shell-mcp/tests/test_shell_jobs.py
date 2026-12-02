@@ -253,6 +253,66 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.status(job.name)["exit_code"], 255)
             self.assertEqual(json.loads((job / "remote-receipt.json").read_text()), first)
 
+    def test_remote_output_capture_preserves_live_streams_and_bounds_prefix(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "MAX_LOG_BYTES", 16):
+            root = Path(tmp)
+            script = root / "run.sh"
+            command = "printf '%040d' 0; printf '%040d' 1 >&2; exit 9"
+            script.write_text(shell_jobs._systemd_receipt_script(command, "a"*32))
+            result = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "1"*32},
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 9, result.stderr)
+            self.assertEqual(len(result.stdout), 40)
+            self.assertEqual(len(result.stderr), 40)
+            self.assertEqual((root / "stdout").read_bytes(), result.stdout[:16])
+            self.assertEqual((root / "stderr").read_bytes(), result.stderr[:16])
+            self.assertFalse((root / "stdout.fifo").exists())
+            self.assertTrue((root / "receipt").is_file())
+
+    def test_remote_output_page_snapshot_and_binary_content(self):
+        import hashlib
+        import base64
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            ident = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64,
+                     "remote_output_limit": 64}
+            argv = ["ssh", "root@example.invalid", "private command"]
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **ident})
+            shell_jobs._write(job / "input.json", {**ident, "argv": argv})
+            home = Path(tmp) / "remote"
+            remote_dir = home / ".mad4b-shell-jobs" / job.name
+            remote_dir.mkdir(parents=True, mode=0o700)
+            remote_dir.parent.chmod(0o700)
+            data = b"\x00\xffhello world"
+            receipt = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            for name, content in (("receipt", receipt), ("stdout", data)):
+                path = remote_dir / name
+                path.write_bytes(content)
+                path.chmod(0o600)
+            real_run = subprocess.run
+            def fake_ssh(args, **kwargs):
+                return real_run(["bash", "-c", shlex.split(args[-1])[2]], env={**os.environ, "HOME": str(home)}, **kwargs)
+            with patch.object(shell_jobs.subprocess, "run", side_effect=fake_ssh) as remote:
+                first = shell_jobs.read_remote_output_page(job.name, limit=4)
+                self.assertEqual(first["state"], "available")
+                self.assertEqual(base64.b64decode(first["content_base64"]), data[:4])
+                self.assertEqual(first["retained_sha256"], hashlib.sha256(data).hexdigest())
+                second = shell_jobs.read_remote_output_page(job.name, offset=4, limit=64, snapshot=first["snapshot"])
+                self.assertEqual(base64.b64decode(second["content_base64"]), data[4:])
+                self.assertIsNone(second["next_offset"])
+                self.assertNotIn("private command", str(remote.call_args))
+                (remote_dir / "stdout").write_bytes(b"changed content")
+                changed = shell_jobs.read_remote_output_page(job.name, offset=4, limit=4, snapshot=first["snapshot"])
+                self.assertEqual(changed["state"], "changed")
+                (remote_dir / "receipt").unlink()
+                self.assertEqual(shell_jobs.read_remote_output_page(job.name)["state"], "unavailable")
+            with self.assertRaises(ValueError):
+                shell_jobs.read_remote_output_page(job.name, stream="../receipt")
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

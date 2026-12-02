@@ -2,6 +2,7 @@
 import asyncio
 import json
 import codecs
+import base64
 import hashlib
 import stat
 import fcntl
@@ -433,7 +434,20 @@ def _systemd_receipt_script(command, job_id):
         # The source script is private and removed before dispatch. A
         # second invocation cannot reuse the same prepared script path.
         'rm -- "$0"; '
-        'if /bin/bash -lc ' + shlex.quote(command) + '; then rc=0; else rc=$?; fi; '
+        'mkfifo -m 600 "$root/stdout.fifo" "$root/stderr.fifo"; '
+        'exec 3>&1 4>&2; '
+        # Preserve live output where possible, but continue draining after a
+        # broken SSH pipe. The retained prefix is bounded independently.
+        'capture() { local name="$1" fd="$2"; set -o pipefail; '
+        'if tee -p "/dev/fd/$fd" < "$root/$name.fifo" | '
+        '{ if head -c ' + str(MAX_LOG_BYTES) + ' > "$root/$name.next"; then h=0; else h=$?; fi; '
+        'cat >/dev/null; exit "$h"; }; then '
+        'mv -- "$root/$name.next" "$root/$name"; fi; }; '
+        'capture stdout 3 & out=$!; capture stderr 4 & err=$!; '
+        'if /bin/bash -lc ' + shlex.quote(command) + ' > "$root/stdout.fifo" 2> "$root/stderr.fifo"; '
+        'then rc=0; else rc=$?; fi; '
+        'wait "$out" || :; wait "$err" || :; '
+        'rm -- "$root/stdout.fifo" "$root/stderr.fifo"; '
         'tmp=$(mktemp "$root/receipt.XXXXXXXX"); '
         'printf "MAD4B_REMOTE_RECEIPT_V1 %s %s %s %s\\n" '
         + job_id + ' ' + digest + ' "$invocation" "$rc" > "$tmp"; '
@@ -657,6 +671,108 @@ def recover_remote_receipt(job_id):
         temp.unlink(missing_ok=True)
 
 
+def _remote_output_argv(argv, job_id, stream, offset, limit, retained_limit):
+    _path(job_id)
+    if (stream not in ("stdout", "stderr") or type(offset) is not int or offset < 0
+            or type(limit) is not int or not 1 <= limit <= MAX_BYTES
+            or type(retained_limit) is not int or retained_limit < 1
+            or offset > retained_limit):
+        raise ValueError("invalid_remote_output_range")
+    script = (
+        "set -eu; set -o pipefail; " + _private_marker_setup()
+        + 'root="$base/' + job_id + '"; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
+        'safe_file() { test -f "$1" && test ! -L "$1" && test -O "$1" '
+        '&& test "$(stat -c %a "$1")" = 600; }; '
+        'safe_file "$root/receipt" || exit 4; '
+        'f="$root/' + stream + '"; safe_file "$f" || exit 4; '
+        'size=$(stat -c %s "$f"); '
+        '[[ "$size" =~ ^[0-9]+$ ]] && (( size <= ' + str(retained_limit) + ' )) || exit 5; '
+        '(( size >= ' + str(offset) + ' )) || exit 6; '
+        'sha=$(sha256sum < "$f"); '
+        'head -c 513 -- "$root/receipt"; '
+        'printf "MAD4B_REMOTE_OUTPUT_V1 %s %s\\n" "$size" "\u0024{sha%% *}"; '
+        'dd if="$f" iflag=skip_bytes,count_bytes skip=' + str(offset) + ' count=' + str(limit) + ' status=none | base64 -w0; '
+        'printf "\\n"; '
+        '[[ "$(sha256sum < "$f")" = "$sha" && "$(stat -c %s "$f")" = "$size" ]] || exit 7'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def read_remote_output_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
+    """Read a bounded binary-safe page of finalized remote retained output."""
+    if stream not in ("stdout", "stderr") or type(offset) is not int or offset < 0:
+        raise ValueError("invalid_remote_output_range")
+    if type(limit) is not int or not 1 <= limit <= MAX_BYTES:
+        raise ValueError("invalid_remote_output_range")
+    if offset and not snapshot:
+        raise ValueError("remote_output_snapshot_required")
+    directory = _path(job_id)
+    metadata = json.loads((directory / "status.json").read_text())
+    payload = json.loads((directory / "input.json").read_text())
+    base = {"contract": "registry.remote-output-page.v1", "job_id": job_id,
+            "stream": stream, "automatic_retry": False, "retained_prefix_only": True}
+    digest, retained_limit = payload.get("remote_intent_sha256"), payload.get("remote_output_limit")
+    argv = payload.get("argv")
+    if (metadata.get("job_id") != job_id or metadata.get("containment_backend") != "systemd"
+            or payload.get("containment_backend") != "systemd"
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or metadata.get("remote_intent_sha256") != digest
+            or type(retained_limit) is not int or retained_limit < 1
+            or metadata.get("remote_output_limit") != retained_limit
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv)
+            or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+        return {**base, "state": "unavailable", "reason": "unsupported_or_conflicting_job_identity"}
+    try:
+        remote = subprocess.run(_remote_output_argv(argv, job_id, stream, offset, limit, retained_limit),
+                                capture_output=True, timeout=20)
+        if remote.returncode != 0:
+            return {**base, "state": "unavailable", "reason": "remote_output_unconfirmed"}
+        raw = remote.stdout
+        if len(raw) > 1024 + ((limit + 2) // 3) * 4:
+            raise ValueError("invalid_remote_output")
+        receipt, header, encoded, trailing = raw.split(b"\n")
+        if trailing:
+            raise ValueError("invalid_remote_output")
+        parsed = _parse_remote_receipt(receipt + b"\n", job_id, digest)
+        if not parsed:
+            raise ValueError("invalid_remote_receipt")
+        for name in ("remote-receipt.json", "remote-state-observation.json"):
+            try:
+                known = json.loads((directory / name).read_text())
+            except FileNotFoundError:
+                continue
+            if known.get("invocation_id") and known["invocation_id"] != parsed["invocation_id"]:
+                raise ValueError("remote_invocation_conflict")
+            if name == "remote-receipt.json" and known.get("remote_command_exit_code") != parsed["remote_command_exit_code"]:
+                raise ValueError("remote_receipt_conflict")
+        prefix, size_text, sha = header.decode("ascii").split(" ")
+        size = int(size_text)
+        if (prefix != "MAD4B_REMOTE_OUTPUT_V1" or str(size) != size_text
+                or not offset <= size <= retained_limit or len(sha) != 64
+                or any(ch not in "0123456789abcdef" for ch in sha)):
+            raise ValueError("invalid_remote_output")
+        content = base64.b64decode(encoded, validate=True)
+        if len(content) != min(limit, size - offset):
+            raise ValueError("invalid_remote_output_length")
+        token = hashlib.sha256(repr((job_id, digest, parsed["invocation_id"], stream, size, sha)).encode()).hexdigest()
+        if snapshot and snapshot != token:
+            return {**base, "state": "changed", "reason": "remote_output_snapshot_changed"}
+        if offset == 0 and len(content) == size and hashlib.sha256(content).hexdigest() != sha:
+            raise ValueError("invalid_remote_output_digest")
+        end = offset + len(content)
+        return {**base, "state": "available", "snapshot": token, "offset": offset,
+                "next_offset": end if end < size else None, "retained_bytes": size,
+                "retention_limit_bytes": retained_limit, "possibly_truncated": size == retained_limit,
+                "retained_sha256": sha, "page_bytes": len(content),
+                "content_base64": encoded.decode("ascii")}
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
+        return {**base, "state": "unavailable", "reason": "remote_output_unconfirmed"}
+
+
 def _resolve_systemd_backend(argv, key_name):
     """Verify the exact durable readiness intent for the same enrolled SSH argv.
 
@@ -781,7 +897,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         payload = {"argv": argv, "timeout": timeout}
         if proof_id is not None:
             payload.update(containment_backend="systemd", readiness_request_id=proof_id,
-                           remote_intent_sha256=remote_intent_sha256)
+                           remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
         if private_home:
             payload["private_home"] = True
         if capture_prefix:
@@ -792,7 +908,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
     if proof_id is not None:
         metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
-                        remote_intent_sha256=remote_intent_sha256)
+                        remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
     if inventory is not None:
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:

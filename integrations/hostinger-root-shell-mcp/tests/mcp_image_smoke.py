@@ -36,8 +36,11 @@ async def smoke():
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
                             "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
                             "recheck_adaptive_workflow_verifier", "get_root_containment_capabilities",
-                            "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt"}
+                            "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output"}
                 assert required <= tools.keys(), required - tools.keys()
+                output = response(await session.call_tool("read_shell_remote_output",
+                    {"job_id": "invalid"}))
+                assert output["error"] == "remote_output_unavailable"
                 missing_receipt = response(await session.call_tool("get_shell_remote_receipt",
                     {"job_id": "invalid"}))
                 assert missing_receipt["error"] == "remote_receipt_unavailable"

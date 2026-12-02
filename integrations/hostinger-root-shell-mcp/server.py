@@ -517,6 +517,17 @@ def get_shell_request(request_id: str, include_output: bool = False) -> dict:
 
 
 @server.tool()
+async def read_shell_remote_output(job_id: str, stream: str = "stdout", offset: int = 0,
+                                  limit: int = 65536, snapshot: str = "") -> dict:
+    """Read one binary-safe retained remote output page; no command replay."""
+    from shell_jobs import read_remote_output_page
+    try:
+        return await asyncio.to_thread(read_remote_output_page, job_id, stream, offset, limit, snapshot)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_output_unavailable", "job_id": job_id, "automatic_retry": False}
+
+
+@server.tool()
 async def get_shell_remote_receipt(job_id: str) -> dict:
     """Read a recorded remote normal command exit; never replay the command."""
     from shell_jobs import recover_remote_receipt
