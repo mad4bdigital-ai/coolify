@@ -8,6 +8,14 @@ In the Compose buildpack, `app/Jobs/ApplicationDeploymentJob.php` calls `stop_ru
 
 Redis currently runs with save disabled and appendonly=no. In an isolated same-image test with synthetic data and a private fixture volume, clean recreation lost the ephemeral key (TTL -2). AOF-enabled recreation restored it with TTL 118 of 120 seconds. This demonstrates Redis durability, not actual OAuth client/session preservation. Do not inspect live OAuth keys or copy session data into test fixtures.
 
+## Separate source iteration from release activation
+
+The Registry is itself the execution channel used for developing this branch. Git push webhooks must not repeatedly replace the live control channel during source iteration. On 2026-12-02, successive webhook deployments of `c47621907f`, `9025bb045b`, and `eae7b8adff` took approximately 39, 87, and 35 seconds respectively. The deployment log for `9025bb045b` records removal of the old containers before the new backend, Redis, and proxy became ready. Registry calls failed internally during replacement and the same channel resumed after the deployment completed. Deployment duration is not a measured HTTP outage duration.
+
+Use the existing Coolify application setting `is_auto_deploy_enabled=false` for the live Registry application tracking this development branch. Verify the setting through the native application model and `isDeployable()`; do not modify the global webhook controller or authorization policy. CI continues to run on branch pushes. For source-only commits, Coolify also supports the native `[skip cd]` commit marker; do not use `[skip ci]` because CI evidence is needed. The marker is supplementary, not a replacement for the application setting. No new queue, scheduler, proxy, or retry service is needed.
+
+Release a selected exact source head deliberately only after CI and the existing Registry deployment/evidence checks have been reviewed. An unavailable or inconsistent observation is not permission to replace the execution channel. Do not retry a possibly submitted execution after reconnect; inspect its original durable request ID and reconcile receipts first. Preserve the existing live containers, OAuth registration state and job store until the release is admitted. This policy prevents unplanned webhook-triggered replacement during development; it does not make an intentional single-owner Compose deployment zero-downtime.
+
 ## Minimal deployment continuity path
 
 Use Coolify, Docker Compose, the current OAuth proxy and the existing durable execution engine. No custom router, blue-green orchestrator, second scheduler or additional worker coordination service is required for the default single-owner deployment path.
