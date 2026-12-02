@@ -132,6 +132,18 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.create([read("one")])["closure"], "OPEN")
 
+    async def test_lock_scoped_snapshot_reuses_records_for_claims_and_accounting(self):
+        self.create([read("one")])
+        await self.advance()
+        with w._lock():
+            records = list(w._workflow_records())
+            expected_claims = w._active_claims()
+            expected_counts = w._active_target_counts(lambda target: target, [])
+            with patch.object(w, "_workflow_records", side_effect=AssertionError("redundant scan")):
+                self.assertEqual(w._active_claims(records), expected_claims)
+                self.assertEqual(w._active_target_counts(lambda target: target, [], records), expected_counts)
+                w._external_activity(records)
+
     async def test_dag_and_checkpoint_replay(self):
         self.create([read("one"), read("two", ["one"])])
         first = await self.advance()

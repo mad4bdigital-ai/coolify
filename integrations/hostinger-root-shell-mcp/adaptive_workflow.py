@@ -589,13 +589,13 @@ def admission_conflict(batch_id, readback, request_digest=None):
     return False
 
 
-def _external_activity():
+def _external_activity(records=None):
     """Observe active durable jobs outside saved workflows under the job lock.
 
     Old uncertain receipts are counted separately, not presumed active.
     This does not establish remote process-tree settlement.
     """
-    owned = {attempt["batch_id"] for record in _workflow_records()
+    owned = {attempt["batch_id"] for record in (_workflow_records() if records is None else records)
              for node in record["nodes"].values() for attempt in node["attempts"]}
     active = []
     unresolved = 0
@@ -659,17 +659,10 @@ def _reserve_dispatch(directory, record, name, node, attempt, kind):
         return True, len(active), unresolved
 
 
-def _active_claims():
-    """Conservative conflicts across this coordinator only, not external jobs."""
+def _active_claims(records=None):
+    """Conservative conflicts; reuse only a fresh lock-scoped snapshot."""
     active = []
-    for directory in (jobs.ROOT / "_workflows").iterdir():
-        if not directory.is_dir() or directory.is_symlink():
-            continue
-        try:
-            jobs._path(directory.name)
-        except ValueError:
-            continue
-        record = _load(directory)  # corruption must not silently drop claims
+    for record in _workflow_records() if records is None else records:
         tasks = {task["id"]: task for task in record["intent"]["tasks"]}
         for name, node in record["nodes"].items():
             task = tasks[name]
@@ -684,9 +677,9 @@ def _active_claims():
     return active
 
 
-def _active_target_counts(resolve_identity, external_active):
+def _active_target_counts(resolve_identity, external_active, records=None):
     counts = Counter()
-    for record in _workflow_records():
+    for record in _workflow_records() if records is None else records:
         tasks = {task["id"]: task for task in record["intent"]["tasks"]}
         for name, node in record["nodes"].items():
             if node["state"] not in ACTIVE:
@@ -722,9 +715,10 @@ def _observation_requests(record, submit_native):
     """Snapshot only currently eligible, distinct scoped readbacks."""
     from native_operations import ready, provider
     budget, capacity = _capacity(None)
-    claims = _active_claims()
+    records = list(_workflow_records())
+    claims = _active_claims(records)
     active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
-    external, _ = _external_activity()
+    external, _ = _external_activity(records)
     slots = min(budget, capacity["local_concurrency_target"] - len(active)) - len(external)
     plan_limit = record["intent"]["max_parallel"]
     if plan_limit is not None:
@@ -783,7 +777,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
         # Recompute all claims and budgets after the unlocked observations.
         _refresh_workflows(directory, record)
         budget, capacity = _capacity(None)
-        claims = _active_claims()
+        records = list(_workflow_records())
+        claims = _active_claims(records)
         # Unknown admissions can still represent running workers.
         active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
         slots = max(0, min(budget, capacity["local_concurrency_target"] - len(active)))
@@ -792,7 +787,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
         dispatched = []
         deferred = {}
-        external_active, external_unresolved = _external_activity()
+        external_active, external_unresolved = _external_activity(records)
         slots = max(0, slots - len(external_active))
         from remote_resources import resource_identity
         identities = {}
@@ -802,7 +797,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 identities[target_id] = resource_identity(target_id)
             return identities[target_id]
 
-        target_counts = _active_target_counts(resolve_identity, external_active) if observe_remote else Counter()
+        target_counts = _active_target_counts(resolve_identity, external_active, records) if observe_remote else Counter()
         if slots <= 0:
             deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
@@ -902,16 +897,17 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 break
             # Other plans may have admitted work while the lock was open.
             # Recompute all shared budgets before claiming another task.
-            claims = _active_claims()
+            records = list(_workflow_records())
+            claims = _active_claims(records)
             active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
-            external_active, external_unresolved = _external_activity()
+            external_active, external_unresolved = _external_activity(records)
             budget, capacity = _capacity(None)
             slots = max(0, min(slots, budget, capacity["local_concurrency_target"] - len(active))
                         - len(external_active))
             if plan_limit is not None:
                 slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
             if observe_remote:
-                target_counts = _active_target_counts(resolve_identity, external_active)
+                target_counts = _active_target_counts(resolve_identity, external_active, records)
         if autonomous and record.get("autorun", {}).get("enabled"):
             control = record["autorun"]
             view = _view(record)
