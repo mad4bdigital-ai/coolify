@@ -64,6 +64,70 @@ class SshBindingTests(unittest.TestCase):
 
 
 
+class SshPoolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.key = root / "identity"
+        self.key.write_text("fixture")
+        self.key.chmod(0o600)
+        self.pin = root / "known_hosts"
+        self.pin.write_text("fixture pin")
+        self.argv = ["ssh", "-T", "-p", "22", "-o", "BatchMode=yes",
+                     "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                     "-o", "UserKnownHostsFile=" + str(self.pin),
+                     "-o", "ConnectTimeout=10", "-i", str(self.key),
+                     "root@example.invalid", "printf fixture"]
+
+    def pool(self, argv=None, seconds="60"):
+        with patch.dict(os.environ, {"SHELL_SSH_CONTROL_PERSIST_SECONDS": seconds}):
+            return ssh_binding.pooled_worker_argv(self.argv if argv is None else argv)
+
+    def socket(self, argv):
+        return next(x for x in argv if x.startswith("ControlPath="))
+
+    def test_disabled_leaves_existing_execution_unchanged(self):
+        self.assertEqual(self.pool(seconds="0"), self.argv)
+
+    def test_commands_share_connection_but_not_identity(self):
+        one = self.pool()
+        two = self.pool([*self.argv[:-1], "printf other"])
+        self.assertEqual(self.socket(one), self.socket(two))
+        self.assertEqual(two[-1], "printf other")
+        self.assertIn("ControlMaster=auto", one)
+        self.assertIn("StrictHostKeyChecking=yes", one)
+        self.assertIn("IdentityAgent=none", one)
+        different = self.pool([*self.argv[:-2], "other@example.invalid", self.argv[-1]])
+        self.assertNotEqual(self.socket(one), self.socket(different))
+
+    def test_pin_and_key_rotation_change_connection_identity(self):
+        before = self.socket(self.pool())
+        self.pin.write_text("rotated pin")
+        after = self.socket(self.pool())
+        self.assertNotEqual(before, after)
+        self.key.write_text("rotated identity")
+        self.assertNotEqual(after, self.socket(self.pool()))
+
+    def test_unknown_options_and_invalid_identity_do_not_pool(self):
+        self.assertEqual(self.pool(["ssh", "-o", "ProxyCommand=unknown", *self.argv[1:]]),
+                         ["ssh", "-o", "ProxyCommand=unknown", *self.argv[1:]])
+        self.key.chmod(0o644)
+        self.assertEqual(self.pool(), self.argv)
+
+    def test_invalid_setting_rejected(self):
+        with self.assertRaisesRegex(ValueError, "invalid_ssh_control_persist"):
+            self.pool(seconds="invalid")
+
+    def test_openssh_accepts_options_without_network_access(self):
+        import subprocess
+        argv = self.pool()
+        result = subprocess.run([argv[0], "-G", *argv[1:]], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("controlmaster auto", result.stdout)
+        self.assertIn("controlpersist 60", result.stdout)
+
+
 class AuthenticationProbeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

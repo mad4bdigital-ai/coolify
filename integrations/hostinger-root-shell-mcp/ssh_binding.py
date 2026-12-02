@@ -6,6 +6,8 @@ or infer that an authorized_keys copy proves live SSH authentication.
 import os
 import stat
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 
 BINDING_DIRECTORY = Path(os.environ.get("INFRA_SSH_BINDINGS_DIR", "/run/secrets/external-targets"))
@@ -21,6 +23,104 @@ def _regular_file(path: Path, private: bool = False) -> bool:
     if private and (stat.S_IMODE(info.st_mode) & 0o077):
         return False
     return True
+
+
+def pooled_worker_argv(argv):
+    """Opt-in OpenSSH multiplexing for existing trusted worker argv.
+
+    Evaluate local credential identity at dispatch, not when persisting a job.
+    Never retry a command, remove a socket, or terminate a shared master here.
+    """
+    raw = os.environ.get("SHELL_SSH_CONTROL_PERSIST_SECONDS", "0")
+    try:
+        seconds = int(raw)
+    except ValueError:
+        raise ValueError("invalid_ssh_control_persist") from None
+    if not 0 <= seconds <= 3600:
+        raise ValueError("invalid_ssh_control_persist")
+    if seconds == 0 or not argv or argv[0] != "ssh":
+        return argv
+    # Only apply to the enrolled builders' exact option vocabulary. Unknown
+    # builders retain their original execution path, not guessed semantics.
+    prefix = list(argv[1:-2])
+    options, identity, pin, port = {}, None, None, None
+    allowed = {"BatchMode", "IdentitiesOnly", "StrictHostKeyChecking",
+               "UserKnownHostsFile", "ConnectTimeout", "PasswordAuthentication",
+               "KbdInteractiveAuthentication", "UpdateHostKeys", "HostKeyAlgorithms",
+               "GlobalKnownHostsFile"}
+    index = 0
+    while index < len(prefix):
+        flag = prefix[index]
+        index += 1
+        if flag == "-T":
+            continue
+        if flag not in ("-F", "-p", "-i", "-o") or index == len(prefix):
+            return argv
+        value = prefix[index]
+        index += 1
+        if flag == "-F":
+            if value != "/dev/null":
+                return argv
+        elif flag == "-p":
+            if port is not None:
+                return argv
+            port = value
+        elif flag == "-i":
+            if identity is not None:
+                return argv
+            identity = Path(value)
+        else:
+            name, sep, setting = value.partition("=")
+            if not sep or name not in allowed or name in options:
+                return argv
+            options[name] = setting
+    if (not identity or not port or not options.get("UserKnownHostsFile")
+            or options.get("StrictHostKeyChecking") != "yes"
+            or options.get("BatchMode") != "yes" or options.get("IdentitiesOnly") != "yes"
+            or "@" not in argv[-2]):
+        return argv
+    pin = Path(options["UserKnownHostsFile"])
+    if not _regular_file(identity, private=True) or not _regular_file(pin):
+        return argv
+    try:
+        def generation(path):
+            info = path.stat()
+            return [str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+        # No private key bytes are read or logged. Rotate socket identity
+        # when the local key generation, pin, destination or options change.
+        material = [argv[:-1], generation(identity), generation(pin),
+                    hashlib.sha256(pin.read_bytes()).hexdigest(), seconds]
+        name = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()[:40]
+        directory = Path("/tmp") / ("mad4b-ssh-" + str(os.geteuid()))
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            return argv
+        socket = directory / name
+        if len(os.fsencode(socket)) > 90:
+            return argv
+        # A different file type must never be treated as an SSH socket.
+        try:
+            existing = socket.lstat()
+            if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.geteuid():
+                return argv
+        except FileNotFoundError:
+            pass
+    except (OSError, ValueError):
+        return argv
+
+    # Ignore ambient client config in the explicit opt-in mode so it cannot
+    # change the authentication identity of the cached connection.
+    extra = ["-F", "/dev/null", "-o", "IdentityAgent=none",
+             "-o", "GlobalKnownHostsFile=/dev/null",
+             "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
+             "-o", "ControlMaster=auto", "-o", "ControlPersist=" + str(seconds),
+             "-o", "ControlPath=" + str(socket),
+             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+    # OpenSSH uses first option value; the explicit pin and identity remain.
+    return [argv[0], *extra, *argv[1:]]
 
 
 def summarize_ssh_binding(target: dict) -> dict:

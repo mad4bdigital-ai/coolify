@@ -1203,7 +1203,8 @@ def run_worker(job_id):
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
-        proc = subprocess.Popen(payload["argv"], stdout=subprocess.PIPE,
+        from ssh_binding import pooled_worker_argv
+        proc = subprocess.Popen(pooled_worker_argv(payload["argv"]), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
         (directory / "child.pid").write_text(str(proc.pid))
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
