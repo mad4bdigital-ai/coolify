@@ -18,7 +18,43 @@ import subprocess
 import sys
 import uuid
 import time
+import threading
 from datetime import datetime, timezone
+
+# Retain only children actually spawned by this process. A single lazy
+# reaper collects their exit status without waiting in the admission path.
+# It never signals a worker or claims that its remote effects settled.
+_REAL_POPEN = subprocess.Popen
+_owned_workers = set()
+_worker_condition = threading.Condition()
+_worker_reaper = None
+
+
+def _reap_owned_workers():
+    global _worker_reaper
+    with _worker_condition:
+        while _owned_workers:
+            for worker in tuple(_owned_workers):
+                if worker.poll() is not None:
+                    _owned_workers.discard(worker)
+            if _owned_workers:
+                _worker_condition.wait(timeout=0.25)
+        _worker_reaper = None
+
+
+def _retain_worker(worker):
+    global _worker_reaper
+    # Synthetic admission fixtures are not OS children.
+    if not isinstance(worker, _REAL_POPEN):
+        return
+    with _worker_condition:
+        _owned_workers.add(worker)
+        if _worker_reaper is None:
+            _worker_reaper = threading.Thread(target=_reap_owned_workers,
+                                              name="registry-worker-reaper", daemon=True)
+            _worker_reaper.start()
+        _worker_condition.notify()
+
 
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
 def _resource_setting(name, default, minimum, maximum):
@@ -1146,6 +1182,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                                     "failure_stage": "worker_spawn",
                                     "worker_spawn_reported": False})
         return {"job_id": job_id, "state": "failed", "error": "worker_spawn_failed"}
+    _retain_worker(worker)
     (directory / "worker.pid").write_text(str(worker.pid))
     return {"job_id": job_id, "state": "queued"}
 

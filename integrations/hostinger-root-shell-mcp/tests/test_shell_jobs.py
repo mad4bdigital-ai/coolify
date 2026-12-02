@@ -11,6 +11,20 @@ import shell_jobs
 
 
 class DurableJobTests(unittest.TestCase):
+    def test_owned_worker_reaper_collects_real_child_without_signalling(self):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.1)"])
+        shell_jobs._retain_worker(child)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with shell_jobs._worker_condition:
+                if child not in shell_jobs._owned_workers:
+                    break
+            time.sleep(.02)
+        with shell_jobs._worker_condition:
+            self.assertNotIn(child, shell_jobs._owned_workers)
+        self.assertEqual(child.returncode, 0)
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
