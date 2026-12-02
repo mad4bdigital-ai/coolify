@@ -199,8 +199,14 @@ async def root_shell_lifecycle():
                 assert [item["job_id"] for item in replay["items"]] == ids
                 conflict = response(await session.call_tool("start_shell_batch",
                     {**request, "jobs": [{"command": "printf changed"}]}))
-                assert conflict == {"error": "batch_id_conflict", "batch_id": batch_id,
-                                    "automatic_retry": False}, conflict
+                assert conflict["error"] == "batch_id_conflict" and conflict["batch_id"] == batch_id, conflict
+                assert conflict["automatic_retry"] is False and conflict["conflicting_request_dispatched"] is False
+                assert conflict["original_batch_preserved"] is True and conflict["existing_member_count"] == 4
+                assert conflict["existing_request_contract"] == "registry.root-shell-batch.v1"
+                assert conflict["recovery"]["tool"] == "get_job_batch"
+                assert conflict["recovery"]["batch_id"] == batch_id
+                assert conflict["existing_job_id"] is None
+                assert "printf changed" not in str(conflict)
                 deadline = time.monotonic() + 12
                 while True:
                     report = response(await session.call_tool("get_job_batch", {"batch_id": batch_id}))
@@ -361,6 +367,10 @@ server.server.run(transport="streamable-http")
                         conflict = response(await session.call_tool("exec_root_shell",
                             {**arguments, "command": "printf changed"}))
                         assert conflict["error"] == "batch_id_conflict"
+                        assert conflict["existing_job_id"] == job_id
+                        assert conflict["conflicting_request_dispatched"] is False
+                        assert conflict["automatic_retry"] is False
+                        assert conflict["recovery"]["single_request_tool"] == "get_shell_request"
                         large = response(await session.call_tool("exec_root_shell",
                             {"command": "printf large", "key_name": "fixture", "timeout_seconds": 15}))
                         assert large["stdout"] == "A" * 262144 and large["stdout_truncated"]
