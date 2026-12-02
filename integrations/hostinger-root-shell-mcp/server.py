@@ -268,6 +268,18 @@ async def browser_list_websites() -> dict:
     """List websites through optional local read-only hPanel browser worker."""
     return await query_hpanel_worker("list_websites")
 
+def _root_shell_argv(command, key_path):
+    """Use the same enrolled VPS destination and pinned host key for root jobs."""
+    return [
+        "ssh", "-T", "-p", PORT,
+        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
+        "-o", "ConnectTimeout=10", "-i", str(key_path),
+        "root@" + HOST, "bash -lc " + shlex.quote(command),
+    ]
+
+
 @server.tool()
 def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600) -> dict:
     """Start a durable root SSH job and return its ID without waiting for completion."""
@@ -277,15 +289,87 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
     if key_name not in keys:
         return {"selection_required": True, "choices": list(keys)}
     from shell_jobs import start
-    argv = [
-        "ssh", "-T", "-p", PORT,
-        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
-        "-o", "ConnectTimeout=10", "-i", str(keys[key_name]),
-        "root@" + HOST, "bash -lc " + shlex.quote(command),
-    ]
-    return start(argv, timeout_seconds, key_name)
+    return start(_root_shell_argv(command, keys[key_name]), timeout_seconds, key_name)
+
+
+@server.tool()
+async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
+                            default_key_name: str = "", default_timeout_seconds: int | None = None,
+                            page_size: int = 100) -> dict:
+    """Submit independent durable root SSH commands using existing mounted key choices.
+
+    Each item has command and optional key_name and timeout_seconds. The key
+    defaults to default_key_name; use list_ssh_keys for available choices.
+    Exact replay returns existing records; it never runs the commands again.
+    Root commands can change or delete production data. No automatic retries.
+    Batch members are independent and may execute concurrently, not in order.
+    """
+    import math
+    from shell_jobs import replay_batch, start_batch, readback_duration_history
+    from remote_transport import validate_readback_timeout
+    if type(page_size) is not int or not 1 <= page_size <= 1000:
+        return {"error": "invalid_batch_page"}
+    if not isinstance(jobs, list) or not jobs:
+        return {"error": "empty_or_invalid_batch"}
+    if type(default_key_name) is not str:
+        return {"error": "invalid_default_key_name"}
+    if any(not isinstance(item, dict) or not all(type(k) is str and type(v) in (str, int)
+                                                 for k, v in item.items()) for item in jobs):
+        return {"error": "invalid_batch_shape"}
+    if default_timeout_seconds is not None:
+        try:
+            validate_readback_timeout(default_timeout_seconds)
+        except ValueError:
+            return {"error": "invalid_readback_timeout"}
+    identity = {"contract": "registry.root-shell-batch.v1", "jobs": jobs,
+                "default_key_name": default_key_name,
+                "default_timeout_seconds": default_timeout_seconds}
+    try:
+        existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
+        if existing is not None:
+            return existing
+        keys = available_keys()
+        history = (await asyncio.to_thread(readback_duration_history)
+                   if default_timeout_seconds is None else {})
+        prepared, contexts = [], []
+        for item in jobs:
+            rejection = None
+            command = item.get("command")
+            key_name = item.get("key_name", default_key_name)
+            timeout = item.get("timeout_seconds", default_timeout_seconds)
+            if set(item) - {"command", "key_name", "timeout_seconds"}:
+                rejection = "invalid_shell_item"
+            elif type(command) is not str or not command.strip() or "\x00" in command:
+                rejection = "invalid_shell_command"
+            elif type(key_name) is not str or key_name not in keys:
+                rejection = "shell_key_selection_required"
+            elif timeout is not None:
+                try:
+                    validate_readback_timeout(timeout)
+                except ValueError:
+                    rejection = "invalid_readback_timeout"
+            if rejection:
+                prepared.append({"rejection": rejection})
+                contexts.append(None)
+                continue
+            # Reuse existing duration receipts with a separate root-shell
+            # namespace and exact command digest; no command text in context.
+            context = {"target_id": "root-shell:" + HOST + ":" + PORT,
+                       "scope_id": key_name,
+                       "operation": "sha256:" + hashlib.sha256(command.encode("utf-8")).hexdigest()}
+            if timeout is None:
+                observations = history.get(tuple(context[k] for k in ("target_id", "scope_id", "operation")), ())
+                timeout = (min(86400, max(25, math.ceil(max(observations) * 2 + 10)))
+                           if len(observations) >= 3 else 3600)
+            prepared.append({"argv": _root_shell_argv(command, keys[key_name]),
+                             "key_name": key_name, "timeout_seconds": timeout})
+            contexts.append(context)
+        return await asyncio.to_thread(start_batch, batch_id, prepared, request_identity=identity,
+                                       page_limit=page_size, timing_contexts=contexts)
+    except ValueError as exc:
+        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
 
 
 @server.tool()
