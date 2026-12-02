@@ -288,13 +288,30 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
 
 
 @server.tool()
-def get_shell_job(job_id: str) -> dict:
-    """Poll durable SSH job state and bounded output."""
-    from shell_jobs import status
+def get_shell_job(job_id: str, stream: str = "", offset: int = 0,
+                  limit: int = 4096, snapshot: str = "") -> dict:
+    """Poll job state or page its retained stdout/stderr using a snapshot token.
+
+    Omit stream for the existing status response. For a log page, use its
+    next_offset and snapshot in the next request. A changed snapshot requires
+    a fresh read. No discarded history is recovered.
+    """
+    from shell_jobs import status, read_log_page
     try:
+        if stream:
+            return read_log_page(job_id, stream, offset, limit, snapshot)
+        if offset or snapshot:
+            return {"error": "log_stream_required"}
         return status(job_id)
-    except (ValueError, FileNotFoundError):
+    except FileNotFoundError:
         return {"error": "job_not_found"}
+    except ValueError as exc:
+        if str(exc) in ("invalid_log_stream", "invalid_log_offset", "invalid_log_page_size",
+                        "log_snapshot_required", "invalid_log_file"):
+            return {"error": str(exc)}
+        return {"error": "job_not_found"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
 
 
 @server.tool()
