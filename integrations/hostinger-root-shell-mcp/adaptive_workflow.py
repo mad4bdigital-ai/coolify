@@ -4,6 +4,7 @@ No new execution worker or authorization path. A client advances bounded
 waves; interruption never causes redispatch of an uncertain intent.
 """
 import asyncio
+import logging
 import fcntl
 import hashlib
 import json
@@ -162,7 +163,7 @@ def create(plan_id, tasks, max_parallel, readback_retries, catalog):
         _validate(tasks, max_parallel, readback_retries, catalog)
         directory.mkdir(mode=0o700, exist_ok=True)
         record = {"contract": CONTRACT, "plan_id": plan_id, "intent": intent,
-                  "intent_sha256": digest, "revision": 0,
+                  "intent_sha256": digest, "revision": 0, "autorun": {"enabled": False, "state": "disabled"},
                   "nodes": {task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
                             for task in tasks}}
         _save(directory, record)
@@ -182,6 +183,7 @@ def _view(record):
                "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
     return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
             "closure": closure, "counts": counts, "nodes": nodes,
+            "autorun": record.get("autorun", {"enabled": False, "state": "disabled"}),
             "application_effect_verified": False,
             "all_declared_acceptance_conditions_met": closure == "CLOSED",
             "automatic_mutation_retry": False,
@@ -271,11 +273,11 @@ def _refresh(record):
     for name, node in record["nodes"].items():
         if node["state"] not in ACTIVE:
             continue
+        before = _digest(node)
         attempt = node["attempts"][-1]
         state, reason = _observe(attempt, tasks[name], node["phase"])
         attempt.update(state=state, reason=reason)
         node.update(state=state, reason=reason)
-        changed = True
         kind, _ = _operation(tasks[name], node["phase"])
         if state == "completed" and kind == "shell":
             node.update(state="pending", phase="verify", reason=None)
@@ -285,6 +287,9 @@ def _refresh(record):
             same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
             if len(same_phase) <= record["intent"]["readback_retries"]:
                 node.update(state="pending", reason="eligible_readback_retry")
+        elif state == "rejected" and reason in RESOURCE_REJECTIONS:
+            node.update(state="pending", reason="resource_deferred")
+        changed = changed or before != _digest(node)
     for name, node in record["nodes"].items():
         if node["state"] == "pending" and any(record["nodes"][dep]["state"] in TERMINAL - SUCCESS
                                                 for dep in tasks[name].get("depends_on", [])):
@@ -318,10 +323,12 @@ def _active_claims():
     return active
 
 
-async def advance(plan_id, submit_shell, submit_readback):
+async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
     directory = _directory(plan_id)
     with _lock():
         record = _load(directory)
+        if autonomous and not record.get("autorun", {}).get("enabled"):
+            return _view(record)
         # Refresh all existing plans to release settled claims without
         # dispatching work belonging to another plan.
         for other in directory.parent.iterdir():
@@ -335,11 +342,18 @@ async def advance(plan_id, submit_shell, submit_readback):
             if _refresh(current):
                 current["revision"] += 1
                 _save(other, current)
-        budget, capacity = _capacity(record["intent"]["max_parallel"])
+        budget, capacity = _capacity(None)
         claims = _active_claims()
-        active_count = sum(state in ("running", "dispatching") for _, _, kind, state in claims if kind != "shell_claim")
-        slots = max(0, min(budget, capacity["local_concurrency_target"] - active_count))
+        # Unknown admissions can still represent running workers.
+        active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
+        slots = max(0, min(budget, capacity["local_concurrency_target"] - len(active)))
+        plan_limit = record["intent"]["max_parallel"]
+        if plan_limit is not None:
+            slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
         dispatched = []
+        deferred = {}
+        if slots <= 0:
+            deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
             if slots <= 0:
                 break
@@ -354,8 +368,10 @@ async def advance(plan_id, submit_shell, submit_readback):
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.
             if kind == "shell" and other_claims:
+                deferred[name] = "coordinated_execution_conflict"
                 continue
             if kind == "readback" and any(c[2] in ("shell", "shell_claim") for c in other_claims):
+                deferred[name] = "opaque_write_claim"
                 continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
@@ -388,4 +404,67 @@ async def advance(plan_id, submit_shell, submit_readback):
             dispatched.append(name)
             slots -= 1
             claims = _active_claims()
-        return {**_view(record), "dispatch": {"submitted_intents": dispatched, **capacity}}
+        if autonomous:
+            control = record["autorun"]
+            view = _view(record)
+            if view["closure"] in ("CLOSED", "ATTENTION_REQUIRED"):
+                next_control = {"enabled": False, "state": view["closure"].lower()}
+            else:
+                next_control = {"enabled": True, "state": "waiting" if not dispatched else "running"}
+            if control != next_control:
+                record["autorun"] = next_control
+                record["revision"] += 1
+                _save(directory, record)
+        return {**_view(record), "dispatch": {"submitted_intents": dispatched, "deferred": deferred, **capacity}}
+
+
+def set_autorun(plan_id, enabled):
+    """Persist explicit opt-in to service-owned dispatch; pause never cancels jobs."""
+    if type(enabled) is not bool:
+        raise ValueError("invalid_autorun_state")
+    directory = _directory(plan_id)
+    with _lock():
+        record = _load(directory)
+        if enabled and _view(record)["closure"] != "OPEN":
+            raise ValueError("workflow_requires_reconciliation_or_is_closed")
+        control = {"enabled": enabled, "state": "waiting" if enabled else "paused"}
+        if record.get("autorun") != control:
+            record["autorun"] = control
+            record["revision"] += 1
+            _save(directory, record)
+        return _view(record)
+
+
+async def autonomous_tick(submit_shell, submit_readback):
+    """One service-owned scan; only explicitly enabled immutable plans dispatch."""
+    base = jobs.ROOT / "_workflows"
+    if not base.is_dir():
+        return []
+    reports = []
+    for directory in sorted(base.iterdir()):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        try:
+            record = _load(directory)
+            if not record.get("autorun", {}).get("enabled"):
+                continue
+            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
+    return reports
+
+
+async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0):
+    """Run in the existing MCP service lifetime, never in the request lifetime."""
+    if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
+        raise ValueError("invalid_workflow_poll_seconds")
+    while True:
+        try:
+            await autonomous_tick(submit_shell, submit_readback)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
+        await asyncio.sleep(poll_seconds)

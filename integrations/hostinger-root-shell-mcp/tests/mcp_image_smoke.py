@@ -34,7 +34,7 @@ async def smoke():
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
-                            "get_adaptive_workflow", "advance_adaptive_workflow"}
+                            "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun"}
                 assert required <= tools.keys(), required - tools.keys()
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}
@@ -297,8 +297,49 @@ server.server.run(transport="streamable-http")
                 await asyncio.to_thread(process.wait)
 
 
+async def autonomous_workflow_smoke():
+    """Use the real service loop and MCP tools with no remote credentials."""
+    import time
+    with tempfile.TemporaryDirectory() as directory:
+        env = {**os.environ, "SHELL_SSH_HOST": "example.invalid",
+               "SHELL_JOB_DIRECTORY": str(Path(directory) / "jobs"),
+               "INFRA_REGISTRY_FILE": "/app/infrastructure-registry.json",
+               "REGISTRY_WORKFLOW_POLL_SECONDS": "0.1"}
+        params = StdioServerParameters(command="python",
+            args=["-c", "import asyncio; from server import run_registry_service; asyncio.run(run_registry_service('stdio'))"],
+            env=env, cwd="/app")
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                plan_id = uuid.uuid4().hex
+                tasks = [{"id": "probe", "kind": "readback", "args": {
+                    "target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version",
+                    "timeout_seconds": 0}}]
+                created = response(await session.call_tool("create_adaptive_workflow",
+                    {"plan_id": plan_id, "tasks": tasks}))
+                assert created["autorun"]["enabled"] is False
+                await asyncio.sleep(.3)
+                pending = response(await session.call_tool("get_adaptive_workflow", {"plan_id": plan_id}))
+                assert pending["counts"] == {"pending": 1}
+                enabled = response(await session.call_tool("set_adaptive_workflow_autorun",
+                    {"plan_id": plan_id, "enabled": True}))
+                assert enabled["autorun"]["enabled"]
+                deadline = time.monotonic() + 5
+                while True:
+                    result = response(await session.call_tool("get_adaptive_workflow", {"plan_id": plan_id}))
+                    if result["autorun"]["state"] == "attention_required":
+                        break
+                    assert time.monotonic() < deadline, result
+                    await asyncio.sleep(.1)
+                assert result["nodes"]["probe"]["state"] == "rejected"
+                assert len(result["nodes"]["probe"]["attempts"]) == 1
+                assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))
+                print("adaptive_autorun_mcp: explicit_opt_in=true autonomous_dispatch=true attention_stop=true remote_calls=0")
+
+
 async def main():
     await smoke()
+    await autonomous_workflow_smoke()
     await root_shell_lifecycle()
     await streamable_http_header_deadline()
 

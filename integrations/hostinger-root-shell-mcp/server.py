@@ -603,11 +603,28 @@ async def advance_adaptive_workflow(plan_id: str) -> dict:
 
     Use the same plan_id across reconnects. No automatic mutation retry;
     uncertain submissions retain their original batch IDs. Call again for
-    subsequent waves, or stop at CLOSED/ATTENTION_REQUIRED. No background scheduler.
+    subsequent waves, or enable the service-owned closure loop with set_adaptive_workflow_autorun.
     """
     from adaptive_workflow import advance
     try:
         return await advance(plan_id, start_shell_batch, start_readback_batch)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
+def set_adaptive_workflow_autorun(plan_id: str, enabled: bool) -> dict:
+    """Explicitly enable or pause autonomous dispatch for this saved workflow.
+
+    The service persists this choice and advances the immutable plan independently
+    of the request until closure or attention is required. Pausing stops new
+    admissions, not running jobs. Never retries an uncertain mutation.
+    """
+    from adaptive_workflow import set_autorun
+    try:
+        return set_autorun(plan_id, enabled)
     except ValueError as exc:
         return {"error": str(exc)}
     except (OSError, KeyError, TypeError):
@@ -698,8 +715,27 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
         return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
 
 
+async def run_registry_service(transport="streamable-http"):
+    """Own the coordinator in the server process, not in an HTTP request."""
+    from adaptive_workflow import autonomous_loop
+    poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
+    if not 0 < poll_seconds < float("inf"):
+        raise ValueError("invalid_workflow_poll_seconds")
+    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds))
+    try:
+        if transport == "stdio":
+            await server.run_stdio_async()
+        elif transport == "streamable-http":
+            await server.run_streamable_http_async()
+        else:
+            raise ValueError("invalid_registry_transport")
+    finally:
+        coordinator.cancel()
+        await asyncio.gather(coordinator, return_exceptions=True)
+
+
 if __name__ == "__main__":
     from shell_jobs import recover_active_jobs
     recovery = recover_active_jobs()
     print("shell_job_recovery=" + repr(recovery), flush=True)
-    server.run(transport="streamable-http")
+    asyncio.run(run_registry_service())

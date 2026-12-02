@@ -144,3 +144,57 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(w, "_capacity", return_value=(0, {"local_concurrency_target": 1, "disk_dispatch_slots": 0})):
             self.assertEqual((await self.advance())["dispatch"]["submitted_intents"], [])
         self.assertFalse(self.calls)
+
+
+    async def test_autorun_requires_opt_in_and_survives_new_tick(self):
+        self.create([read("a"), read("b", ["a"])])
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+        self.assertFalse(self.calls)
+        w.set_autorun(self.id, True)
+        await w.autonomous_tick(self.submit, self.submit)
+        self.finish(self.calls[0])
+        await w.autonomous_tick(self.submit, self.submit)
+        self.assertEqual(len(self.calls), 2)
+        self.finish(self.calls[1])
+        await w.autonomous_tick(self.submit, self.submit)
+        report = w.inspect(self.id)
+        self.assertEqual(report["closure"], "CLOSED")
+        self.assertEqual(report["autorun"], {"enabled": False, "state": "closed"})
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+
+    async def test_pause_does_not_cancel_or_dispatch_followup(self):
+        self.create([read("a"), read("b", ["a"])])
+        w.set_autorun(self.id, True)
+        await w.autonomous_tick(self.submit, self.submit)
+        w.set_autorun(self.id, False)
+        self.finish(self.calls[0])
+        await w.autonomous_tick(self.submit, self.submit)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(w.inspect(self.id)["autorun"]["state"], "paused")
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_autorun_unknown_mutation_stops_without_redispatch(self):
+        self.create([write("a")])
+        w.set_autorun(self.id, True)
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("unknown")
+        await w.autonomous_tick(lost, self.submit)
+        report = w.inspect(self.id)
+        self.assertEqual(report["closure"], "ATTENTION_REQUIRED")
+        self.assertEqual(report["autorun"], {"enabled": False, "state": "attention_required"})
+        await w.autonomous_tick(lost, self.submit)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_per_plan_limit_and_unchanged_checkpoint(self):
+        w.create(self.id, [read("a"), read("b")], 1, 1, CATALOG)
+        first = await self.advance()
+        self.assertEqual(first["dispatch"]["submitted_intents"], ["a"])
+        revision = first["revision"]
+        again = await self.advance()
+        self.assertEqual(again["revision"], revision)
+        self.assertEqual(again["dispatch"]["submitted_intents"], [])
+        other = "b" * 32
+        self.create([read("other")], plan_id=other)
+        self.assertEqual((await self.advance(other))["dispatch"]["submitted_intents"], ["other"])
