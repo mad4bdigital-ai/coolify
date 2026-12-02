@@ -273,6 +273,51 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(parsed["remote_command_exit_code"], code)
                 self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
 
+    def test_persistent_legacy_receipt_uses_private_home_and_exclusive_claim(self):
+        import hashlib
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = "printf fixture"
+            script = shell_jobs._legacy_receipt_command(command, "a"*32, "1"*32, None)
+            env = {**os.environ, "HOME": tmp}
+            # Inner login shell may reset HOME; the receipt setup uses the
+            # outer shell's existing enrolled HOME before running the command.
+            first = subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=5)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            receipt = root / ".mad4b-shell-jobs" / ("a"*32) / "receipt"
+            self.assertEqual(shell_jobs._parse_remote_receipt(receipt.read_bytes(), "a"*32,
+                hashlib.sha256(command.encode()).hexdigest())["remote_command_exit_code"], 0)
+            before = receipt.read_bytes()
+            second = subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertEqual(second.stdout, b"")
+            self.assertEqual(receipt.read_bytes(), before)
+
+    def test_persistent_legacy_recovery_uses_exact_store(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64,
+                        "legacy_receipt_store": "private_home"}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\\n").encode()
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as remote:
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["state"], "REMOTE_EXIT_RECORDED")
+                self.assertIn(".mad4b-shell-jobs", str(remote.call_args))
+                self.assertNotIn("/tmp/mad4b-shell-jobs", str(remote.call_args))
+                self.assertNotIn("private command", str(remote.call_args))
+            shell_jobs._write(job / "input.json", {**identity, "legacy_receipt_store": None,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["reason"],
+                                 "unsupported_or_conflicting_job_identity")
+                remote.assert_not_called()
+            self.assertEqual(shell_jobs.status(job.name, include_logs=False)["execution_evidence"]["execution_state"], "UNKNOWN")
+
     def test_legacy_receipt_recovery_checks_persisted_invocation_without_replay(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a"*32)

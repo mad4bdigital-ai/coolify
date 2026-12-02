@@ -401,8 +401,12 @@ def _legacy_receipt_command(command, job_id, invocation, root):
             or invocation == "0"*32 or any(c not in "0123456789abcdef" for c in invocation)):
         raise ValueError("invalid_receipt_invocation")
     digest = hashlib.sha256(command.encode()).hexdigest()
+    # Persistent receipt claim is separate from the volatile PID marker.
+    # Never retain a cancellation PID across host boots.
+    setup = ('root=' + shlex.quote(str(root)) + '; ' if root is not None else
+             _private_marker_setup(create=True) + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; ')
     return (
-        'set -eu; umask 077; root=' + shlex.quote(str(root)) + '; '
+        'set -eu; umask 077; ' + setup
         'test -d "$root" && test ! -L "$root" && test -O "$root" '
         '&& test "$(stat -c %a "$root")" = 700 || exit 125; '
         'if bash -lc ' + shlex.quote(command) + '; then rc=0; else rc=$?; fi; '
@@ -417,11 +421,12 @@ def _legacy_receipt_command(command, job_id, invocation, root):
 def _legacy_receipt_enabled(data):
     invocation = data.get("legacy_receipt_invocation")
     return (data.get("containment_backend", "legacy_process_group") == "legacy_process_group"
+            and data.get("legacy_receipt_store") in (None, "private_home")
             and isinstance(invocation, str) and len(invocation) == 32
             and invocation != "0"*32 and all(c in "0123456789abcdef" for c in invocation))
 
 
-def _remote_wrapper(command, job_id, timeout, *, private_home=False, receipt_invocation=None):
+def _remote_wrapper(command, job_id, timeout, *, private_home=False, receipt_invocation=None, receipt_store=None):
     _path(job_id)
     if private_home:
         # The enrolled noninteractive SSH environment already resolves the
@@ -438,7 +443,10 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False, receipt_inv
         return "bash -c " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
     if receipt_invocation is not None:
-        command = _legacy_receipt_command(command, job_id, receipt_invocation, root)
+        if receipt_store not in (None, "private_home"):
+            raise ValueError("invalid_legacy_receipt_store")
+        command = _legacy_receipt_command(command, job_id, receipt_invocation,
+                                          None if receipt_store == "private_home" else root)
     script = (
         "set -eu; umask 077; mkdir -m 700 /tmp/mad4b-shell-jobs 2>/dev/null || :; "
         'test -d /tmp/mad4b-shell-jobs && test ! -L /tmp/mad4b-shell-jobs '
@@ -744,7 +752,8 @@ def recover_remote_receipt(job_id):
     systemd = metadata.get("containment_backend") == payload.get("containment_backend") == "systemd"
     if (metadata.get("job_id") != job_id
             or not (legacy or systemd)
-            or (legacy and metadata["legacy_receipt_invocation"] != payload["legacy_receipt_invocation"])
+            or (legacy and (metadata["legacy_receipt_invocation"] != payload["legacy_receipt_invocation"]
+                            or metadata.get("legacy_receipt_store") != payload.get("legacy_receipt_store")))
             or not isinstance(digest, str) or len(digest) != 64
             or any(ch not in "0123456789abcdef" for ch in digest)
             or metadata.get("remote_intent_sha256") != digest
@@ -753,7 +762,9 @@ def recover_remote_receipt(job_id):
             or argv[0] != "ssh" or not argv[-2].startswith("root@")):
         return {**base, "reason": "unsupported_or_conflicting_job_identity"}
     try:
-        remote = subprocess.run(_remote_receipt_argv(argv, job_id, legacy=True) if legacy
+        # Older receipt-enabled jobs remain bound to their original /tmp store.
+        volatile = legacy and payload.get("legacy_receipt_store") is None
+        remote = subprocess.run(_remote_receipt_argv(argv, job_id, legacy=True) if volatile
                                 else _remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
         parsed = _parse_remote_receipt(remote.stdout, job_id, digest) if remote.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
@@ -1185,7 +1196,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         elif private_home:
             wrapped = _remote_wrapper(argv[-1], job_id, timeout, private_home=True)
         elif legacy_invocation is not None:
-            wrapped = _remote_wrapper(argv[-1], job_id, timeout, receipt_invocation=legacy_invocation)
+            wrapped = _remote_wrapper(argv[-1], job_id, timeout, receipt_invocation=legacy_invocation,
+                                      receipt_store="private_home")
         else:
             wrapped = _remote_wrapper(argv[-1], job_id, timeout)
         argv = argv[:-1] + [wrapped]
@@ -1194,7 +1206,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             payload.update(containment_backend="systemd", readiness_request_id=proof_id,
                            remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
         if legacy_invocation is not None:
-            payload.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256)
+            payload.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256,
+                           legacy_receipt_store="private_home")
         if private_home:
             payload["private_home"] = True
         if capture_prefix:
@@ -1207,7 +1220,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
                         remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
     if legacy_invocation is not None:
-        metadata.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256)
+        metadata.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256,
+                        legacy_receipt_store="private_home")
     if inventory is not None:
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:
@@ -1720,6 +1734,7 @@ def _reconcile_remote_execution(directory, data, evidence, issues):
                 or any(ch not in "0123456789abcdef" for ch in digest)
                 or (not legacy and payload.get("containment_backend") != "systemd")
                 or (legacy and (not _legacy_receipt_enabled(payload)
+                                or payload.get("legacy_receipt_store") != data.get("legacy_receipt_store")
                                 or payload.get("legacy_receipt_invocation") != data["legacy_receipt_invocation"]
                                 or invocation != data["legacy_receipt_invocation"]))
                 or payload.get("remote_intent_sha256") != digest
