@@ -335,7 +335,53 @@ def docker_projection_delta(first, second):
             "dependency_absence_verified": False}
 
 
-async def observe_root_docker_inventory(execute, key_name="", request_id=""):
+
+def _dependency_selectors(paths, volume_names):
+    """Validate query selectors without interpreting them as remote commands."""
+    paths = [] if paths is None else paths
+    volume_names = [] if volume_names is None else volume_names
+    if not isinstance(paths, list) or not isinstance(volume_names, list):
+        raise ValueError("invalid_dependency_selectors")
+    if any(not isinstance(path, str) or not path.startswith("/") or "\x00" in path
+           or path.startswith("//") or os.path.normpath(path) != path for path in paths):
+        raise ValueError("invalid_dependency_path")
+    if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name)
+           for name in volume_names):
+        raise ValueError("invalid_dependency_volume")
+    return sorted(set(paths)), sorted(set(volume_names))
+
+
+def docker_dependency_observations(first, second, paths, volume_names):
+    """Match both native projections; lexical path evidence is not absence proof."""
+    paths, volume_names = _dependency_selectors(paths, volume_names)
+    def overlaps(left, right):
+        right = os.path.normpath(right)
+        return left == right or left.startswith(right.rstrip("/") + "/") or right.startswith(left.rstrip("/") + "/")
+
+    def matches(rows, kind, value):
+        result = []
+        for row in rows:
+            mounts = [mount for mount in row["mounts"]
+                      if (kind == "path" and mount["source"].startswith("/")
+                          and overlaps(value, mount["source"]))
+                      or (kind == "volume" and mount.get("name") == value)]
+            if mounts:
+                result.append({"id": row["id"], "state": row["state"], "mounts": mounts})
+        return result
+
+    results = []
+    for kind, values in (("path", paths), ("volume", volume_names)):
+        for value in values:
+            before, after = matches(first, kind, value), matches(second, kind, value)
+            state = ("CHANGED" if before != after else
+                     "MATCH_OBSERVED" if after else "NO_OBSERVED_MATCH")
+            results.append({"kind": kind, "value": value, "state": state,
+                            "first_matches": before, "second_matches": after,
+                            "dependency_absence_verified": False})
+    return results
+
+
+async def observe_root_docker_inventory(execute, key_name="", request_id="", *, paths=None, volume_names=None):
     """Use existing root SSH receipts; no caller-selected socket or command."""
     import json
     base = {"contract": "registry.docker-inventory.v1", "state": "UNAVAILABLE",
@@ -343,6 +389,10 @@ async def observe_root_docker_inventory(execute, key_name="", request_id=""):
             "snapshot_scope": "optimistic_container_mount_projection",
             "dependency_absence_verified": False, "mutation_performed": False,
             "automatic_retry": False}
+    try:
+        paths, volume_names = _dependency_selectors(paths, volume_names)
+    except ValueError:
+        return {**base, "reason": "invalid_dependency_selectors"}
     try:
         result = await execute(_DOCKER_INVENTORY_COMMAND, key_name, 30, request_id)
     except (OSError, ValueError, TimeoutError):
@@ -364,6 +414,9 @@ async def observe_root_docker_inventory(execute, key_name="", request_id=""):
         containers = parse_docker_inventory(json.dumps(pair["second"]))
     except (ValueError, TypeError):
         return {**base, "reason": "invalid_docker_inventory"}
+    if paths or volume_names:
+        base["dependency_observations"] = docker_dependency_observations(first, containers, paths, volume_names)
+        base["dependency_path_matching"] = "lexical_only_no_symlink_resolution"
     if first != containers:
         return {**base, "state": "SNAPSHOT_UNSTABLE", "reason": "docker_projection_changed",
                 "delta": docker_projection_delta(first, containers)}
