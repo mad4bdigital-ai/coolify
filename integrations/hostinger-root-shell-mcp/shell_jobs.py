@@ -1,5 +1,8 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import json
+import codecs
+import hashlib
+import stat
 import fcntl
 import tempfile
 import os
@@ -266,6 +269,63 @@ def status(job_id):
             data[stream + "_response_truncated"] = False
     data["outcome"] = classify_job_outcome(data)
     return data
+
+def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
+    """Read one bounded page of a retained stream, not an arbitrary file.
+
+    The snapshot identifies a single atomically published log version.
+    A changed snapshot requires restarting the read; discarded history
+    cannot be reconstructed. This operation never launches a process.
+    """
+    if stream not in ("stdout", "stderr"):
+        raise ValueError("invalid_log_stream")
+    if type(offset) is not int or offset < 0:
+        raise ValueError("invalid_log_offset")
+    if type(limit) is not int or not 4 <= limit <= MAX_BYTES:
+        raise ValueError("invalid_log_page_size")
+    if offset and not snapshot:
+        raise ValueError("log_snapshot_required")
+    directory = _path(job_id)
+    if directory.is_symlink() or not (directory / "status.json").is_file():
+        raise FileNotFoundError("job_not_found")
+    path = directory / (stream + ".log")
+    def version(info):
+        identity = (job_id, stream, info.st_dev, info.st_ino,
+                    info.st_size, info.st_mtime_ns)
+        return hashlib.sha256(repr(identity).encode()).hexdigest()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if snapshot:
+            return {"state": "changed", "reason": "log_snapshot_changed"}
+        return {"state": "not_available", "stream": stream}
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid_log_file")
+        token = version(info)
+        if snapshot and snapshot != token:
+            return {"state": "changed", "reason": "log_snapshot_changed"}
+        if offset > info.st_size:
+            raise ValueError("invalid_log_offset")
+        handle.seek(offset)
+        raw = handle.read(limit)
+        # Do not split a valid UTF-8 sequence between consecutive pages.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(raw, final=offset + len(raw) >= info.st_size)
+        remaining, _ = decoder.getstate()
+        consumed = len(raw) - len(remaining)
+        end = offset + consumed
+        if version(os.fstat(handle.fileno())) != token:
+            return {"state": "changed", "reason": "log_snapshot_changed"}
+        return {
+            "contract": "registry.shell-job-log-page.v1",
+            "state": "available", "stream": stream, "snapshot": token,
+            "offset": offset, "next_offset": end if end < info.st_size else None,
+            "retained_bytes": info.st_size, "page_bytes": consumed,
+            "text": text, "retained_history_only": True,
+        }
+
 
 def cancel(job_id):
     directory = _path(job_id)
