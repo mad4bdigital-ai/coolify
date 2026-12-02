@@ -809,6 +809,90 @@ def read_remote_output_page(job_id, stream="stdout", offset=0, limit=65536, snap
         return {**base, "state": "unavailable", "reason": "remote_output_unconfirmed"}
 
 
+def _remote_output_cleanup_argv(argv, job_id, stream, receipt, size, digest, apply):
+    _path(job_id)
+    if (stream not in ("stdout", "stderr") or type(size) is not int or size < 0
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)):
+        raise ValueError("invalid_cleanup_identity")
+    script = (
+        "set -eu; set -o pipefail; " + _private_marker_setup()
+        + 'exec 8< "$base"; flock -x -w 10 8 || exit 7; '
+        'root="$base/' + job_id + '"; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
+        'safe_file() { test -f "$1" && test ! -L "$1" && test -O "$1" '
+        '&& test "$(stat -c %a "$1")" = 600; }; '
+        'safe_file "$root/receipt" || exit 4; '
+        'cmp -s -- "$root/receipt" <(printf "%s\\n" ' + shlex.quote(receipt) + ') || exit 5; '
+        '[[ ! -e "$root/output-reservation" && ! -L "$root/output-reservation" ]] || exit 6; '
+        'f="$root/' + stream + '"; safe_file "$f" || exit 4; '
+        '[[ "$(stat -c %s "$f")" = ' + str(size) + ' ]] || exit 5; '
+        'sha=$(sha256sum < "$f"); [[ "\u0024{sha%% *}" = ' + digest + ' ]] || exit 5; '
+        + ('rm -- "$f"; ' if apply else '')
+        + 'printf "%s\\n" ' + ("MAD4B_OUTPUT_REMOVED_V1" if apply else "MAD4B_OUTPUT_ELIGIBLE_V1")
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def cleanup_remote_output(job_id, stream="stdout", apply=False, expected_sha256=""):
+    """Preview or remove one redundant retained output, never a receipt or job directory."""
+    if stream not in ("stdout", "stderr") or type(apply) is not bool:
+        raise ValueError("invalid_cleanup_request")
+    directory = _path(job_id)
+    base = {"contract": "registry.remote-output-cleanup.v1", "job_id": job_id,
+            "stream": stream, "state": "UNCONFIRMED", "automatic_retry": False}
+    data = status(job_id, include_logs=False)
+    evidence = data["execution_evidence"]
+    payload = json.loads((directory / "input.json").read_text())
+    argv = payload.get("argv")
+    drain = data.get("local_drain") or {}
+    streams = drain.get("streams")
+    if (data.get("state") != "completed" or data.get("exit_code") != 0
+            or data.get("containment_backend") != "systemd"
+            or evidence.get("local_execution_state") != "COMPLETED"
+            or evidence.get("execution_state") != "COMPLETED"
+            or evidence.get("remote_receipt_state") != "AVAILABLE"
+            or evidence.get("remote_command_exit_code") != 0
+            or drain.get("local_process_exit_code") != 0
+            or not _valid_stream_evidence(streams)
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv)
+            or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+        return {**base, "reason": "settled_duplicate_not_proven"}
+    retained_limit = payload.get("remote_output_limit")
+    size, digest = streams[stream]["bytes"], streams[stream]["sha256"]
+    if type(retained_limit) is not int or not 0 <= size <= retained_limit:
+        return {**base, "reason": "complete_local_copy_not_proven"}
+    if apply and expected_sha256 != digest:
+        return {**base, "reason": "cleanup_digest_confirmation_required"}
+    # Verify the actual retained local file, not just the worker's digest.
+    path = directory / (stream + ".log")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                return {**base, "reason": "complete_local_copy_not_proven"}
+            actual = hashlib.file_digest(handle, "sha256").hexdigest()
+            if actual != digest or os.fstat(handle.fileno()).st_size != size:
+                return {**base, "reason": "complete_local_copy_not_proven"}
+    except OSError:
+        return {**base, "reason": "complete_local_copy_not_proven"}
+    receipt = "MAD4B_REMOTE_RECEIPT_V1 " + " ".join((
+        job_id, payload["remote_intent_sha256"], evidence["remote_invocation_id"], "0"))
+    try:
+        remote = subprocess.run(_remote_output_cleanup_argv(argv, job_id, stream, receipt, size, digest, apply),
+                                capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return {**base, "reason": "cleanup_outcome_unconfirmed"}
+    expected = b"MAD4B_OUTPUT_REMOVED_V1\n" if apply else b"MAD4B_OUTPUT_ELIGIBLE_V1\n"
+    if remote.returncode != 0 or remote.stdout != expected:
+        return {**base, "reason": "cleanup_outcome_unconfirmed"}
+    return {**base, "state": "REMOVAL_REPORTED" if apply else "ELIGIBLE",
+            "sha256": digest, "bytes": size, "receipt_preserved": True,
+            "local_copy_verified": True}
+
+
 def _resolve_systemd_backend(argv, key_name):
     """Verify the exact durable readiness intent for the same enrolled SSH argv.
 

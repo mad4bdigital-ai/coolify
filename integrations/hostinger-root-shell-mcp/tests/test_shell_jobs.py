@@ -433,6 +433,74 @@ class DurableJobTests(unittest.TestCase):
             self.assertTrue((root / "receipt").exists())
             self.assertFalse(marker.exists())
 
+    def test_remote_cleanup_requires_matching_complete_copy_and_explicit_apply(self):
+        import hashlib
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            data = b"fixture output"
+            digest = hashlib.sha256(data).hexdigest()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64,
+                        "remote_output_limit": 64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity, "argv": ["ssh", "root@example.invalid", "private command"]})
+            shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+            shell_jobs._write(job / "remote-receipt.json", {
+                "contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                "application_effect_verified": False, "remote_process_tree_verified": False,
+                "automatic_retry": False})
+            shell_jobs._write(job / "local-drain.json", {
+                "contract": "registry.shell-job-local-drain.v1", "job_id": job.name,
+                "local_streams_drained": True, "local_process_exit_code": 0,
+                "remote_process_tree_verified": False,
+                "streams": {"stdout": {"sha256": digest, "bytes": len(data)},
+                            "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}}})
+            local = job / "stdout.log"
+            local.write_bytes(data)
+            home = Path(tmp) / "remote"
+            remote_dir = home / ".mad4b-shell-jobs" / job.name
+            remote_dir.mkdir(parents=True, mode=0o700)
+            remote_dir.parent.chmod(0o700)
+            receipt = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            for name, value in (("receipt", receipt), ("stdout", data)):
+                f = remote_dir / name
+                f.write_bytes(value)
+                f.chmod(0o600)
+            real_run = subprocess.run
+            def fake_ssh(args, **kwargs):
+                return real_run(["bash", "-c", shlex.split(args[-1])[2]], env={**os.environ, "HOME": str(home)}, **kwargs)
+            with patch.object(shell_jobs.subprocess, "run", side_effect=fake_ssh) as ssh:
+                preview = shell_jobs.cleanup_remote_output(job.name)
+                self.assertEqual(preview["state"], "ELIGIBLE")
+                self.assertTrue((remote_dir / "stdout").exists())
+                calls = ssh.call_count
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True)["reason"],
+                                 "cleanup_digest_confirmation_required")
+                local.write_bytes(b"corrupt")
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)["reason"],
+                                 "complete_local_copy_not_proven")
+                self.assertEqual(ssh.call_count, calls)
+                local.write_bytes(data)
+                (remote_dir / "stdout").write_bytes(b"changed")
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)["state"],
+                                 "UNCONFIRMED")
+                (remote_dir / "stdout").write_bytes(data)
+                marker = remote_dir / "output-reservation"
+                marker.write_text("18\n")
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)["state"],
+                                 "UNCONFIRMED")
+                marker.unlink()
+                result = shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)
+                self.assertEqual(result["state"], "REMOVAL_REPORTED")
+                self.assertFalse((remote_dir / "stdout").exists())
+                self.assertEqual((remote_dir / "receipt").read_bytes(), receipt)
+                self.assertEqual(local.read_bytes(), data)
+                self.assertNotIn("private command", str(ssh.call_args))
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

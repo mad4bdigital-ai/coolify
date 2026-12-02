@@ -517,6 +517,21 @@ def get_shell_request(request_id: str, include_output: bool = False) -> dict:
 
 
 @server.tool()
+async def cleanup_shell_remote_output(job_id: str, stream: str = "stdout",
+                                      apply: bool = False, expected_sha256: str = "") -> dict:
+    """Preview redundant remote output cleanup; apply explicitly with preview digest.
+
+    Only a settled contained job with matching remote receipt and verified
+    complete local duplicate is eligible. Never removes a receipt or job ID.
+    """
+    from shell_jobs import cleanup_remote_output
+    try:
+        return await asyncio.to_thread(cleanup_remote_output, job_id, stream, apply, expected_sha256)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_cleanup_unavailable", "job_id": job_id, "automatic_retry": False}
+
+
+@server.tool()
 async def read_shell_remote_output(job_id: str, stream: str = "stdout", offset: int = 0,
                                   limit: int = 65536, snapshot: str = "") -> dict:
     """Read one binary-safe retained remote output page; no command replay."""
