@@ -880,8 +880,8 @@ async def advance_adaptive_workflow(plan_id: str) -> dict:
     """
     from adaptive_workflow import advance
     try:
-        from remote_transport import observe_site_resources as observe
-        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe)
+        from remote_transport import observe_site_resources as observe, readback_semantic_identity
+        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity)
     except ValueError as exc:
         return {"error": str(exc)}
     except (OSError, KeyError, TypeError):
@@ -1040,7 +1040,8 @@ async def run_registry_service(transport="streamable-http"):
     retention_interval = _resource_setting("SHELL_REMOTE_RETENTION_INTERVAL_SECONDS", 0, 0, 86400)
     retention_age = _resource_setting("SHELL_REMOTE_RETENTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     retention_streams = _resource_setting("SHELL_REMOTE_RETENTION_STREAMS_PER_TICK", 4, 1, 1000)
-    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe))
+    from remote_transport import readback_semantic_identity
+    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity))
     maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams))
                    if retention_interval else None)
     try:

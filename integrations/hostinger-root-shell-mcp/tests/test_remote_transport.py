@@ -35,6 +35,33 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertNotIn("management", scope_for(TARGET, alias, managed=True)[1])
 
+    def test_semantic_readback_identity_binds_scope_args_and_key_generation(self):
+        import ssh_binding
+        from remote_transport import readback_semantic_identity
+        target = {"id": TARGET, "host": "fixture.invalid", "port": 22, "username": "operator"}
+        scope = {"root": ROOT, "origin": "https://fixture.invalid", "environment": "staging"}
+        args = {"target_id": TARGET, "scope_id": SCOPE, "operation": "core_version"}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / TARGET
+            directory.mkdir()
+            key = directory / "id_ed25519"
+            key.write_text("fixture")
+            key.chmod(0o600)
+            pin = directory / "known_hosts_verified"
+            pin.write_text("[fixture.invalid]:22 ssh-ed25519 AAAATEST\\n".replace("\\n", "\n"))
+            pin.chmod(0o600)
+            with patch.object(ssh_binding, "BINDING_DIRECTORY", Path(tmp)), patch(
+                    "remote_transport.scope_for", return_value=(target, scope)):
+                initial = readback_semantic_identity(args)
+                self.assertEqual(len(initial), 64)
+                self.assertEqual(initial, readback_semantic_identity(dict(args)))
+                self.assertNotEqual(initial, readback_semantic_identity({**args, "timeout_seconds": 60}))
+                scope["origin"] = "https://other.invalid"
+                self.assertNotEqual(initial, readback_semantic_identity(args))
+                scope["origin"] = "https://fixture.invalid"
+                key.write_text("new fixture generation")
+                self.assertNotEqual(initial, readback_semantic_identity(args))
+
     async def test_other_target_cannot_use_staging_scope(self):
         result = await remote_exec("hosting-1", SCOPE, "site_root")
         self.assertEqual(result["state"], "DENIED")

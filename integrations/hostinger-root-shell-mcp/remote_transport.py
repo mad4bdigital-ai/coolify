@@ -397,6 +397,39 @@ def _wpcli_readback_command(wp, operation, post_id):
     return spec["handler"](wp, post_id)
 
 
+def readback_semantic_identity(args):
+    """Local, enrolled request identity for in-flight deferral, never result reuse.
+
+    Includes binding generation and the exact scope configuration. No private
+    key material is read. This is not a remote revision or a new authorization.
+    """
+    import json
+    import hashlib
+    import stat
+    import ssh_binding
+    spec = readback_operation_spec(args["operation"])
+    family = spec["family"]
+    if family not in ("simple", "wpcli", "inventory"):
+        return None
+    target, scope = scope_for(args["target_id"], args["scope_id"],
+                              managed=family in ("wpcli", "inventory"),
+                              readback=family == "simple")
+    opts, destination = ssh_args(target)
+    directory = ssh_binding.BINDING_DIRECTORY / target["id"]
+    generations = []
+    for path in (directory / "id_ed25519", directory / "known_hosts_verified"):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or stat.S_IMODE(info.st_mode) & 0o077:
+            return None
+        generations.append([str(path), info.st_dev, info.st_ino, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns])
+    material = {"contract": "registry.inflight-readback.v1", "args": args,
+                "scope": scope, "target": target["id"], "endpoint": destination,
+                "port": target["port"] or 22, "options": opts, "binding_generation": generations,
+                "pin_sha256": hashlib.sha256((directory / "known_hosts_verified").read_bytes()).hexdigest()}
+    return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 async def prepare_durable_readback(target_id, scope_id, operation, filename="", post_id=0):
     """Prepare a fixed readback using its original scope and host-key checks."""
     if operation not in DURABLE_READBACK_OPERATIONS:

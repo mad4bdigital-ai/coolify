@@ -454,6 +454,44 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
 
 
+    async def test_cross_plan_equivalent_readback_defers_until_prior_attempt_settles(self):
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        identify = lambda args: hashlib.sha256(repr(sorted(args.items())).encode()).hexdigest()
+        await w.advance(self.id, self.submit, self.submit, identify_readback=identify)
+        first = await w.advance(other, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(first["dispatch"]["deferred"]["other"], "equivalent_readback_inflight")
+        self.assertEqual(first["nodes"]["other"]["attempts"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.finish(self.calls[0])
+        next_report = await w.advance(other, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(next_report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(*self.calls)
+
+    async def test_changed_binding_identity_does_not_suppress_fresh_read(self):
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        await w.advance(self.id, self.submit, self.submit, identify_readback=lambda _: "1"*64)
+        report = await w.advance(other, self.submit, self.submit, identify_readback=lambda _: "2"*64)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_inflight_deduplication_never_reuses_unknown_or_unidentified_read(self):
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("lost")
+        await w.advance(self.id, lost, self.submit, identify_readback=lambda _: "1"*64)
+        report = await w.advance(other, self.submit, self.submit, identify_readback=lambda _: "1"*64)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "unknown")
+        self.assertEqual(len(self.calls), 2)
+
     async def test_slow_submission_keeps_claim_without_blocking_independent_plan(self):
         import asyncio
         other = "b"*32

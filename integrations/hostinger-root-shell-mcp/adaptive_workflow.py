@@ -711,6 +711,28 @@ def _refresh_workflows(directory, record):
             _save(other, current)
 
 
+def _inflight_readback_identities(plan_id, records):
+    """Only concurrent, independently registered readbacks on other plans."""
+    return {node["attempts"][-1]["semantic_readback_sha256"]
+            for record in records if record["plan_id"] != plan_id
+            for task in record["intent"]["tasks"]
+            for node in [record["nodes"][task["id"]]]
+            if task["kind"] == "readback" and node["phase"] == "execute"
+            and node["state"] in ("dispatching", "running") and node["attempts"]
+            and isinstance(node["attempts"][-1].get("semantic_readback_sha256"), str)}
+
+
+def _semantic_readback_identity(identify_readback, args):
+    if identify_readback is None:
+        return None
+    try:
+        value = identify_readback(args)
+        return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # Missing identity must not substitute for normal admission checks.
+        return None
+
+
 def _observation_requests(record, submit_native):
     """Snapshot only currently eligible, distinct scoped readbacks."""
     from native_operations import ready, provider
@@ -748,7 +770,7 @@ def _observation_requests(record, submit_native):
     return list(keys)
 
 
-async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None):
+async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
     directory = _directory(plan_id)
     observations = {}
     snapshot_revision = None
@@ -798,6 +820,7 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             return identities[target_id]
 
         target_counts = _active_target_counts(resolve_identity, external_active, records) if observe_remote else Counter()
+        inflight_reads = _inflight_readback_identities(plan_id, records) if identify_readback else set()
         if slots <= 0:
             deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
@@ -819,6 +842,12 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):
                 deferred[name] = "opaque_write_claim"
                 continue
+            semantic_identity = None
+            if task["kind"] == "readback" and node["phase"] == "execute":
+                semantic_identity = _semantic_readback_identity(identify_readback, args)
+                if semantic_identity is not None and semantic_identity in inflight_reads:
+                    deferred[name] = "equivalent_readback_inflight"
+                    continue
             external_provider = False
             if kind == "native":
                 from native_operations import ready, provider
@@ -847,6 +876,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                        "state": "dispatching"}
             if resource_group is not None:
                 attempt["resource_group"] = resource_group
+            if semantic_identity is not None:
+                attempt["semantic_readback_sha256"] = semantic_identity
             with _dispatch_fence(directory, attempt):
                 reserved, observed_active, observed_unresolved = _reserve_dispatch(
                     directory, record, name, node, attempt, kind)
@@ -908,6 +939,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                 slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
             if observe_remote:
                 target_counts = _active_target_counts(resolve_identity, external_active, records)
+            if identify_readback:
+                inflight_reads = _inflight_readback_identities(plan_id, records)
         if autonomous and record.get("autorun", {}).get("enabled"):
             control = record["autorun"]
             view = _view(record)
@@ -945,7 +978,7 @@ def set_autorun(plan_id, enabled):
         return _view(record)
 
 
-async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None):
+async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None):
     """One service-owned scan; only explicitly enabled immutable plans dispatch."""
     base = jobs.ROOT / "_workflows"
     if not base.is_dir():
@@ -962,19 +995,19 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, 
             record = _load(directory)
             if not record.get("autorun", {}).get("enabled"):
                 continue
-            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote))
+            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
     return reports
 
 
-async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None):
+async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None, identify_readback=None):
     """Run in the existing MCP service lifetime, never in the request lifetime."""
     if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
     while True:
         try:
-            await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote)
+            await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
         await asyncio.sleep(poll_seconds)
