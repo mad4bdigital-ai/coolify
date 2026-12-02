@@ -477,3 +477,85 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(shell_jobs.estimate_inventory_memory(samples, 300), 1200)
         self.assertEqual(shell_jobs.estimate_inventory_memory(samples, 50), 600)
         self.assertIsNone(shell_jobs.estimate_inventory_memory([{"payload_bytes": 100}], 300))
+
+
+    def test_concurrent_real_workers_preserve_paginated_results_and_replay(self):
+        """Four simultaneous submitters exercise the actual local worker lifecycle."""
+        import sys
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        count, batch_size = 4, 8
+        payload_size = 256 * 1024
+        batches = []
+        for batch_index in range(count):
+            batch_id = format(batch_index + 1, "032x")
+            jobs = []
+            for member in range(batch_size):
+                token = f"{batch_index}:{member}:"
+                exit_code = 3 if member % 4 == 0 else 0
+                program = (
+                    "import sys; "
+                    f"sys.stdout.write({token!r} + 'x' * {payload_size}); "
+                    f"sys.stderr.write({token!r} + 'end'); "
+                    f"raise SystemExit({exit_code})"
+                )
+                jobs.append({"argv": [sys.executable, "-c", program],
+                             "timeout_seconds": 30, "key_name": "local-fixture"})
+            batches.append((batch_id, jobs))
+
+        started = time.monotonic()
+        # Only bypass the SSH command wrapper: admission, Popen, subprocess
+        # output draining, receipt persistence and reads are all real.
+        with patch.object(shell_jobs, "_remote_wrapper",
+                          side_effect=lambda command, job_id, timeout: command):
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                reports = list(pool.map(lambda entry: shell_jobs.start_batch(*entry), batches))
+
+        self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports),
+                         count * batch_size)
+        identifiers = [[item["job_id"] for item in report["items"]] for report in reports]
+        self.assertEqual(len({job for row in identifiers for job in row}), count * batch_size)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            settled = [shell_jobs.batch_status(batch_id, limit=3) for batch_id, _ in batches]
+            if all(report["summary"]["execution_state_counts"]["COMPLETED"]
+                   + report["summary"]["execution_state_counts"]["FAILED_REPORTED"] == batch_size
+                   for report in settled):
+                break
+            time.sleep(.05)
+
+        for batch_index, (batch_id, jobs) in enumerate(batches):
+            report = shell_jobs.batch_status(batch_id, limit=3)
+            counts = report["summary"]["execution_state_counts"]
+            self.assertEqual(counts["COMPLETED"], 6)
+            self.assertEqual(counts["FAILED_REPORTED"], 2)
+            self.assertFalse(report["summary"]["application_effect_verified"])
+            observed_ids = []
+            while True:
+                observed_ids.extend(item["job_id"] for item in report["items"])
+                offset = report["pagination"]["next_offset"]
+                if offset is None:
+                    break
+                report = shell_jobs.batch_status(batch_id, offset=offset, limit=3)
+                self.assertEqual(report["summary"]["execution_state_counts"], counts)
+            self.assertEqual(observed_ids, identifiers[batch_index])
+            for member, job_id in enumerate(observed_ids):
+                token = f"{batch_index}:{member}:"
+                page = shell_jobs.read_log_page(job_id, "stdout", limit=16384)
+                chunks = [page["text"]]
+                while page["next_offset"] is not None:
+                    page = shell_jobs.read_log_page(job_id, "stdout",
+                                                    page["next_offset"], 16384, page["snapshot"])
+                    chunks.append(page["text"])
+                self.assertEqual("".join(chunks), token + "x" * payload_size)
+                self.assertEqual(shell_jobs.read_log_page(job_id, "stderr")["text"], token + "end")
+                self.assertEqual(shell_jobs.status(job_id)["exit_code"], 3 if member % 4 == 0 else 0)
+            replay = shell_jobs.start_batch(batch_id, jobs)
+            self.assertEqual([item["job_id"] for item in replay["items"]], observed_ids)
+
+        self.assertEqual(len([entry for entry in shell_jobs.ROOT.iterdir()
+                              if len(entry.name) == 32]), count * batch_size)
+        print(f"bulk_local_stress: batches={count} workers={count * batch_size} "
+              f"stdout_payload_bytes={count * batch_size * payload_size} "
+              f"elapsed_seconds={time.monotonic() - started:.3f}")

@@ -414,3 +414,8 @@ Inventory admission estimates a result's storage requirement from the larger of 
 ### Local compute awareness
 
 Verified inventory receipts record the Linux worker's peak self RSS. Comparable measured payload and RSS records produce a conservative volume-scaled memory estimate. The existing admission lock checks estimated memory demand plus pending recorded memory estimates against visible Linux MemAvailable and finite cgroup-v2 headroom, taking the smallest available observation. Missing telemetry or cold-start measurements remain unknown. Since available memory already accounts for live usage, pending estimates may conservatively double-count active workers; they are not kernel allocations. CPU affinity, visible cgroup-v2 quota and host load are reported by get_bulk_resource_capacity; CPU does not impose a fixed concurrency limit or rejection rule because local CPU availability is not proof of remote capacity. Peak self RSS excludes SSH subprocesses; cgroup v1 and invisible ancestor limits are not claimed. No scheduler or additional worker is introduced.
+
+
+### Concurrent local worker regression
+
+The offline integration suite includes four simultaneous batch submitters, eight real local durable workers per batch, mixed exit codes, and 256 KiB of stdout per member. It checks independent job identities, full-batch summaries while paginating members, lossless retained stdout and stderr readback, and stable exact replay without redispatch. The fixture bypasses only the remote SSH wrapper and never contacts an external target. The CI log records the elapsed duration and total stdout payload bytes; this is a local regression workload, not a production capacity rating or a benchmark of inventory decoding, remote WP-CLI, or SSH throughput.
