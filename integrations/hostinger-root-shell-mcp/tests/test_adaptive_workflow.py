@@ -1119,6 +1119,60 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 "target_id": target, "scope_id": target + ":site", "filename": filename,
                 "artifact_sha256": digest, "chunk_count": 1}}
 
+
+
+    async def test_dependency_change_defers_only_affected_intent_and_rechecks(self):
+        from unittest.mock import AsyncMock
+        self.create([self.artifact_task("affected", "a.zip", "1"*64),
+                     self.artifact_task("independent", "b.zip", "2"*64, target="other")])
+        def resolve(request):
+            target = request["target_id"]
+            return {"state": "RESOLVED", "resource_group": "host:" + target,
+                    "target_id": target, "scope_id": request["scope_id"],
+                    "paths": ["/fixture/" + target], "volume_names": []}
+        stable = False
+        async def observe(group):
+            changed = group["resource_group"] == "host:fixture" and not stable
+            return {"contract": "registry.docker-inventory.v1",
+                    "resource_group": group["resource_group"],
+                    "state": "SNAPSHOT_UNSTABLE" if changed else "OBSERVED",
+                    "dependency_observations": [{"kind": "path", "value": p,
+                         "state": "CHANGED" if changed else "NO_OBSERVED_MATCH"}
+                         for p in group["paths"]]}
+        capacity = AsyncMock(return_value={"state": "OBSERVED", "resources": {
+            "cpu_visible": 4, "load_1m": 0, "memory_available_bytes": 1024**3,
+            "scope_filesystem_available_bytes": 1024**3, "scope_filesystem_available_inodes": 100}})
+        with patch("native_operations.dependency_observation_request", side_effect=resolve), patch(
+                "remote_resources.resource_identity", side_effect=lambda target: "host:" + target):
+            first = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit,
+                                    observe_remote=capacity, observe_dependencies=observe)
+            self.assertEqual(first["dispatch"]["submitted_intents"], ["independent"])
+            self.assertEqual(first["dispatch"]["deferred"]["affected"], "native_dependency_changed")
+            self.assertEqual(first["nodes"]["affected"]["attempts"], [])
+            stable = True
+            second = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit,
+                                     observe_remote=capacity, observe_dependencies=observe)
+        self.assertEqual(second["dispatch"]["submitted_intents"], ["affected"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(second["nodes"]["independent"]["attempts"]), 1)
+
+    async def test_dependency_executor_rejects_incomplete_duplicate_or_wrong_host_results(self):
+        from unittest.mock import AsyncMock
+        task = {"target_id": "fixture", "scope_id": "fixture:site",
+                "paths": ["/tree"], "volume_names": []}
+        plan = {"groups": [{"resource_group": "host:a", "paths": ["/tree"],
+                           "volume_names": [], "tasks": {"one": task}}]}
+        row = {"kind": "path", "value": "/tree", "state": "NO_OBSERVED_MATCH"}
+        base = {"contract": "registry.docker-inventory.v1", "resource_group": "host:a",
+                "state": "OBSERVED", "dependency_observations": [row]}
+        for changes in ({"resource_group": "host:b"}, {"dependency_observations": []},
+                        {"dependency_observations": [row, row]},
+                        {"dependency_observations": [{**row, "state": "UNKNOWN"}]}):
+            result = await w._execute_dependency_observation_plan(plan, AsyncMock(return_value={**base, **changes}))
+            self.assertEqual(result[0]["state"], "UNAVAILABLE")
+            self.assertEqual(result[0]["tasks"], {"one": "UNAVAILABLE"})
+            self.assertFalse(result[0]["dependency_absence_verified"])
+
     async def test_disjoint_artifacts_run_in_parallel_through_shared_admission(self):
         self.create([self.artifact_task("one", "a.zip", "1" * 64),
                      self.artifact_task("two", "b.zip", "2" * 64),
