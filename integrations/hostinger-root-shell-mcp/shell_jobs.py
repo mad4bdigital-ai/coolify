@@ -299,8 +299,14 @@ def _merge_job_receipt(directory, data):
         receipt = json.loads((directory / "result.json").read_text())
         if not isinstance(receipt, dict):
             raise ValueError("invalid_receipt")
+        # A receipt must not conceal an identity conflict in the original
+        # status record when the two dictionaries are merged.
+        conflicts = []
+        if (data.get("job_id", directory.name) != directory.name
+                or receipt.get("job_id", directory.name) != directory.name):
+            conflicts.append("JOB_ID_MISMATCH")
         data.update(receipt)
-        return True, []
+        return True, conflicts
     except FileNotFoundError:
         return False, []
     except (OSError, ValueError):
@@ -371,6 +377,25 @@ def _source_observation_state(recorded, current):
     return "MATCH" if recorded["source_sha256"] == current["source_sha256"] else "DIFFERENT"
 
 
+def _failure_observation(execution, receipt_state, category, issues):
+    """Classify observed evidence, not a root cause or recovery instruction."""
+    if receipt_state == "INVALID" or "JOB_ID_MISMATCH" in issues:
+        return "RECORD_INTEGRITY"
+    if receipt_state == "MISSING":
+        return "RESULT_UNAVAILABLE"
+    if execution in ("ACCEPTED", "RUNNING_REPORTED", "COMPLETED"):
+        return "NONE_OBSERVED"
+    observations = {
+        "WORKER_SPAWN_FAILURE": "WORKER_SPAWN_REPORTED",
+        "WORKER_FAILURE": "WORKER_FAILURE_REPORTED",
+        "SSH_EXIT_UNCERTAIN": "SSH_EXIT_AMBIGUOUS",
+        "PROCESS_EXIT_FAILURE": "NONZERO_EXIT_REPORTED",
+        "EXECUTION_TIMEOUT": "TIMEOUT_REPORTED",
+        "REMOTE_CANCELLATION_REPORTED": "CANCELLATION_REPORTED",
+    }
+    return observations.get(category, "UNDETERMINED")
+
+
 def project_execution_evidence(data, receipt_present, issues):
     """Describe existing observations without dispatch, replay or authorization."""
     state = data.get("state")
@@ -404,6 +429,7 @@ def project_execution_evidence(data, receipt_present, issues):
     return {
         "contract": "registry.execution-evidence.v1",
         "execution_state": execution,
+        "failure_observation": _failure_observation(execution, receipt_state, category, issues),
         "client_connection_state": "UNOBSERVED",
         "receipt_state": receipt_state,
         "application_effect_state": "UNKNOWN",
