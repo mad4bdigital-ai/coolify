@@ -39,14 +39,36 @@ def _write(path, data):
         temp.unlink(missing_ok=True)
 
 def _prune():
-    entries = sorted((p for p in ROOT.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
-    for directory in entries[:-MAX_JOBS]:
-        if not (directory / "result.json").exists():
+    """Retain unresolved execution evidence even when the history limit is reached."""
+    entries = []
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            entries.append((directory.stat().st_mtime, directory))
+        except (ValueError, FileNotFoundError):
             continue
-        for child in directory.iterdir():
-            if child.is_file():
+    entries.sort()
+    excess = max(0, len(entries) - MAX_JOBS)
+    for _, directory in entries:
+        if excess == 0:
+            break
+        try:
+            receipt = json.loads((directory / "result.json").read_text())
+            # Do not discard uncertain outcomes, including SSH 255 and timeout.
+            # A process exit alone is not proof of a verified remote mutation.
+            if receipt.get("state") != "completed" or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
+                continue
+            children = list(directory.iterdir())
+            if any(child.is_symlink() or not child.is_file() for child in children):
+                continue
+            for child in children:
                 child.unlink()
-        directory.rmdir()
+            directory.rmdir()
+            excess -= 1
+        except (OSError, ValueError, AttributeError):
+            # Missing/corrupt evidence or another writer: retain and continue.
+            continue
 
 
 def _remote_wrapper(command, job_id, timeout):
