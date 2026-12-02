@@ -291,6 +291,25 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w._next_poll_delay(2, 30, None), 2)
         self.assertEqual(w._next_poll_delay(60, 60, []), 60)
 
+    async def test_dependency_only_waves_back_off_without_delaying_active_claims(self):
+        waiting = {"dispatch": {"deferred": {"one": "native_dependency_changed"},
+                                "submitted_intents": []},
+                   "nodes": {"one": {"state": "pending"}}}
+        self.assertEqual(w._next_poll_delay(2, 2, [waiting]), 4)
+        self.assertEqual(w._next_poll_delay(2, 16, [waiting]), 30)
+        self.assertEqual(w._next_poll_delay(2, 30, [waiting]), 30)
+        for state in ("dispatching", "running", "unknown"):
+            active = {**waiting, "nodes": {"one": {"state": "pending"},
+                                           "two": {"state": state}}}
+            self.assertEqual(w._next_poll_delay(2, 16, [active]), 2)
+        mixed = {"dispatch": {"deferred": {"one": "native_dependency_changed",
+                                          "two": "remote_resource_pressure"},
+                              "submitted_intents": []}}
+        self.assertEqual(w._next_poll_delay(2, 16, [mixed]), 2)
+        self.assertEqual(w._next_poll_delay(2, 16, [waiting, {"scan_deferred": True}]), 2)
+        self.assertEqual(w._next_poll_delay(2, 16, [waiting, {"dispatch": {
+            "submitted_intents": ["other"], "deferred": {}}}]), 2)
+
     async def test_scheduler_wakeup_on_autorun_and_cancellation_cleanup(self):
         import asyncio
         self.create([read("one")])
