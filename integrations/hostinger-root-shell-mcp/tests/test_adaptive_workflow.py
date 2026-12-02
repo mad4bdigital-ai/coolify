@@ -198,3 +198,74 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         other = "b" * 32
         self.create([read("other")], plan_id=other)
         self.assertEqual((await self.advance(other))["dispatch"]["submitted_intents"], ["other"])
+
+
+    async def test_external_durable_shell_defers_workflow(self):
+        self.create([read("a")])
+        with patch.object(w, "_external_activity", return_value=([{"job_id": "e" * 32, "kind": "shell"}], 2)):
+            report = await self.advance()
+        self.assertFalse(self.calls)
+        self.assertEqual(report["dispatch"]["deferred"]["a"], "external_durable_execution_conflict")
+        self.assertEqual(report["dispatch"]["external_unresolved_observed"], 2)
+
+    async def test_shared_admission_guard_matches_exact_workflow_intent(self):
+        self.create([write("a")])
+        observed = []
+        async def submit(bid, args):
+            digest = jobs._batch_request_digest(w._batch_identity("shell", args[0]))
+            observed.extend([w.admission_conflict(bid, False, digest),
+                             w.admission_conflict(bid, False, "wrong"),
+                             w.admission_conflict(None, False),
+                             w.admission_conflict(None, True)])
+            await self.submit(bid, args)
+        await w.advance(self.id, submit, self.submit)
+        self.assertEqual(observed, [False, True, True, True])
+        # Real standalone admission is rejected before Popen.
+        with patch.object(jobs.subprocess, "Popen") as launch:
+            result = jobs.start(["fixture", "command"], 30, "fixture")
+        self.assertEqual(result, {"state": "rejected", "error": "workflow_execution_conflict"})
+        launch.assert_not_called()
+        self.finish(self.calls[0])
+        await self.advance()
+        self.assertTrue(w.admission_conflict(None, False))
+        self.assertFalse(w.admission_conflict(None, True))
+
+    async def test_recheck_only_reopens_verifier_without_mutation_replay(self):
+        self.create([write("a"), read("b", ["a"])])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        self.finish(self.calls[1], raw=b"wrong")
+        await self.advance()
+        before = w.inspect(self.id)
+        self.assertEqual(before["closure"], "ATTENTION_REQUIRED")
+        reopened = w.recheck(self.id, "a")
+        self.assertEqual(reopened["nodes"]["a"]["state"], "pending")
+        self.assertEqual(reopened["nodes"]["b"]["state"], "pending")
+        self.assertFalse(reopened["autorun"]["enabled"])
+        await self.advance()
+        self.assertEqual(len(self.calls), 3)
+        self.finish(self.calls[2])
+        await self.advance()
+        self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "verified")
+        self.assertEqual(len([a for a in w.inspect(self.id)["nodes"]["a"]["attempts"]
+                              if a["phase"] == "execute"]), 1)
+
+    async def test_recheck_refuses_unknown_mutation(self):
+        self.create([write("a")])
+        async def lose(bid, args):
+            raise OSError("lost")
+        await w.advance(self.id, lose, self.submit)
+        with self.assertRaisesRegex(ValueError, "workflow_verifier_not_recheckable"):
+            w.recheck(self.id, "a")
+
+    async def test_external_activity_uses_receipts_not_command_text(self):
+        active = self.root / ("e" * 32)
+        active.mkdir()
+        (active / "status.json").write_text('{"job_id":"' + active.name + '","state":"queued"}')
+        unresolved = self.root / ("f" * 32)
+        unresolved.mkdir()
+        (unresolved / "status.json").write_text('{"job_id":"' + unresolved.name + '","state":"interrupted"}')
+        found, count = w._external_activity()
+        self.assertEqual(found, [{"job_id": active.name, "kind": "shell"}])
+        self.assertEqual(count, 1)

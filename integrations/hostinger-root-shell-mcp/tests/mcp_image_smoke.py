@@ -34,7 +34,8 @@ async def smoke():
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
-                            "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun"}
+                            "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
+                            "recheck_adaptive_workflow_verifier"}
                 assert required <= tools.keys(), required - tools.keys()
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}

@@ -20,7 +20,7 @@ CONTRACT = "registry.adaptive-workflow.v1"
 SUCCESS = {"completed", "verified"}
 ACTIVE = {"dispatching", "running", "unknown"}
 TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
-RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory"}
+RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict"}
 
 
 def _directory(plan_id):
@@ -298,6 +298,120 @@ def _refresh(record):
     return changed
 
 
+def _workflow_records():
+    base = jobs.ROOT / "_workflows"
+    if not base.is_dir():
+        return
+    for directory in base.iterdir():
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        yield _load(directory)
+
+
+def admission_conflict(batch_id, readback, request_digest=None):
+    """Called only under the existing job-volume admission lock.
+
+    Match a coordinated attempt to its original batch intent, not just an
+    identifier supplied by an unrelated caller. No command text is emitted.
+    """
+    for record in _workflow_records():
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        for name, node in record["nodes"].items():
+            task = tasks[name]
+            kind, args = _operation(task, node["phase"])
+            active = node["state"] in ACTIVE
+            opaque_claim = (task["kind"] == "shell" and (
+                (node["phase"] == "verify" and node["state"] not in SUCCESS)
+                or (node["phase"] == "execute" and node["state"] in ACTIVE | {"failed"})))
+            if not active and not opaque_claim:
+                continue
+            current = node["attempts"][-1] if node["attempts"] else {}
+            own = (batch_id is not None and current.get("batch_id") == batch_id
+                   and current.get("phase") == node["phase"]
+                   and current.get("state") == "dispatching"
+                   and request_digest == jobs._batch_request_digest(_batch_identity(kind, args))
+                   and readback == (kind == "readback"))
+            if own:
+                continue
+            # Let unrelated registered reads diagnose settled but unverified
+            # writes. Opaque admissions cannot overlap held write claims or
+            # active coordinated readbacks. During actual opaque dispatch/
+            # execution, also defer durable reads to avoid inconsistent data.
+            if not readback or (opaque_claim and kind == "shell" and active):
+                return True
+    return False
+
+
+def _external_activity():
+    """Observe active durable jobs outside saved workflows under the job lock.
+
+    Old uncertain receipts are counted separately, not presumed active.
+    This does not establish remote process-tree settlement.
+    """
+    owned = {attempt["batch_id"] for record in _workflow_records()
+             for node in record["nodes"].values() for attempt in node["attempts"]}
+    active = []
+    unresolved = 0
+    for directory in jobs.ROOT.iterdir():
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        try:
+            data = jobs.status(directory.name, include_logs=False)
+            if data.get("batch_id") in owned:
+                continue
+            evidence = data["execution_evidence"]
+            state = evidence.get("execution_state")
+            if state in ("ACCEPTED", "RUNNING_REPORTED") or (
+                    evidence.get("worker_identity_observed") and not evidence.get("local_streams_drained")):
+                context = data.get("readback_timing_context") or {}
+                operation = context.get("operation")
+                # Legacy scoped readbacks carry a registered operation and
+                # use private-home wrapping. General shell uses a SHA digest.
+                from remote_transport import DURABLE_READBACK_OPERATIONS
+                readback = (data.get("job_kind") in ("inventory", "scoped_readback")
+                            or (isinstance(operation, str) and operation in DURABLE_READBACK_OPERATIONS))
+                active.append({"job_id": directory.name, "kind": "readback" if readback else "shell"})
+            elif state == "UNKNOWN":
+                unresolved += 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if (directory / "worker.pid").exists() or (directory / "input.json").exists():
+                unresolved += 1
+    return active, unresolved
+
+
+@contextmanager
+def _admission_lock():
+    fd = os.open(jobs.ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _reserve_dispatch(directory, record, name, node, attempt, kind):
+    # Share the *existing* admission lock with standalone durable jobs.
+    # Publish the claim before releasing it; the subsequent normal admission
+    # validates its own batch and remains the sole worker creation path.
+    with _admission_lock():
+        active, unresolved = _external_activity()
+        if any(kind == "shell" or item["kind"] == "shell" for item in active):
+            return False, len(active), unresolved
+        node["attempts"].append(attempt)
+        node.update(state="dispatching", reason=None)
+        record["revision"] += 1
+        _save(directory, record)
+        return True, len(active), unresolved
+
+
 def _active_claims():
     """Conservative conflicts across this coordinator only, not external jobs."""
     active = []
@@ -352,6 +466,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
             slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
         dispatched = []
         deferred = {}
+        external_active, external_unresolved = _external_activity()
+        slots = max(0, slots - len(external_active))
         if slots <= 0:
             deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
@@ -376,10 +492,11 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
                        "state": "dispatching"}
-            node["attempts"].append(attempt)
-            node.update(state="dispatching", reason=None)
-            record["revision"] += 1
-            _save(directory, record)  # persist intent BEFORE crossing boundary
+            reserved, observed_active, observed_unresolved = _reserve_dispatch(
+                directory, record, name, node, attempt, kind)
+            if not reserved:
+                deferred[name] = "external_durable_execution_conflict"
+                continue
             try:
                 submit = submit_shell if kind == "shell" else submit_readback
                 await submit(attempt["batch_id"], [args])
@@ -415,7 +532,10 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False):
                 record["autorun"] = next_control
                 record["revision"] += 1
                 _save(directory, record)
-        return {**_view(record), "dispatch": {"submitted_intents": dispatched, "deferred": deferred, **capacity}}
+        return {**_view(record), "dispatch": {"submitted_intents": dispatched, "deferred": deferred,
+                                                    "external_active_observed": len(external_active),
+                                                    "external_unresolved_observed": external_unresolved,
+                                                    "remote_process_tree_verified": False, **capacity}}
 
 
 def set_autorun(plan_id, enabled):
@@ -468,3 +588,30 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
         await asyncio.sleep(poll_seconds)
+
+
+def recheck(plan_id, task_id):
+    """Reopen only the independent verifier of an already completed write."""
+    directory = _directory(plan_id)
+    with _lock():
+        record = _load(directory)
+        if task_id not in record["nodes"]:
+            raise ValueError("unknown_workflow_task")
+        node = record["nodes"][task_id]
+        task = next(task for task in record["intent"]["tasks"] if task["id"] == task_id)
+        if (task["kind"] != "shell" or node["phase"] != "verify"
+                or node["state"] not in ("verification_failed", "failed", "rejected")):
+            raise ValueError("workflow_verifier_not_recheckable")
+        executed = [a for a in node["attempts"] if a["phase"] == "execute"]
+        if (len(executed) != 1 or executed[0].get("state") != "completed"
+                or executed[0].get("execution_evidence", {}).get("receipt_state") != "AVAILABLE"
+                or executed[0].get("execution_evidence", {}).get("execution_state") != "COMPLETED"):
+            raise ValueError("workflow_write_receipt_unconfirmed")
+        node.update(state="pending", reason="explicit_verifier_recheck")
+        for dependent in record["nodes"].values():
+            if dependent["state"] == "blocked_dependency":
+                dependent.update(state="pending", reason="dependency_recheck")
+        record["autorun"] = {"enabled": False, "state": "paused"}
+        record["revision"] += 1
+        _save(directory, record)
+        return _view(record)

@@ -632,6 +632,23 @@ def set_adaptive_workflow_autorun(plan_id: str, enabled: bool) -> dict:
 
 
 @server.tool()
+def recheck_adaptive_workflow_verifier(plan_id: str, task_id: str) -> dict:
+    """Reopen a failed independent verifier of a completed shell step.
+
+    Preserve the original write receipt and all prior attempts. Do not
+    repeat the shell command, accept a changed predicate, or automatically
+    enable dispatch. Uncertain writes and active verifiers are not eligible.
+    """
+    from adaptive_workflow import recheck
+    try:
+        return recheck(plan_id, task_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
 def list_ssh_keys() -> dict:
     """List mounted SSH key choices without exposing secret contents."""
     return {"choices": list(available_keys()), "key_material_included": False}

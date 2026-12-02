@@ -395,6 +395,17 @@ def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, bat
 
 
 def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
+    # No extra worker or authorization path. Coordinate only where a
+    # workflow has an active claim; untouched legacy submissions use the
+    # same existing admission contract.
+    if (ROOT / "_workflows").is_dir():
+        from adaptive_workflow import admission_conflict
+        digest = None
+        if batch_id is not None:
+            manifest = json.loads((_batch_path(batch_id) / "manifest.json").read_text())
+            digest = manifest.get("request_sha256")
+        if admission_conflict(batch_id, inventory is not None or private_home, digest):
+            return {"state": "rejected", "error": "workflow_execution_conflict"}
     _prune()
     reservation = None
     if inventory is not None and expected_payload_bytes is not None:
@@ -438,6 +449,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             metadata["expected_payload_bytes"] = expected_payload_bytes
         if memory_reservation_bytes is not None:
             metadata["memory_reservation_bytes"] = memory_reservation_bytes
+    if private_home and inventory is None:
+        metadata["job_kind"] = "scoped_readback"
     if capture_prefix:
         metadata["job_kind"] = "direct_shell"
         metadata["timeout_seconds"] = timeout
