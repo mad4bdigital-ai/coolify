@@ -94,6 +94,52 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual([x["job_id"] for x in results[0]["items"]],
                          [x["job_id"] for x in results[1]["items"]])
 
+    def test_manifest_is_not_visible_until_complete(self):
+        original = shell_jobs._write
+        directory = shell_jobs._batch_path(self.batch_id)
+
+        def observe(path, data):
+            if path.name == "manifest.json":
+                self.assertFalse(directory.exists())
+                self.assertIsNone(shell_jobs.replay_batch(self.batch_id, self.jobs))
+                with self.assertRaisesRegex(shell_jobs.BatchError, "batch_not_found"):
+                    shell_jobs.batch_status(self.batch_id)
+            return original(path, data)
+
+        with patch.object(shell_jobs, "_write", side_effect=observe), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(report["submission_counts"]["submitted"], 2)
+        self.assertTrue((directory / "manifest.json").is_file())
+
+    def test_manifest_publication_failure_leaves_no_claim_or_dispatch(self):
+        directory = shell_jobs._batch_path(self.batch_id)
+        with patch.object(shell_jobs, "_write", side_effect=OSError("fixture")), patch.object(
+                shell_jobs.subprocess, "Popen") as spawn:
+            with self.assertRaises(OSError):
+                shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertFalse(directory.exists())
+        spawn.assert_not_called()
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(spawn.call_count, 2)
+
+    def test_legacy_incomplete_or_corrupt_manifest_never_redispatches(self):
+        directory = shell_jobs._batch_path(self.batch_id)
+        directory.mkdir(parents=True)
+        for content, code in [(None, "batch_manifest_missing"), ("{", "invalid_batch_manifest"),
+                              ("[]", "invalid_batch_manifest")]:
+            if content is not None:
+                (directory / "manifest.json").write_text(content)
+            with patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                for operation in (lambda: shell_jobs.start_batch(self.batch_id, self.jobs),
+                                  lambda: shell_jobs.replay_batch(self.batch_id, self.jobs),
+                                  lambda: shell_jobs.batch_status(self.batch_id),
+                                  lambda: shell_jobs.cancel_batch(self.batch_id)):
+                    with self.assertRaisesRegex(shell_jobs.BatchError, code):
+                        operation()
+                spawn.assert_not_called()
+
     def test_first_batch_creates_private_job_root(self):
         root = shell_jobs.ROOT / "new-store"
         with patch.object(shell_jobs, "ROOT", root), patch.object(

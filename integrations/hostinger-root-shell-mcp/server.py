@@ -308,7 +308,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
     Batch members are independent and may execute concurrently, not in order.
     """
     import math
-    from shell_jobs import replay_batch, start_batch, readback_duration_history
+    from shell_jobs import BatchError, replay_batch, start_batch, readback_duration_history
     from remote_transport import validate_readback_timeout
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
@@ -369,10 +369,12 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
             contexts.append(context)
         return await asyncio.to_thread(start_batch, batch_id, prepared, request_identity=identity,
                                        page_limit=page_size, timing_contexts=contexts)
-    except ValueError as exc:
-        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
+    except BatchError as exc:
+        return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+    except ValueError:
+        return {"error": "batch_preparation_invalid", "batch_id": batch_id, "automatic_retry": False}
     except OSError:
-        return {"error": "job_storage_unavailable"}
+        return {"error": "job_storage_unavailable", "batch_id": batch_id, "automatic_retry": False}
 
 
 @server.tool()
@@ -421,7 +423,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
-    from shell_jobs import replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
+    from shell_jobs import BatchError, replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
     from remote_transport import (readback_operation_spec, readback_timeout_policy,
                                   resolve_readback_timeout, validate_readback_timeout,
                                   prepare_durable_readback, validate_inventory_operation)
@@ -508,10 +510,12 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                     for item, job in zip(operations, jobs)]
         return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity,
                                        page_limit=page_size, timing_contexts=contexts)
-    except ValueError as exc:
-        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
+    except BatchError as exc:
+        return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+    except ValueError:
+        return {"error": "batch_preparation_invalid", "batch_id": batch_id, "automatic_retry": False}
     except OSError:
-        return {"error": "job_storage_unavailable"}
+        return {"error": "job_storage_unavailable", "batch_id": batch_id, "automatic_retry": False}
 
 
 @server.tool()
@@ -539,29 +543,29 @@ def get_readback_operation_catalog() -> dict:
 @server.tool()
 def get_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> dict:
     """Return a durable batch's member identifiers and execution evidence, without logs."""
-    from shell_jobs import batch_status
+    from shell_jobs import BatchError, batch_status
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1000:
         return {"error": "invalid_batch_page"}
     try:
         return batch_status(batch_id, offset=offset, limit=limit)
-    except (FileNotFoundError, ValueError):
-        return {"error": "batch_not_found_or_invalid"}
-    except OSError:
-        return {"error": "job_storage_unavailable"}
+    except BatchError as exc:
+        return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+    except (OSError, ValueError):
+        return {"error": "job_storage_unavailable", "batch_id": batch_id, "automatic_retry": False}
 
 
 @server.tool()
 async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> dict:
     """Request cancellation of a durable batch through existing job cancellation."""
-    from shell_jobs import cancel_batch
+    from shell_jobs import BatchError, cancel_batch
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1000:
         return {"error": "invalid_batch_page"}
     try:
         return await asyncio.to_thread(cancel_batch, batch_id, offset=offset, limit=limit)
-    except (FileNotFoundError, ValueError):
-        return {"error": "batch_not_found_or_invalid"}
-    except OSError:
-        return {"error": "job_storage_unavailable"}
+    except BatchError as exc:
+        return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+    except (OSError, ValueError):
+        return {"error": "job_storage_unavailable", "batch_id": batch_id, "automatic_retry": False}
 
 
 @server.tool()

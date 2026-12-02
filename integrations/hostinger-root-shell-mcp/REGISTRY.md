@@ -355,7 +355,7 @@ New batch members carry their batch identifier in the existing job metadata. Bef
 
 ### MCP batch lifecycle
 
-`get_job_batch(batch_id)` returns the persisted member IDs, admissions and execution summary without logs. `cancel_job_batch(batch_id)` delegates to the existing batch cancellation function off the async event loop. Both use the existing authenticated Registry MCP boundary and return stable errors for unavailable storage or unknown/invalid batches. This does not add a command submission interface.
+`get_job_batch(batch_id)` returns the persisted member IDs, admissions and execution summary without logs. `cancel_job_batch(batch_id)` delegates to the existing batch cancellation function off the async event loop. Both use the existing authenticated Registry MCP boundary. Batch IDs remain exactly 32 lowercase hexadecimal characters. Lifecycle errors distinguish invalid_batch_id, batch_not_found, batch_manifest_missing (an incomplete legacy claim), invalid_batch_manifest (corrupt evidence), batch_id_conflict, batch_preparation_invalid and job_storage_unavailable. Error responses do not include private paths or command contents. New manifests are staged privately and published as complete directories atomically before any worker admission. Existing incomplete/corrupt claims are never automatically recreated or replayed. This does not add a command submission interface.
 
 
 ### Scoped MCP bulk submission

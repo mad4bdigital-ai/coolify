@@ -1270,11 +1270,59 @@ def recover_active_jobs():
 
 
 
+class BatchError(ValueError):
+    """Stable, non-sensitive batch lifecycle error code."""
+
+
 def _batch_path(batch_id):
-    # Reuse the strict opaque identifier validation; keep batch records out
-    # of the existing worker recovery and job history scans.
-    _path(batch_id)
+    # Preserve the published opaque-ID contract, independently of job IDs.
+    if (not isinstance(batch_id, str) or len(batch_id) != 32
+            or any(c not in "0123456789abcdef" for c in batch_id)):
+        raise BatchError("invalid_batch_id")
     return ROOT / "_batches" / batch_id
+
+
+def _load_batch_manifest(batch_id):
+    directory = _batch_path(batch_id)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+    except FileNotFoundError:
+        if directory.exists():
+            raise BatchError("batch_manifest_missing") from None
+        raise BatchError("batch_not_found") from None
+    except (ValueError, UnicodeError):
+        raise BatchError("invalid_batch_manifest") from None
+    if (not isinstance(manifest, dict)
+            or manifest.get("contract") != "registry.durable-job-batch.v1"
+            or manifest.get("batch_id") != batch_id
+            or not isinstance(manifest.get("job_ids"), list)
+            or not manifest["job_ids"]
+            or not all(isinstance(value, str) for value in manifest["job_ids"])
+            or len(set(manifest["job_ids"])) != len(manifest["job_ids"])
+            or not isinstance(manifest.get("request_sha256"), str)
+            or len(manifest["request_sha256"]) != 64
+            or any(c not in "0123456789abcdef" for c in manifest["request_sha256"])):
+        raise BatchError("invalid_batch_manifest")
+    try:
+        for job_id in manifest["job_ids"]:
+            _path(job_id)
+    except ValueError:
+        raise BatchError("invalid_batch_manifest") from None
+    return manifest
+
+
+def _publish_batch_manifest(directory, manifest):
+    # Stage on the same filesystem, then atomically publish the complete
+    # directory. Caller holds the parent directory lock.
+    with tempfile.TemporaryDirectory(prefix=".pending-", dir=directory.parent) as name:
+        staged = Path(name)
+        _write(staged / "manifest.json", manifest)
+        fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(staged, directory)
 
 
 def _archive_batch_completion(batch_id, job_id):
@@ -1329,12 +1377,14 @@ def _batch_request_digest(request):
 
 def replay_batch(batch_id, request_identity, *, page_limit=None):
     """Return an existing batch for the same request without dispatch or preflight."""
-    directory = _batch_path(batch_id)
-    if not directory.exists():
-        return None
-    manifest = json.loads((directory / "manifest.json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("request_sha256") != _batch_request_digest(request_identity):
-        raise ValueError("batch_id_conflict")
+    try:
+        manifest = _load_batch_manifest(batch_id)
+    except BatchError as exc:
+        if str(exc) == "batch_not_found":
+            return None
+        raise
+    if manifest["request_sha256"] != _batch_request_digest(request_identity):
+        raise BatchError("batch_id_conflict")
     return batch_status(batch_id, limit=page_limit)
 
 
@@ -1431,25 +1481,18 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
     fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            directory.mkdir(mode=0o700)
-        except FileExistsError:
-            manifest = json.loads((directory / "manifest.json").read_text())
-            if manifest.get("request_sha256") != digest:
-                raise ValueError("batch_id_conflict")
+        if directory.exists():
+            manifest = _load_batch_manifest(batch_id)
+            if manifest["request_sha256"] != digest:
+                raise BatchError("batch_id_conflict")
             return batch_status(batch_id, limit=page_limit)
         identifiers = [uuid.uuid4().hex for _ in jobs]
-        _write(directory / "manifest.json", {
+        _publish_batch_manifest(directory, {
             "contract": "registry.durable-job-batch.v1",
             "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
         os.fsync(fd)
-        manifest_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(manifest_fd)
-        finally:
-            os.close(manifest_fd)
     finally:
         os.close(fd)
     for index, (job_id, job) in enumerate(zip(identifiers, jobs)):
@@ -1488,15 +1531,7 @@ def batch_status(batch_id, *, offset=0, limit=None):
     """Read a member page and full-batch summary; never replay."""
     _validate_batch_page(offset, limit)
     directory = _batch_path(batch_id)
-    manifest = json.loads((directory / "manifest.json").read_text())
-    if (not isinstance(manifest, dict)
-            or manifest.get("contract") != "registry.durable-job-batch.v1"
-            or manifest.get("batch_id") != batch_id
-            or not isinstance(manifest.get("job_ids"), list)
-            or not manifest["job_ids"]
-            or not all(isinstance(value, str) for value in manifest["job_ids"])
-            or len(set(manifest["job_ids"])) != len(manifest["job_ids"])):
-        raise ValueError("invalid_batch_manifest")
+    manifest = _load_batch_manifest(batch_id)
     counts = {"submitted": 0, "rejected": 0, "unknown": 0}
     items = []
 
@@ -1539,6 +1574,7 @@ def cancel_batch(batch_id, *, offset=0, limit=None):
     """Stop further admissions and delegate cancellation of active members."""
     _validate_batch_page(offset, limit)
     directory = _batch_path(batch_id)
+    _load_batch_manifest(batch_id)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
