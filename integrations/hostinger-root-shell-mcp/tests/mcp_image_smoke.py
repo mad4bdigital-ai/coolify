@@ -33,7 +33,8 @@ async def smoke():
                 tools = {tool.name: tool for tool in listed.tools}
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
-                            "get_shell_job", "start_shell_batch"}
+                            "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
+                            "get_adaptive_workflow", "advance_adaptive_workflow"}
                 assert required <= tools.keys(), required - tools.keys()
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}
@@ -74,6 +75,18 @@ async def smoke():
                 shell_cancel = response(await session.call_tool("cancel_job_batch", {"batch_id": shell_id}))
                 assert shell_cancel["cancellation_requested"] and shell_cancel["cancellation_attempt_count"] == 0
                 assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))
+                plan_id = uuid.uuid4().hex
+                tasks = [{"id": "probe", "kind": "readback", "args": {
+                    "target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version",
+                    "timeout_seconds": 0}}]
+                plan = response(await session.call_tool("create_adaptive_workflow",
+                    {"plan_id": plan_id, "tasks": tasks}))
+                assert plan["counts"] == {"pending": 1}, plan
+                observed = response(await session.call_tool("get_adaptive_workflow", {"plan_id": plan_id}))
+                assert observed["revision"] == 0
+                advanced = response(await session.call_tool("advance_adaptive_workflow", {"plan_id": plan_id}))
+                assert advanced["nodes"]["probe"]["state"] == "rejected", advanced
+                print("adaptive_workflow_mcp: persisted=true existing_admission_reused=true remote_calls=0")
                 print(f"mcp_image_smoke: registered_tools={len(tools)} native_operations={len(operations)} rejected=4 remote_calls=0")
 
 

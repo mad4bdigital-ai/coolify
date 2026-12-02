@@ -1,0 +1,391 @@
+"""Cooperative, durable DAG coordination over the existing Registry jobs.
+
+No new execution worker or authorization path. A client advances bounded
+waves; interruption never causes redispatch of an uncertain intent.
+"""
+import asyncio
+import fcntl
+import hashlib
+import json
+import os
+import re
+from collections import Counter
+from contextlib import contextmanager
+
+import shell_jobs as jobs
+
+
+CONTRACT = "registry.adaptive-workflow.v1"
+SUCCESS = {"completed", "verified"}
+ACTIVE = {"dispatching", "running", "unknown"}
+TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
+RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory"}
+
+
+def _directory(plan_id):
+    jobs._path(plan_id)
+    return jobs.ROOT / "_workflows" / plan_id
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@contextmanager
+def _lock():
+    base = jobs.ROOT / "_workflows"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Do not block an asyncio event loop behind an in-flight admission.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("workflow_coordinator_busy") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _save(directory, record):
+    jobs._write(directory / "checkpoint.json", record)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _load(directory):
+    record = json.loads((directory / "checkpoint.json").read_text())
+    if (record.get("contract") != CONTRACT or record.get("plan_id") != directory.name
+            or record.get("intent_sha256") != _digest(record["intent"])):
+        raise ValueError("workflow_checkpoint_invalid")
+    return record
+
+
+def _readback_args(args, catalog):
+    if not isinstance(args, dict) or not {"target_id", "scope_id", "operation"} <= args.keys():
+        raise ValueError("invalid_readback_args")
+    for key in ("target_id", "scope_id", "operation"):
+        if type(args[key]) is not str or not args[key]:
+            raise ValueError("invalid_readback_args")
+    spec = catalog.get(args["operation"])
+    if spec is None:
+        raise ValueError("operation_not_registered")
+    allowed = {"target_id", "scope_id", "operation", "timeout_seconds", *spec.get("parameters", [])}
+    if spec.get("family") == "inventory":
+        allowed.add("expected_payload_bytes")
+    if set(args) - allowed or any(type(v) not in (str, int) for v in args.values()):
+        raise ValueError("invalid_readback_args")
+    return args
+
+
+def _validate(tasks, max_parallel, readback_retries, catalog):
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("empty_workflow")
+    if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
+        raise ValueError("invalid_max_parallel")
+    if type(readback_retries) is not int or readback_retries < 0:
+        raise ValueError("invalid_readback_retries")
+    index = {}
+    for task in tasks:
+        if not isinstance(task, dict) or set(task) - {"id", "kind", "args", "depends_on", "verification", "expected_stdout_sha256"}:
+            raise ValueError("invalid_task")
+        name = task.get("id")
+        if type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) or name in index:
+            raise ValueError("invalid_or_duplicate_task_id")
+        deps = task.get("depends_on", [])
+        if not isinstance(deps, list) or any(type(v) is not str for v in deps) or len(set(deps)) != len(deps):
+            raise ValueError("invalid_dependencies")
+        args = task.get("args")
+        kind = task.get("kind")
+        if kind == "shell":
+            if (not isinstance(args, dict) or set(args) - {"command", "key_name", "timeout_seconds"}
+                    or type(args.get("command")) is not str or not args["command"].strip()
+                    or "\x00" in args["command"] or type(args.get("key_name")) is not str
+                    or not args["key_name"] or any(type(v) not in (str, int) for v in args.values())):
+                raise ValueError("invalid_shell_args")
+            # A process exit is not an acceptance condition for opaque writes.
+            verification = task.get("verification")
+            if not isinstance(verification, dict) or set(verification) != {"args", "expected_stdout_sha256"}:
+                raise ValueError("shell_requires_independent_readback")
+            _readback_args(verification["args"], catalog)
+            expected = verification["expected_stdout_sha256"]
+            if "expected_stdout_sha256" in task:
+                raise ValueError("invalid_shell_acceptance")
+        elif kind == "readback":
+            _readback_args(args, catalog)
+            if "verification" in task:
+                raise ValueError("invalid_readback_acceptance")
+            expected = task.get("expected_stdout_sha256")
+        else:
+            raise ValueError("unsupported_task_kind")
+        if (kind == "shell" or expected is not None):
+            if type(expected) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise ValueError("invalid_acceptance_digest")
+            request = verification["args"] if kind == "shell" else args
+            if catalog[request["operation"]].get("family") == "inventory":
+                raise ValueError("inventory_stdout_acceptance_unsupported")
+        index[name] = task
+    # Kahn's algorithm: validate the whole graph without recursion or fixed depth.
+    remaining = {name: set(task.get("depends_on", [])) for name, task in index.items()}
+    if any(set(deps) - index.keys() for deps in remaining.values()):
+        raise ValueError("unknown_dependency")
+    reverse = {name: [] for name in index}
+    for name, deps in remaining.items():
+        for dep in deps:
+            reverse[dep].append(name)
+    ready = [name for name, deps in remaining.items() if not deps]
+    count = 0
+    while ready:
+        name = ready.pop()
+        count += 1
+        for child in reverse[name]:
+            remaining[child].remove(name)
+            if not remaining[child]:
+                ready.append(child)
+    if count != len(index):
+        raise ValueError("dependency_cycle")
+
+
+def create(plan_id, tasks, max_parallel, readback_retries, catalog):
+    directory = _directory(plan_id)
+    intent = {"tasks": tasks, "max_parallel": max_parallel, "readback_retries": readback_retries}
+    digest = _digest(intent)
+    with _lock():
+        if (directory / "checkpoint.json").exists():
+            record = _load(directory)
+            if record["intent_sha256"] != digest:
+                raise ValueError("workflow_id_conflict")
+            return _view(record)
+        _validate(tasks, max_parallel, readback_retries, catalog)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        record = {"contract": CONTRACT, "plan_id": plan_id, "intent": intent,
+                  "intent_sha256": digest, "revision": 0,
+                  "nodes": {task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
+                            for task in tasks}}
+        _save(directory, record)
+        fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return _view(record)
+
+
+def _view(record):
+    nodes = record["nodes"]
+    counts = dict(Counter(node["state"] for node in nodes.values()))
+    states = set(counts)
+    closure = ("CLOSED" if states <= SUCCESS else
+               "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
+    return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
+            "closure": closure, "counts": counts, "nodes": nodes,
+            "application_effect_verified": False,
+            "all_declared_acceptance_conditions_met": closure == "CLOSED",
+            "automatic_mutation_retry": False,
+            "coordination_scope": "workflows_on_this_registry_volume"}
+
+
+def inspect(plan_id):
+    return _view(_load(_directory(plan_id)))
+
+
+def _capacity(max_parallel):
+    data = jobs.resource_status(include_compute=True)
+    compute = data.get("compute", {})
+    cpu = compute.get("effective_cpu_count") or 1
+    load = compute.get("host_load_1m")
+    # Local observations, not remote host capacity. Leave one slot for
+    # forward progress under load, subject to the existing admission checks.
+    target = max(1, int(cpu - max(0, load or 0)))
+    if max_parallel is not None:
+        target = min(target, max_parallel)
+    reserve = data.get("new_job_reservation_bytes") or 1
+    free_slots = max(0, 1 + (data["free_bytes"] - data["required_free_bytes"]) // reserve)
+    if not data["capacity_available"] or compute.get("memory_capacity_available") is False:
+        free_slots = 0
+    return min(target, free_slots), {"local_concurrency_target": target, "disk_dispatch_slots": free_slots,
+                                    "remote_capacity_verified": False}
+
+
+def _operation(task, phase):
+    if phase == "verify":
+        return "readback", task["verification"]["args"]
+    return task["kind"], task["args"]
+
+
+def _batch_identity(kind, args):
+    if kind == "shell":
+        return {"contract": "registry.root-shell-batch.v1", "jobs": [args],
+                "default_key_name": "", "default_timeout_seconds": None}
+    return {"contract": "registry.scoped-readback-batch.v1", "operations": [args]}
+
+
+def _observe(attempt, task, phase):
+    kind, args = _operation(task, phase)
+    try:
+        report = jobs.replay_batch(attempt["batch_id"], _batch_identity(kind, args), page_limit=1)
+        if report is None:
+            return "unknown", "dispatch_receipt_missing"
+        item = report["items"][0]
+        attempt["job_id"] = item["job_id"]
+        evidence = item.get("execution_evidence")
+        attempt["execution_evidence"] = evidence
+        admission = item["admission"]
+        if admission["state"] == "rejected":
+            return "rejected", admission.get("error", "admission_rejected")
+        if not evidence:
+            return "unknown", "execution_evidence_missing"
+        state = evidence.get("execution_state")
+        receipt = evidence.get("receipt_state")
+        if state in ("ACCEPTED", "RUNNING_REPORTED") and receipt == "PENDING":
+            return "running", None
+        if state == "FAILED_REPORTED" and receipt == "AVAILABLE":
+            return "failed", "process_failure_reported"
+        if state != "COMPLETED" or receipt != "AVAILABLE":
+            return "unknown", "execution_outcome_unconfirmed"
+        # Readback comparison is against exact retained bytes, not decoded
+        # output. A full-sized tail may have discarded earlier bytes.
+        expected = (task["verification"]["expected_stdout_sha256"] if phase == "verify"
+                    else task.get("expected_stdout_sha256"))
+        if expected is not None:
+            directory = jobs._path(item["job_id"])
+            with (directory / "stdout.log").open("rb") as handle:
+                raw = handle.read(jobs.MAX_LOG_BYTES)
+            if len(raw) >= jobs.MAX_LOG_BYTES or not evidence.get("local_streams_drained"):
+                return "unknown", "complete_stdout_not_proven"
+            actual = hashlib.sha256(raw).hexdigest()
+            attempt["acceptance"] = {"expected_sha256": expected, "observed_sha256": actual,
+                                     "matched": actual == expected}
+            return ("verified", None) if actual == expected else ("verification_failed", "readback_mismatch")
+        return "completed", None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return "unknown", "receipt_readback_unavailable"
+
+
+def _refresh(record):
+    changed = False
+    tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+    for name, node in record["nodes"].items():
+        if node["state"] not in ACTIVE:
+            continue
+        attempt = node["attempts"][-1]
+        state, reason = _observe(attempt, tasks[name], node["phase"])
+        attempt.update(state=state, reason=reason)
+        node.update(state=state, reason=reason)
+        changed = True
+        kind, _ = _operation(tasks[name], node["phase"])
+        if state == "completed" and kind == "shell":
+            node.update(state="pending", phase="verify", reason=None)
+        elif state == "failed" and kind == "readback":
+            # Readbacks are registered, non-mutating operations; retry only
+            # a confirmed process failure, never an unknown mutation.
+            same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
+            if len(same_phase) <= record["intent"]["readback_retries"]:
+                node.update(state="pending", reason="eligible_readback_retry")
+    for name, node in record["nodes"].items():
+        if node["state"] == "pending" and any(record["nodes"][dep]["state"] in TERMINAL - SUCCESS
+                                                for dep in tasks[name].get("depends_on", [])):
+            node.update(state="blocked_dependency", reason="dependency_not_accepted")
+            changed = True
+    return changed
+
+
+def _active_claims():
+    """Conservative conflicts across this coordinator only, not external jobs."""
+    active = []
+    for directory in (jobs.ROOT / "_workflows").iterdir():
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        record = _load(directory)  # corruption must not silently drop claims
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        for name, node in record["nodes"].items():
+            task = tasks[name]
+            if node["state"] in ACTIVE:
+                kind, _ = _operation(task, node["phase"])
+                active.append((record["plan_id"], name, kind, node["state"]))
+            # Keep the opaque write claim through its independent readback.
+            if task["kind"] == "shell" and node["phase"] == "verify" and node["state"] not in SUCCESS:
+                active.append((record["plan_id"], name, "shell_claim", node["state"]))
+            if task["kind"] == "shell" and node["phase"] == "execute" and node["state"] == "failed":
+                active.append((record["plan_id"], name, "shell_claim", node["state"]))
+    return active
+
+
+async def advance(plan_id, submit_shell, submit_readback):
+    directory = _directory(plan_id)
+    with _lock():
+        record = _load(directory)
+        # Refresh all existing plans to release settled claims without
+        # dispatching work belonging to another plan.
+        for other in directory.parent.iterdir():
+            if not other.is_dir() or other.is_symlink():
+                continue
+            try:
+                jobs._path(other.name)
+            except ValueError:
+                continue
+            current = record if other == directory else _load(other)
+            if _refresh(current):
+                current["revision"] += 1
+                _save(other, current)
+        budget, capacity = _capacity(record["intent"]["max_parallel"])
+        claims = _active_claims()
+        active_count = sum(state in ("running", "dispatching") for _, _, kind, state in claims if kind != "shell_claim")
+        slots = max(0, min(budget, capacity["local_concurrency_target"] - active_count))
+        dispatched = []
+        for task in record["intent"]["tasks"]:
+            if slots <= 0:
+                break
+            name = task["id"]
+            node = record["nodes"][name]
+            if node["state"] != "pending":
+                continue
+            if not all(record["nodes"][dep]["state"] in SUCCESS for dep in task.get("depends_on", [])):
+                continue
+            kind, args = _operation(task, node["phase"])
+            other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
+            # Arbitrary root commands have unknown write sets. Do not infer
+            # disjoint resources from a caller-provided label or key alias.
+            if kind == "shell" and other_claims:
+                continue
+            if kind == "readback" and any(c[2] in ("shell", "shell_claim") for c in other_claims):
+                continue
+            attempt = {"phase": node["phase"], "batch_id": _digest(
+                [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
+                       "state": "dispatching"}
+            node["attempts"].append(attempt)
+            node.update(state="dispatching", reason=None)
+            record["revision"] += 1
+            _save(directory, record)  # persist intent BEFORE crossing boundary
+            try:
+                submit = submit_shell if kind == "shell" else submit_readback
+                await submit(attempt["batch_id"], [args])
+            except Exception:
+                # Lost submission response is not a failed command.
+                pass
+            state, reason = _observe(attempt, task, node["phase"])
+            attempt.update(state=state, reason=reason)
+            node.update(state=state, reason=reason)
+            if state == "completed" and kind == "shell":
+                node.update(state="pending", phase="verify", reason=None)
+            elif state == "failed" and kind == "readback":
+                same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
+                if len(same_phase) <= record["intent"]["readback_retries"]:
+                    node.update(state="pending", reason="eligible_readback_retry")
+            elif state == "rejected" and reason in RESOURCE_REJECTIONS:
+                # Explicit pre-dispatch rejection establishes no worker
+                # admission; wait for a fresh resource observation next tick.
+                node.update(state="pending", reason="resource_deferred")
+            record["revision"] += 1
+            _save(directory, record)
+            dispatched.append(name)
+            slots -= 1
+            claims = _active_claims()
+        return {**_view(record), "dispatch": {"submitted_intents": dispatched, **capacity}}

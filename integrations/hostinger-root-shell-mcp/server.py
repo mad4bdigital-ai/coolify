@@ -564,6 +564,56 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
         return {"error": "job_storage_unavailable"}
 
 
+
+@server.tool()
+def create_adaptive_workflow(plan_id: str, tasks: list[dict], max_parallel: int | None = None,
+                             readback_retries: int = 1) -> dict:
+    """Persist an immutable DAG of registered readbacks and authorized root shell steps.
+
+    Each task has id, kind ('readback' or 'shell'), args, optional depends_on.
+    A shell task requires verification: {args: registered readback arguments,
+    expected_stdout_sha256: exact expected digest}. Readback tasks may specify
+    expected_stdout_sha256. Use a stable 32-hex plan_id. Creation never executes.
+    Use advance_adaptive_workflow to observe and dispatch ready work.
+    """
+    from adaptive_workflow import create
+    from remote_transport import list_readback_operations
+    try:
+        catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        return create(plan_id, tasks, max_parallel, readback_retries, catalog)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_or_catalog_unavailable"}
+
+
+@server.tool()
+def get_adaptive_workflow(plan_id: str) -> dict:
+    """Read a saved workflow checkpoint and receipts; no dispatch or secret arguments."""
+    from adaptive_workflow import inspect
+    try:
+        return inspect(plan_id)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"error": "workflow_not_found_or_invalid"}
+
+
+@server.tool()
+async def advance_adaptive_workflow(plan_id: str) -> dict:
+    """Observe existing receipts and dispatch a resource-aware wave of ready DAG nodes.
+
+    Use the same plan_id across reconnects. No automatic mutation retry;
+    uncertain submissions retain their original batch IDs. Call again for
+    subsequent waves, or stop at CLOSED/ATTENTION_REQUIRED. No background scheduler.
+    """
+    from adaptive_workflow import advance
+    try:
+        return await advance(plan_id, start_shell_batch, start_readback_batch)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
 @server.tool()
 def list_ssh_keys() -> dict:
     """List mounted SSH key choices without exposing secret contents."""
