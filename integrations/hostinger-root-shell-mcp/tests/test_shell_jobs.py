@@ -368,6 +368,8 @@ class DurableJobTests(unittest.TestCase):
                 result = shell_jobs.cancel(job.name)
             self.assertEqual(result["state"], "cancelled")
             self.assertFalse(result["local_worker_exit_verified"])
+            self.assertFalse(result["remote_process_tree_verified"])
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
             kill.assert_not_called()
 
     def test_cancel_timeout_keeps_outcome_unconfirmed(self):
