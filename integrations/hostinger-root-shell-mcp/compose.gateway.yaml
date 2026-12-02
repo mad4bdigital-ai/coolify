@@ -33,6 +33,7 @@ services:
     volumes:
       - oauth-state:/data
     expose: ["6379"]
+    x-coolify-private-networks: true
     networks: [oauth-private]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

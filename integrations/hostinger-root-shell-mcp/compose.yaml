@@ -114,8 +114,11 @@ services:
     image: redis:7-alpine
     user: redis
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - oauth-state:/data
     expose: ["6379"]
+    x-coolify-private-networks: true
     networks: [oauth-private]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -127,6 +130,11 @@ services:
 
 volumes:
   migration-chunks:
+  # Explicitly reuse the protected state volume; never replace live OAuth data
+  # with a freshly generated project-prefixed volume.
+  oauth-state:
+    external: true
+    name: "${REGISTRY_OAUTH_STATE_VOLUME:?Protected OAuth state volume required}"
 
 networks:
   shell-private:

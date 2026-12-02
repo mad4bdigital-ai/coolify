@@ -1076,6 +1076,38 @@ function removeComposeVolumeFieldsPreservingComments(string $source, array $clea
     return Yaml::dump($cleanedYaml, 10, 2);
 }
 
+/**
+ * Explicit opt-in for a service that must not join Coolify's ingress network.
+ * Only locally declared internal networks are allowed; external network
+ * isolation cannot be established from the Compose declaration alone.
+ */
+function composeExplicitPrivateNetworks(array $service, array $declaredNetworks): ?array
+{
+    if (! array_key_exists('x-coolify-private-networks', $service)) {
+        return null;
+    }
+    if ($service['x-coolify-private-networks'] !== true
+        || isset($service['network_mode']) || ! empty($service['ports'])
+        || ! is_array($service['networks'] ?? null) || $service['networks'] === []) {
+        throw new InvalidArgumentException('Private Compose services require explicit internal networks and no published ports or network_mode.');
+    }
+    $networks = [];
+    foreach ($service['networks'] as $key => $value) {
+        $name = is_int($key) ? $value : $key;
+        $options = is_int($key) ? null : $value;
+        if (! is_string($name) || $name === '' || array_key_exists($name, $networks)
+            || ! is_array($declaredNetworks[$name] ?? null)
+            || ($declaredNetworks[$name]['internal'] ?? false) !== true
+            || ! empty($declaredNetworks[$name]['external'])
+            || ($options !== null && ! is_array($options))) {
+            throw new InvalidArgumentException('Private Compose services may only join explicitly declared internal networks.');
+        }
+        $networks[$name] = $options;
+    }
+
+    return $networks;
+}
+
 function applicationParser(Application $resource, int $pull_request_id = 0, ?int $preview_id = null, ?string $commit = null): Collection
 {
     $resource->resetComposeVolumeWarnings();
@@ -1409,6 +1441,7 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
         }
         $volumes = collect(data_get($service, 'volumes', []));
         $networks = collect(data_get($service, 'networks', []));
+        $privateNetworks = composeExplicitPrivateNetworks($service, data_get($yaml, 'networks', []));
         $use_network_mode = data_get($service, 'network_mode') !== null;
         $depends_on = collect(data_get($service, 'depends_on', []));
         $labels = collect(data_get($service, 'labels', []));
@@ -1634,7 +1667,7 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
                 $depends_on = $newDependsOn;
             }
         }
-        if (! $use_network_mode) {
+        if (! $use_network_mode && $privateNetworks === null) {
             if ($topLevel->get('networks')?->count() > 0) {
                 foreach ($topLevel->get('networks') as $networkName => $network) {
                     if ($networkName === 'default') {
@@ -1681,9 +1714,9 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
             }
         }
 
-        $networks_temp = collect();
+        $networks_temp = collect($privateNetworks ?? []);
 
-        if (! $use_network_mode) {
+        if (! $use_network_mode && $privateNetworks === null) {
             foreach ($networks as $key => $network) {
                 if (gettype($network) === 'string') {
                     // networks:
@@ -1941,6 +1974,9 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
         }
         // Prefer original compose service key; fall back to legacy underscore storage keys.
         $fqdns = getComposeServiceDomainString($domains, (string) $serviceName);
+        if ($privateNetworks !== null && filled($fqdns)) {
+            throw new InvalidArgumentException('Private Compose services cannot have public domains.');
+        }
         // Generate SERVICE_FQDN & SERVICE_URL for dockercompose
         if ($resource->build_pack === 'dockercompose') {
             foreach ($domains as $forServiceName => $domain) {
@@ -2180,6 +2216,7 @@ function applicationParser(Application $resource, int $pull_request_id = 0, ?int
         data_forget($service, 'volumes.*.isDirectory');
         data_forget($service, 'volumes.*.is_directory');
         data_forget($service, 'exclude_from_hc');
+        data_forget($service, 'x-coolify-private-networks');
 
         $volumesParsed = $volumesParsed->map(function ($volume) {
             data_forget($volume, 'content');
