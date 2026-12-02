@@ -291,12 +291,30 @@ def classify_job_outcome(data):
     }
 
 
+JOB_STATES = ("queued", "running", "completed", "failed", "timed_out",
+              "cancelled", "interrupted", "recovery_required")
+
+
+def _merge_job_receipt(directory, data):
+    """Share receipt interpretation between individual and aggregate diagnostics."""
+    try:
+        receipt = json.loads((directory / "result.json").read_text())
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid_receipt")
+        data.update(receipt)
+        return True, []
+    except FileNotFoundError:
+        return False, []
+    except (OSError, ValueError):
+        data["state"] = "recovery_required"
+        return True, ["FINAL_RECEIPT_UNREADABLE"]
+
+
 def diagnose_job_records(directory, data, receipt_present):
     """Report local evidence gaps without launching or changing any job."""
     issues = []
     state = data.get("state")
-    if state not in ("queued", "running", "completed", "failed", "timed_out",
-                     "cancelled", "interrupted", "recovery_required"):
+    if state not in JOB_STATES:
         issues.append("UNKNOWN_JOB_STATE")
     if data.get("job_id", directory.name) != directory.name:
         issues.append("JOB_ID_MISMATCH")
@@ -358,7 +376,6 @@ def local_health_summary():
             except (ValueError, FileNotFoundError):
                 continue
             report["jobs_seen"] += 1
-            record_issues = []
             try:
                 data = json.loads((directory / "status.json").read_text())
                 if not isinstance(data, dict):
@@ -368,24 +385,10 @@ def local_health_summary():
                 issues["STATUS_RECORD_UNREADABLE"] += 1
                 report["jobs_with_evidence_gaps"] += 1
                 continue
-            receipt_present = False
-            try:
-                receipt = json.loads((directory / "result.json").read_text())
-                receipt_present = True
-                if not isinstance(receipt, dict):
-                    raise ValueError("invalid_receipt")
-                data.update(receipt)
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError):
-                receipt_present = True
-                data["state"] = "recovery_required"
-                record_issues.append("FINAL_RECEIPT_UNREADABLE")
+            receipt_present, record_issues = _merge_job_receipt(directory, data)
             data["local_drain"] = _local_drain_evidence(directory)
             state = data.get("state")
-            known = ("queued", "running", "completed", "failed", "timed_out",
-                     "cancelled", "interrupted", "recovery_required")
-            states[state if state in known else "unknown"] += 1
+            states[state if state in JOB_STATES else "unknown"] += 1
             record_issues.extend(diagnose_job_records(directory, data, receipt_present)["issues"])
             if record_issues:
                 report["jobs_with_evidence_gaps"] += 1
@@ -403,16 +406,8 @@ def local_health_summary():
 def status(job_id):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
-    result = directory / "result.json"
-    record_issues = []
-    receipt_present = False
-    try:
-        receipt = json.loads(result.read_text())
-        receipt_present = True
-        if not isinstance(receipt, dict):
-            raise ValueError("invalid_receipt")
-        data.update(receipt)
-    except FileNotFoundError:
+    receipt_present, record_issues = _merge_job_receipt(directory, data)
+    if not receipt_present:
         pidfile = directory / "worker.pid"
         if pidfile.exists():
             try:
@@ -430,10 +425,6 @@ def status(job_id):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
-    except (OSError, ValueError):
-        receipt_present = True
-        data["state"] = "recovery_required"
-        record_issues.append("FINAL_RECEIPT_UNREADABLE")
     for stream in ("stdout", "stderr"):
         path = directory / (stream + ".log")
         try:
