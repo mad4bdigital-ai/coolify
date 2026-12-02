@@ -1335,6 +1335,32 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn("private fixture content", json.dumps(report))
             self.assertEqual({str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
 
+    def test_historical_evidence_page_keeps_legacy_absence_separate_from_success(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char, result in (("a", {"state": "interrupted", "remote_process_gone": True}),
+                                 ("b", {"state": "failed", "exit_code": 255}),
+                                 ("c", {"state": "completed", "exit_code": 0})):
+                directory = Path(tmp) / (char * 32)
+                directory.mkdir()
+                (directory / "status.json").write_text(json.dumps({"state": "running"}))
+                (directory / "result.json").write_text(json.dumps(result))
+                (directory / "stdout.log").write_text("private content")
+            before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                first = shell_jobs.historical_evidence_page(limit=1)
+                second = shell_jobs.historical_evidence_page(after=first["next_after"], limit=1)
+                health = shell_jobs.local_health_summary()
+            remote.assert_not_called()
+            self.assertEqual(first["items"][0]["execution_state"], "UNKNOWN")
+            self.assertEqual(first["items"][0]["tracked_process_observation"], "LEGACY_TRACKED_IDENTITY_ABSENCE_REPORTED")
+            self.assertFalse(first["items"][0]["remote_process_tree_verified"])
+            self.assertEqual(second["items"][0]["job_id"], "b"*32)
+            self.assertIsNone(second["next_after"])
+            self.assertEqual(health["execution_state_counts"]["UNKNOWN"], 2)
+            self.assertEqual(health["execution_state_counts"]["COMPLETED"], 1)
+            self.assertNotIn("private content", json.dumps(first) + json.dumps(second))
+            self.assertEqual(before, {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()})
+
     def test_local_health_does_not_infer_readiness_from_missing_storage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp) / "missing"):
             report = shell_jobs.local_health_summary()

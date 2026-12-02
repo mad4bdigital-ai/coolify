@@ -32,7 +32,7 @@ async def smoke():
                 listed = await session.list_tools()
                 tools = {tool.name: tool for tool in listed.tools}
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
-                            "get_bulk_resource_capacity", "get_registry_deployment_status", "get_readback_operation_catalog",
+                            "get_bulk_resource_capacity", "get_registry_deployment_status", "list_unresolved_execution_evidence", "get_readback_operation_catalog",
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
                             "get_adaptive_workflow", "get_adaptive_workflow_telemetry", "maintain_adaptive_workflow_retention", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
                             "extend_adaptive_workflow",
@@ -104,6 +104,9 @@ async def smoke():
                 operations = {item["operation"] for item in catalog["operations"]}
                 assert {"query_inventory", "listing_inventory", "filter_inventory",
                         "elementor_inventory", "core_version", "site_root"} <= operations
+                evidence = response(await session.call_tool("list_unresolved_execution_evidence", {}))
+                assert evidence["contract"] == "registry.historical-evidence.v1"
+                assert evidence["automatic_retry"] is False
                 observation = response(await session.call_tool("get_registry_deployment_status", {}))
                 assert observation["contract"] == "registry.deployment-observation.v1"
                 assert observation["deployment_authorized"] is False

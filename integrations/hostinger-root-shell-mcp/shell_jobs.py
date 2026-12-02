@@ -1519,7 +1519,7 @@ def local_health_summary():
                 continue
             report["jobs_seen"] += 1
             try:
-                data = json.loads((directory / "status.json").read_text())
+                data = status(directory.name, include_logs=False)
                 if not isinstance(data, dict):
                     raise ValueError("invalid_status")
             except (OSError, ValueError):
@@ -1529,12 +1529,10 @@ def local_health_summary():
                 receipt_states["UNOBSERVED"] += 1
                 report["jobs_with_evidence_gaps"] += 1
                 continue
-            receipt_present, record_issues = _merge_job_receipt(directory, data)
-            data["local_drain"] = _local_drain_evidence(directory)
             state = data.get("state")
             states[state if state in JOB_STATES else "unknown"] += 1
-            record_issues.extend(diagnose_job_records(directory, data, receipt_present)["issues"])
-            evidence = project_execution_evidence(data, receipt_present, record_issues)
+            record_issues = data["diagnostics"]["issues"]
+            evidence = data["execution_evidence"]
             execution_states[evidence["execution_state"]] += 1
             receipt_states[evidence["receipt_state"]] += 1
             if record_issues:
@@ -1553,6 +1551,77 @@ def local_health_summary():
     report["execution_state_counts"] = dict(execution_states)
     report["receipt_state_counts"] = dict(receipt_states)
     return report
+
+
+def historical_evidence_page(after="", limit=100):
+    """Page unresolved evidence using the same projection as individual jobs.
+
+    No log contents, commands, SSH calls, receipt rewrites or replay. The
+    cursor is a job ID, not a durable snapshot across concurrent changes.
+    """
+    if after:
+        _path(after)
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("invalid_evidence_page")
+    rows = []
+    cursor = None
+    if not ROOT.is_dir():
+        return {"contract": "registry.historical-evidence.v1",
+                "state": "UNAVAILABLE", "items": [], "next_after": None,
+                "automatic_retry": False, "mutation_performed": False}
+    for directory in sorted(ROOT.iterdir(), key=lambda p: p.name):
+        try:
+            if directory.name <= after or directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+        except (OSError, ValueError):
+            continue
+        try:
+            data = status(directory.name, include_logs=False)
+            evidence = data["execution_evidence"]
+            issues = data["diagnostics"]["issues"]
+        except FileNotFoundError:
+            if not directory.exists():
+                continue
+            data, evidence, issues = {}, {}, ["STATUS_RECORD_UNREADABLE"]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            data, evidence, issues = {}, {}, ["STATUS_RECORD_UNREADABLE"]
+        execution = evidence.get("execution_state", "UNKNOWN")
+        if execution != "UNKNOWN" and not issues:
+            continue
+        if len(rows) >= limit:
+            cursor = rows[-1]["job_id"]
+            break
+        observation = data.get("latest_remote_cancel_observation")
+        if not isinstance(observation, dict):
+            observation = data.get("remote_cancel_observation")
+        code = observation.get("remote_exit_code") if isinstance(observation, dict) else None
+        if type(code) is int and observation == _remote_cancel_evidence(code):
+            tracking = observation["observation"]
+        elif data.get("remote_process_gone") is True:
+            tracking = "LEGACY_TRACKED_IDENTITY_ABSENCE_REPORTED"
+        elif data.get("remote_cancel_reported") is True:
+            tracking = "LEGACY_SIGNAL_SEQUENCE_REPORTED"
+        else:
+            tracking = "UNOBSERVED"
+        receipt = evidence.get("receipt_state", "UNOBSERVED")
+        if receipt == "INVALID" or "JOB_ID_MISMATCH" in issues or "STATUS_RECORD_UNREADABLE" in issues:
+            route = "record_integrity_review"
+        elif execution != "UNKNOWN":
+            route = "evidence_gap_review"
+        elif data.get("containment_backend") == "systemd" and data.get("remote_intent_sha256"):
+            route = "existing_remote_receipt_readback"
+        else:
+            route = "independent_effect_readback_required"
+        rows.append({"job_id": directory.name, "execution_state": execution,
+                     "receipt_state": receipt, "issues": issues,
+                     "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
+                     "local_streams_drained": evidence.get("local_streams_drained") is True,
+                     "tracked_process_observation": tracking,
+                     "remote_process_tree_verified": False,
+                     "next_evidence_route": route, "automatic_retry": False})
+    return {"contract": "registry.historical-evidence.v1", "state": "OBSERVED",
+            "items": rows, "next_after": cursor, "snapshot_consistent": False,
+            "automatic_retry": False, "mutation_performed": False}
 
 
 def _worker_identity(pid):

@@ -725,6 +725,18 @@ def get_bulk_resource_capacity() -> dict:
 
 
 @server.tool()
+def list_unresolved_execution_evidence(after: str = "", limit: int = 100) -> dict:
+    """Page existing unresolved job evidence without logs, SSH or command replay."""
+    from shell_jobs import historical_evidence_page
+    try:
+        return historical_evidence_page(after, limit)
+    except (OSError, ValueError, TypeError):
+        return {"contract": "registry.historical-evidence.v1", "state": "UNAVAILABLE",
+                "items": [], "next_after": None, "automatic_retry": False,
+                "mutation_performed": False}
+
+
+@server.tool()
 def get_registry_deployment_status() -> dict:
     """Observe local active jobs and unresolved evidence before service replacement.
 
