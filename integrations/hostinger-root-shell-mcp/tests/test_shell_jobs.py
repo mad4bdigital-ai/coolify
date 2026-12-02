@@ -11,6 +11,44 @@ import shell_jobs
 
 
 class DurableJobTests(unittest.TestCase):
+    def test_pipe_drain_deadline_does_not_publish_complete_receipt(self):
+        import subprocess
+        import signal
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch.object(shell_jobs, "PIPE_DRAIN_GRACE_SECONDS", .2):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            # A descendant keeps stdout open after the session leader exits.
+            script = "import os,time; p=os.fork(); (time.sleep(1),os._exit(0)) if p==0 else os._exit(0)"
+            shell_jobs._write(job / "input.json", {"argv": [sys.executable, "-c", script], "timeout": 5})
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "queued"})
+            started = time.monotonic()
+            shell_jobs.run_worker(job.name)
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertFalse((job / "local-drain.json").exists())
+            receipt = json.loads((job / "result.json").read_text())
+            self.assertEqual(receipt["state"], "failed")
+            self.assertFalse(receipt["local_worker_exit_verified"])
+
+    def test_worker_exception_reaps_owned_child_without_drain_receipt(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "input.json", {"argv": [sys.executable, "-c", "import time; time.sleep(10)"], "timeout": 5})
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "queued"})
+            actual = subprocess.Popen
+            children = []
+            def spawn(*args, **kwargs):
+                child = actual(*args, **kwargs)
+                children.append(child)
+                return child
+            with patch.object(shell_jobs.subprocess, "Popen", side_effect=spawn), patch.object(shell_jobs.selectors, "DefaultSelector", side_effect=OSError("fixture")):
+                shell_jobs.run_worker(job.name)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].returncode)
+            self.assertFalse((job / "local-drain.json").exists())
+            self.assertEqual(json.loads((job / "result.json").read_text())["state"], "failed")
+
     def test_owned_worker_reaper_collects_real_child_without_signalling(self):
         import subprocess
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.1)"])

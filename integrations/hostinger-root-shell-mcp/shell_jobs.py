@@ -1990,6 +1990,19 @@ def cancel(job_id):
                                 "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)})
     return status(job_id)
 
+PIPE_DRAIN_GRACE_SECONDS = 2.0
+
+
+def _kill_owned_child(proc):
+    """Signal only our still-unreaped local session leader's process group."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def run_worker(job_id):
     directory = _path(job_id)
     payload = json.loads((directory / "input.json").read_text())
@@ -2010,6 +2023,8 @@ def run_worker(job_id):
     if "inventory" in payload:
         _run_inventory_worker(directory, payload)
         return
+    proc = None
+    selector = None
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
@@ -2028,6 +2043,7 @@ def run_worker(job_id):
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
         deadline = time.monotonic() + payload["timeout"] + 20
         timed_out = False
+        drain_deadline = None
         last_flush = 0.0
 
         def flush():
@@ -2041,10 +2057,23 @@ def run_worker(job_id):
                 dirty.remove(name)
 
         try:
-            while selector.get_map() or proc.poll() is None:
-                if time.monotonic() >= deadline and proc.poll() is None:
+            while True:
+                now = time.monotonic()
+                exited = proc.poll() is not None
+                if exited and not selector.get_map():
+                    break
+                if exited and drain_deadline is None:
+                    drain_deadline = min(deadline, now + PIPE_DRAIN_GRACE_SECONDS)
+                if not exited and now >= deadline and not timed_out:
                     timed_out = True
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    _kill_owned_child(proc)
+                    drain_deadline = now + PIPE_DRAIN_GRACE_SECONDS
+                if drain_deadline is not None and now >= drain_deadline:
+                    # Do not publish a complete drain receipt if EOF was not
+                    # observed. Once the leader is reaped, its PID/group may
+                    # be reused; do not signal that stale group identifier.
+                    flush()
+                    raise TimeoutError("local_pipe_drain_incomplete")
                 for key, _ in selector.select(timeout=.1):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -2068,6 +2097,7 @@ def run_worker(job_id):
             flush()
         finally:
             selector.close()
+            selector = None
         # Publish independent local I/O evidence after the final flush. It does
         # not replace the first execution receipt (including cancellation).
         _write(directory / "local-drain.json", {
@@ -2091,11 +2121,23 @@ def run_worker(job_id):
             result["direct_output_bytes"] = totals
         _publish_result(directory, result)
     except Exception as exc:
-        # A worker exception does not establish that its subprocess exited
-        # or that all local output has been published.
+        # Do not claim EOF or remote settlement on exceptional cleanup.
+        if proc is not None:
+            _kill_owned_child(proc)
         _publish_result(directory, {"state": "failed", "error": type(exc).__name__,
                                     "failure_stage": "worker_runtime",
                                     "local_worker_exit_verified": False})
+    finally:
+        if selector is not None:
+            selector.close()
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            try:
+                proc.wait(timeout=PIPE_DRAIN_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                _retain_worker(proc)
 
 def _restart_worker_observed(directory, metadata):
     """Preserve a matching live worker; never infer remote completion from it."""
