@@ -798,3 +798,25 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(report["pending_reservation_count"], 1)
                 self.assertEqual(report["reserved_bytes"], 4 * shell_jobs.MAX_LOG_BYTES)
                 self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_idle_worker_does_not_rewrite_unchanged_log_streams(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "queued"}))
+            (job / "input.json").write_text(json.dumps({
+                "argv": [sys.executable, "-c", "import time; time.sleep(0.8); print('fixture')"],
+                "timeout": 2,
+            }))
+            real_replace = os.replace
+            with patch.object(shell_jobs.os, "replace", wraps=real_replace) as replace:
+                shell_jobs.run_worker(job.name)
+            log_writes = [Path(call.args[1]).name for call in replace.call_args_list
+                          if Path(call.args[1]).suffix == ".log"]
+            self.assertEqual(log_writes.count("stderr.log"), 1)
+            self.assertIn(log_writes.count("stdout.log"), (1, 2))
+            self.assertEqual((job / "stdout.log").read_text(), "fixture\n")
+            self.assertEqual((job / "stderr.log").read_bytes(), b"")
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["state"], "completed")
+            self.assertTrue(result["local_drain"]["local_streams_drained"])
