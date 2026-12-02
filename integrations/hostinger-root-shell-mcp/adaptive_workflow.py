@@ -726,9 +726,9 @@ def _external_activity(records=None):
                 operation = context.get("operation")
                 # Legacy scoped readbacks carry a registered operation and
                 # use private-home wrapping. General shell uses a SHA digest.
-                from remote_transport import DURABLE_READBACK_OPERATIONS
+                from readback_operations import is_registered_durable_readback
                 readback = (data.get("job_kind") in ("inventory", "scoped_readback")
-                            or (isinstance(operation, str) and operation in DURABLE_READBACK_OPERATIONS))
+                            or is_registered_durable_readback(operation))
                 item = {"job_id": directory.name, "kind": "readback" if readback else "shell"}
                 if readback and isinstance(context.get("target_id"), str):
                     item["target_id"] = context["target_id"]

@@ -1,6 +1,6 @@
 """Enforce the current Registry/application boundary without remote I/O.
 
-Exceptions document exact legacy interfaces, not entire modules. New native
+Core calls registered readback and native facades, not applications. New native
 operation names are discovered from the trusted adapter catalog.
 """
 import ast
@@ -12,11 +12,7 @@ CORE = {"adaptive_workflow", "shell_jobs", "ssh_binding", "chunk_transport",
         "remote_resources"}
 APPLICATION = {"application_operations", "wordpress_scripts", "batch_reconciliation",
                "media_reconciliation", "sql_artifact_transport", "remote_transport"}
-LEGACY_INTERFACES = {
-    ("adaptive_workflow", "_external_activity", "remote_transport", "DURABLE_READBACK_OPERATIONS"),
-    ("shell_jobs", "_validate_inventory_request", "remote_transport", "validate_inventory_operation"),
-    ("shell_jobs", "execute_inventory_readback", "remote_transport", "remote_wpcli"),
-}
+LEGACY_INTERFACES = set()
 
 
 class BoundaryVisitor(ast.NodeVisitor):
@@ -87,7 +83,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             errors.extend(violations(module, (ROOT / (module + ".py")).read_text(), operation_names))
         self.assertEqual(errors, [], "\n".join(errors))
 
-    def test_boundary_detects_regressions_and_limits_legacy_exception(self):
+    def test_boundary_detects_regressions_without_legacy_exceptions(self):
         for source in (
             "from application_operations import execute",
             "def injected():\n    from remote_transport import remote_wpcli",
@@ -98,7 +94,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertTrue(violations("shell_jobs", source, {"template_cas"}))
-        self.assertFalse(violations("shell_jobs",
+        self.assertTrue(violations("shell_jobs",
             "async def execute_inventory_readback():\n    from remote_transport import remote_wpcli",
             set()))
 
@@ -150,7 +146,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertIn("COPY application_scripts/wordpress/ /app/application_scripts/wordpress/", docker)
         copied = {part for line in docker.splitlines() if line.startswith("COPY ")
                   for part in line.split()[1:-1]}
-        self.assertTrue({"wordpress_scripts.py", "application_operations.py",
+        self.assertTrue({"wordpress_scripts.py", "application_operations.py", "readback_operations.py",
                          "native_operations.py"} <= copied)
 
 

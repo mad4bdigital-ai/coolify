@@ -672,3 +672,7 @@ The four existing fixed WP-CLI PHP payloads live in `application_scripts/wordpre
 ### Architecture boundary CI
 
 The offline architecture gate parses orchestration, durable jobs, SSH binding, resource observation and chunk transport with Python AST. Application-specific operation names come from registered adapters and WP-CLI/inventory readback definitions. Direct application imports and embedded payloads are rejected, with exactly three function-and-symbol-scoped compatibility imports for legacy inventory/readback routing. The gate verifies callable adapter contracts, no automatic retry, registered effect identities, script manifest parity and Docker packaging. These are static and offline contract checks, not proof of full package independence; the legacy inventory exceptions remain migration targets.
+
+### Readback adapter boundary closure
+
+The three legacy core-to-application import exceptions were removed. `readback_operations.py` owns registered readback classification and inventory request/receipt validation. Durable workers retain storage, deadlines, stop checks and publication. The architecture gate now permits no direct application imports in the five monitored core modules. The offline regression job installs HTTPX explicitly for the provider exception-class tests; those tests remain enabled and use mocked transport.
