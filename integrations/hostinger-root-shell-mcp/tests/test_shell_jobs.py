@@ -385,6 +385,54 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.summarize_execution_observations([evidence])["execution_state_counts"]["COMPLETED"], 1)
             self.assertFalse((job / "result.json").exists())
 
+    def test_remote_storage_claim_accounts_for_existing_reservations(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "MAX_LOG_BYTES", 1024), \
+             patch.object(shell_jobs, "MIN_FREE_BYTES", 1024):
+            home = Path(tmp)
+            base = home / ".mad4b-shell-jobs"
+            base.mkdir(mode=0o700)
+            fixture = ('df() { if [[ "$1" = -Pk ]]; then '
+                       'printf "fixture 0 0 %s 0 /\\n" "$FREE"; else '
+                       'printf "fixture 0 0 %s 0 /\\n" "$INODES"; fi; }; ')
+            def claim(rid, free, inodes=100):
+                script = ("set -eu; umask 077; " + fixture + shell_jobs._private_marker_setup()
+                          + shell_jobs._remote_storage_claim_script(rid))
+                return subprocess.run(["bash", "-c", script], env={**os.environ,
+                    "HOME": tmp, "FREE": str(free), "INODES": str(inodes)},
+                    capture_output=True, timeout=15)
+            self.assertEqual(claim("a"*32, 18).returncode, 125)
+            self.assertFalse((base / ("a"*32)).exists())
+            self.assertEqual(claim("a"*32, 30, 11).returncode, 125)
+            self.assertEqual(claim("a"*32, 30).returncode, 0)
+            reservation = base / ("a"*32) / "output-reservation"
+            self.assertEqual(reservation.read_text(), "18\n")
+            self.assertEqual(claim("b"*32, 30).returncode, 125)
+            self.assertFalse((base / ("b"*32)).exists())
+            self.assertEqual(claim("b"*32, 40).returncode, 0)
+            self.assertNotEqual(claim("b"*32, 100).returncode, 0)
+            reservation.write_text("invalid\n")
+            self.assertEqual(claim("c"*32, 100).returncode, 125)
+
+    def test_remote_storage_reservation_released_only_after_receipt(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "MAX_LOG_BYTES", 32):
+            root = Path(tmp)
+            marker = root / "output-reservation"
+            marker.write_text("18\n")
+            script = root / "run.sh"
+            script.write_text(shell_jobs._systemd_receipt_script("exit 9", "a"*32))
+            bad = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "invalid"},
+                                 capture_output=True, timeout=5)
+            self.assertEqual(bad.returncode, 125)
+            self.assertTrue(marker.exists())
+            self.assertFalse((root / "receipt").exists())
+            good = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "1"*32},
+                                  capture_output=True, timeout=5)
+            self.assertEqual(good.returncode, 9, good.stderr)
+            self.assertTrue((root / "receipt").exists())
+            self.assertFalse(marker.exists())
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

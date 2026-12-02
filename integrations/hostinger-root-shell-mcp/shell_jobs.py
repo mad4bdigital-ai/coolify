@@ -454,7 +454,41 @@ def _systemd_receipt_script(command, job_id):
         'printf "MAD4B_REMOTE_RECEIPT_V1 %s %s %s %s\\n" '
         + job_id + ' ' + digest + ' "$invocation" "$rc" > "$tmp"; '
         'ln -- "$tmp" "$root/receipt" || { rm -- "$tmp"; exit 125; }; '
-        'rm -- "$tmp"; exit "$rc"'
+        'rm -- "$tmp"; '
+        # Release only after a normal-exit receipt was published. If the
+        # launcher is killed or submission is uncertain, retain its claim.
+        'rm -f -- "$root/output-reservation"; exit "$rc"'
+    )
+
+
+def _remote_storage_claim_script(job_id):
+    """Serialize estimated output reservations on the remote private volume."""
+    _path(job_id)
+    # Reuse operator settings. Include metadata overhead and conservative
+    # inode headroom, not a filesystem quota or reservation of physical blocks.
+    needed = (2 * MAX_LOG_BYTES + 1023) // 1024 + 16
+    floor = (MIN_FREE_BYTES + 1023) // 1024
+    return (
+        'set -o pipefail; '
+        'exec 8< "$base"; flock -x -w 10 8 || exit 125; '
+        'free=$(df -Pk -- "$base" | awk \'END {print $4}\') || exit 125; '
+        'inodes=$(df -Pi -- "$base" | awk \'END {print $4}\') || exit 125; '
+        '[[ "$free" =~ ^(0|[1-9][0-9]{0,14})$ && "$inodes" =~ ^(0|[1-9][0-9]{0,14})$ ]] || exit 125; '
+        '(( free >= ' + str(floor + needed) + ' && inodes >= 12 )) || exit 125; '
+        'remaining=$((free - ' + str(floor + needed) + ')); left=$((inodes - 12)); '
+        'for marker in "$base"/*/output-reservation; do '
+        '[[ -e "$marker" || -L "$marker" ]] || continue; '
+        'parent=$(dirname -- "$marker"); name=$(basename -- "$parent"); '
+        '[[ "$name" =~ ^[0-9a-f]{32}$ && -d "$parent" && ! -L "$parent" && -O "$parent" '
+        '&& "$(stat -c %a "$parent")" = 700 && -f "$marker" && ! -L "$marker" && -O "$marker" '
+        '&& "$(stat -c %a "$marker")" = 600 ]] || exit 125; '
+        'pending=$(head -c 16 -- "$marker") || exit 125; '
+        '[[ "$pending" =~ ^[1-9][0-9]{0,13}$ ]] || exit 125; '
+        '(( remaining >= pending && left >= 12 )) || exit 125; '
+        'remaining=$((remaining - pending)); left=$((left - 12)); done; '
+        'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
+        'printf "%s\\n" ' + str(needed) + ' > "$root/output-reservation"; '
+        'exec 8<&-; '
     )
 
 
@@ -465,7 +499,7 @@ def _systemd_job_wrapper(command, job_id, timeout):
     # existing job ID is never dispatched a second time.
     outer = (
         "set -eu; umask 077; " + _private_marker_setup(create=True)
-        + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
+        + _remote_storage_claim_script(job_id)
         + 'printf "%s" ' + shlex.quote(script) + ' > "$root/run.sh"; '
         + 'exec systemd-run --quiet --wait --pipe --collect '
         '--unit=' + unit + ' --property=Type=exec '
