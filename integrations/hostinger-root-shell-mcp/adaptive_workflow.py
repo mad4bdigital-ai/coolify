@@ -1000,6 +1000,41 @@ def _dependency_observation_plan(native_requests):
             "dispatch_authorized": False}
 
 
+async def _execute_dependency_observation_plan(plan, observe_dependencies):
+    """Read each host group once; keep diagnostic evidence separate from admission."""
+    reports = []
+    for group in plan["groups"]:
+        base = {"resource_group": group["resource_group"], "state": "UNAVAILABLE",
+                "tasks": {}, "dependency_absence_verified": False}
+        try:
+            result = await observe_dependencies(group)
+            if (not isinstance(result, dict)
+                    or result.get("resource_group") != group["resource_group"]
+                    or result.get("contract") != "registry.docker-inventory.v1"
+                    or result.get("state") not in ("OBSERVED", "SNAPSHOT_UNSTABLE")):
+                raise ValueError("dependency_observation_unavailable")
+            rows = result.get("dependency_observations", [])
+            index = {(row["kind"], row["value"]): row["state"] for row in rows}
+            expected = {("path", p) for p in group["paths"]} | {
+                ("volume", v) for v in group["volume_names"]}
+            if (len(index) != len(rows) or set(index) != expected
+                    or any(state not in ("CHANGED", "MATCH_OBSERVED", "NO_OBSERVED_MATCH")
+                           for state in index.values())):
+                raise ValueError("invalid_dependency_observation")
+            for name, task in group["tasks"].items():
+                selectors = [("path", p) for p in task["paths"]] + [
+                    ("volume", v) for v in task["volume_names"]]
+                states = [index[key] for key in selectors]
+                base["tasks"][name] = ("CHANGED" if "CHANGED" in states else
+                                       "MATCH_OBSERVED" if "MATCH_OBSERVED" in states else
+                                       "NO_OBSERVED_MATCH" if states else "UNAVAILABLE")
+            base["state"] = result["state"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, TimeoutError):
+            base["tasks"] = {name: "UNAVAILABLE" for name in group["tasks"]}
+        reports.append(base)
+    return reports
+
+
 _TELEMETRY_REASONS = frozenset({
     "no_available_dispatch_slot", "coordinated_execution_conflict", "opaque_write_claim",
     "equivalent_readback_inflight", "native_adapter_unavailable", "resource_observation_required",
@@ -1094,14 +1129,14 @@ def _checkpoint_and_wave_telemetry():
             "remote_readback_performed": False, "execution_dispatched": False}
 
 
-async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
+async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None):
     started = time.monotonic()
     report = None
     outcome = "returned"
     try:
         report = await _advance(plan_id, submit_shell, submit_readback, autonomous=autonomous,
                                 submit_native=submit_native, observe_remote=observe_remote,
-                                identify_readback=identify_readback)
+                                identify_readback=identify_readback, observe_dependencies=observe_dependencies)
         return report
     except asyncio.CancelledError:
         outcome = "cancelled"
@@ -1118,11 +1153,12 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             pass
 
 
-async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
+async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None):
     _count("advance_autonomous" if autonomous else "advance_manual")
     directory = _directory(plan_id)
     observations = {}
     dependency_plan = {"groups": [], "unresolved": {}, "dependency_absence_verified": False, "dispatch_authorized": False}
+    dependency_reports = []
     snapshot_revision = None
     if observe_remote:
         # Only local checkpoint work is protected by this first lock.
@@ -1134,6 +1170,8 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             snapshot_revision = record["revision"]
             keys, native_requests = _observation_requests(record, submit_native, include_native_requests=True)
         dependency_plan = _dependency_observation_plan(native_requests)
+        if observe_dependencies is not None:
+            dependency_reports = await _execute_dependency_observation_plan(dependency_plan, observe_dependencies)
         from remote_resources import dispatch_limit
         for target_id, scope_id in keys:
             try:
@@ -1345,6 +1383,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                                                     "remote_capacity_verified": False,
                                                     "remote_observations": list(observations.values()),
                                                     "dependency_observation_plan": dependency_plan,
+                                                    "dependency_observations": dependency_reports,
                                                     "remote_accounting_scope": "exact_enrolled_host_group_and_known_external_readbacks"}}
 
 
@@ -1366,7 +1405,7 @@ def set_autorun(plan_id, enabled):
         return _view(record)
 
 
-async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None, report_scan_errors=False):
+async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None, report_scan_errors=False):
     """One service-owned scan; only explicitly enabled immutable plans dispatch."""
     base = jobs.ROOT / "_workflows"
     if not base.is_dir():
@@ -1383,7 +1422,7 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, 
             record = _load(directory)
             if not record.get("autorun", {}).get("enabled"):
                 continue
-            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback))
+            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, observe_dependencies=observe_dependencies))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
             if report_scan_errors:
@@ -1415,7 +1454,7 @@ def _next_poll_delay(base, current, reports):
     return min(max(base, 30.0), current * 2)
 
 
-async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None, identify_readback=None):
+async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None):
     """Service-owned scheduling with wakeup and bounded idle fallback."""
     if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
@@ -1437,7 +1476,7 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
             watcher.start()
             reports = None
             try:
-                reports = await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, report_scan_errors=True)
+                reports = await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, observe_dependencies=observe_dependencies, report_scan_errors=True)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
             if reports is None or any(report.get("scan_deferred") for report in reports):
