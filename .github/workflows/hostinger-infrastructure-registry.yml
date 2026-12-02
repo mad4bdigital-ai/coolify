@@ -71,3 +71,5 @@ jobs:
 
       - name: Verify isolated container replacement evidence continuity
         run: bash tests/container_replacement_smoke.sh registry-ci-smoke
+      - name: Verify isolated Redis replacement durability
+        run: bash tests/redis_replacement_smoke.sh redis:7-alpine

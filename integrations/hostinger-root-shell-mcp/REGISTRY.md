@@ -748,3 +748,7 @@ Each new logical write (including a checkpoint save) must use a fresh request ID
 ### Client checkpoint publication
 
 The standalone `client_tools/checkpoint_writer.py` accepts exact JSON object bytes on stdin, with an optional expected SHA-256. It is a client-side helper for use over the existing authorized SSH channel, not a new remote executor. It publishes an immutable destination atomically without overwrite, fsyncs file and directory, and verifies the saved digest. `--preview` compares without writing. A matching destination returns `ALREADY_SAVED`; a different destination returns `CONTENT_CONFLICT`. Store the logical operation token and prepared request ID before issuing the write; after lost response use `get_shell_request` plus an independent destination digest readback. For a genuinely new revision choose a separate checkpoint path and operation token. Existing journal and checkpoint validators remain unchanged. No automatic retry, directory creation or replacement of historical evidence.
+
+### Deployment continuity baseline
+
+See [deployment continuity evidence and phased design](DEPLOYMENT-CONTINUITY.md). The Compose stop-first sequence and Redis recreation are distinct from execution receipt recovery. The isolated Redis smoke proves synthetic key/TTL behavior; no production auth state, routing or deployment settings are changed.
