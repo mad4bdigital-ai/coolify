@@ -194,3 +194,13 @@ drain evidence does not release an unresolved reservation.
 Local drain evidence proves neither termination of the worker process
 itself nor termination of every remote descendant. It is not application
 readback, does not grant execution authority, and never triggers replay.
+
+## Local job health aggregation
+
+The local_health_summary function aggregates recorded job states, evidence-gap
+counts and storage capacity. It does not read command payloads or log contents,
+launch processes, change records, or contact remote systems. Missing storage is
+reported as unavailable, and insufficient capacity or record inconsistencies
+require attention. A clean report describes the inspected local records only;
+it does not establish remote readiness, worker identity or application-level
+verification. Concurrent job changes can affect this observational snapshot.
