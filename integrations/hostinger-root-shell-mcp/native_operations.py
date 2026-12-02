@@ -137,7 +137,41 @@ def _artifact_effect(request):
             "produces": [["file_sha256", request["target_id"], request["scope_id"], request["filename"]]]}
 
 
+
+
+def _artifact_dependency_scope(request):
+    # Resolve through the same enrolled managed scope and destination builder
+    # used by the actual artifact transfer. Never infer a host from a path.
+    from remote_transport import scope_for, upload_dir
+    from remote_resources import _host_group
+    target, scope = scope_for(request["target_id"], request["scope_id"], managed=True)
+    parent = upload_dir(scope)
+    if not isinstance(parent, str) or not parent.startswith("/") or os.path.normpath(parent) != parent:
+        raise ValueError("invalid_dependency_scope")
+    return {"resource_group": _host_group(target["host"]),
+            "paths": [parent], "volume_names": [],
+            "scope_basis": "enrolled_managed_artifact_destination"}
+
+
+def dependency_observation_request(request):
+    """Server-derived selectors for advisory observation, not dispatch authority."""
+    validate(request)
+    base = {"contract": "registry.native-dependency-observation-request.v1",
+            "target_id": request["target_id"], "scope_id": request["scope_id"],
+            "operation": request["operation"], "state": "UNAVAILABLE",
+            "dependency_absence_verified": False}
+    resolver = _ADAPTERS[request["operation"]].get("dependency_scope")
+    if resolver is None:
+        return {**base, "reason": "dependency_scope_not_registered"}
+    try:
+        scope = resolver(request)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "reason": "dependency_scope_unavailable"}
+    return {**base, **scope, "state": "RESOLVED"}
+
+
 _ADAPTERS["artifact_delivery"]["effect_model"] = _artifact_effect
+_ADAPTERS["artifact_delivery"]["dependency_scope"] = _artifact_dependency_scope
 _ADAPTERS["artifact_delivery"]["readback_identity"] = ("file_sha256", "filename")
 
 def effect_footprint(request):
