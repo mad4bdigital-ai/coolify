@@ -11,6 +11,58 @@ import shell_jobs
 
 
 class DurableJobTests(unittest.TestCase):
+    def test_pipe_drain_deadline_does_not_publish_complete_receipt(self):
+        import subprocess
+        import signal
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch.object(shell_jobs, "PIPE_DRAIN_GRACE_SECONDS", .2):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            # A descendant keeps stdout open after the session leader exits.
+            script = "import os,time; p=os.fork(); (time.sleep(1),os._exit(0)) if p==0 else os._exit(0)"
+            shell_jobs._write(job / "input.json", {"argv": [sys.executable, "-c", script], "timeout": 5})
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "queued"})
+            started = time.monotonic()
+            shell_jobs.run_worker(job.name)
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertFalse((job / "local-drain.json").exists())
+            receipt = json.loads((job / "result.json").read_text())
+            self.assertEqual(receipt["state"], "failed")
+            self.assertFalse(receipt["local_worker_exit_verified"])
+
+    def test_worker_exception_reaps_owned_child_without_drain_receipt(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "input.json", {"argv": [sys.executable, "-c", "import time; time.sleep(10)"], "timeout": 5})
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "queued"})
+            actual = subprocess.Popen
+            children = []
+            def spawn(*args, **kwargs):
+                child = actual(*args, **kwargs)
+                children.append(child)
+                return child
+            with patch.object(shell_jobs.subprocess, "Popen", side_effect=spawn), patch.object(shell_jobs.selectors, "DefaultSelector", side_effect=OSError("fixture")):
+                shell_jobs.run_worker(job.name)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].returncode)
+            self.assertFalse((job / "local-drain.json").exists())
+            self.assertEqual(json.loads((job / "result.json").read_text())["state"], "failed")
+
+    def test_owned_worker_reaper_collects_real_child_without_signalling(self):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.1)"])
+        shell_jobs._retain_worker(child)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with shell_jobs._worker_condition:
+                if child not in shell_jobs._owned_workers:
+                    break
+            time.sleep(.02)
+        with shell_jobs._worker_condition:
+            self.assertNotIn(child, shell_jobs._owned_workers)
+        self.assertEqual(child.returncode, 0)
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
@@ -34,6 +86,528 @@ class DurableJobTests(unittest.TestCase):
             self.assertTrue(result["local_drain"]["local_streams_drained"])
             self.assertEqual(result["local_drain"]["local_process_exit_code"], 0)
             self.assertFalse(result["local_drain"]["remote_process_tree_verified"])
+
+    def test_systemd_backend_admission_persists_choice_and_no_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            argv = ["ssh", "-p", "22", "root@example.invalid", "printf fixture"]
+            with patch.object(shell_jobs, "_resolve_systemd_backend", return_value="b"*32), \
+                 patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()), \
+                 patch.object(shell_jobs, "_remote_wrapper") as legacy:
+                started = shell_jobs.start(argv, 25, "fixture")
+                legacy.assert_not_called()
+            payload = json.loads((Path(tmp) / started["job_id"] / "input.json").read_text())
+            self.assertEqual(payload["containment_backend"], "systemd")
+            self.assertEqual(payload["readiness_request_id"], "b"*32)
+            self.assertIn("systemd-run", payload["argv"][-1])
+            self.assertIn("KillMode=control-group", payload["argv"][-1])
+            self.assertEqual(shell_jobs.status(started["job_id"])["containment_backend"], "systemd")
+            with patch.dict(os.environ, {"SHELL_SYSTEMD_READINESS_REQUEST_ID": ""}):
+                cancel = shell_jobs._cancel_argv(payload, started["job_id"])
+                self.assertIn("systemctl stop", cancel[-1])
+                self.assertIn("mad4b-job-" + started["job_id"], cancel[-1])
+                self.assertNotIn("kill -TERM", cancel[-1])
+            with patch.object(shell_jobs, "_resolve_systemd_backend", side_effect=ValueError), \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                self.assertEqual(shell_jobs.start(argv, 25, "fixture")["error"],
+                                 "systemd_readiness_unconfirmed")
+                spawn.assert_not_called()
+
+    def test_systemd_readiness_requires_exact_batch_and_same_connection(self):
+        import remote_resources
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.dict(os.environ, {"SHELL_SYSTEMD_READINESS_REQUEST_ID": "a"*32}):
+            proof_id, job_id = "a"*32, "b"*32
+            job = Path(tmp) / job_id
+            job.mkdir()
+            argv = ["ssh", "-p", "22", "root@example.invalid", "printf fixture"]
+            shell_jobs._write(job / "input.json", {"argv": [*argv[:-1], "wrapped proof"], "capture_prefix": True})
+            report = {"pagination": {"total": 1}, "items": [{"job_id": job_id, "admission": {"state": "submitted"}}]}
+            receipt = {"state": "completed", "exit_code": 0, "output_state": "available",
+                       "stdout_truncated": False, "stdout": "MAD4B_SYSTEMD_READY_V1 " + proof_id + chr(10),
+                       "execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE"}}
+            with patch.object(shell_jobs, "replay_batch", return_value=report) as replay, \
+                 patch.object(shell_jobs, "direct_result", return_value=receipt):
+                self.assertEqual(shell_jobs._resolve_systemd_backend(argv, "fixture"), proof_id)
+                self.assertEqual(replay.call_args.args[1], {"contract": "registry.direct-root-shell.v1",
+                    "command": remote_resources.systemd_readiness_command(proof_id),
+                    "key_name": "fixture", "timeout_seconds": 25})
+                with self.assertRaisesRegex(ValueError, "systemd_readiness_unconfirmed"):
+                    shell_jobs._resolve_systemd_backend(["ssh", "-p", "23", "root@example.invalid", "true"], "fixture")
+            with patch.object(shell_jobs, "replay_batch", return_value=report), \
+                 patch.object(shell_jobs, "direct_result", return_value={**receipt, "stdout_truncated": True}):
+                with self.assertRaisesRegex(ValueError, "systemd_readiness_unconfirmed"):
+                    shell_jobs._resolve_systemd_backend(argv, "fixture")
+
+    def test_systemd_cancel_observation_does_not_claim_tree_verified(self):
+        for code, expected in ((11, "SYSTEMD_UNIT_STOP_REPORTED"),
+                               (12, "SYSTEMD_UNIT_IDENTITY_OR_STOP_UNCONFIRMED"),
+                               (13, "SYSTEMD_UNIT_NOT_LOADED")):
+            evidence = shell_jobs._remote_cancel_evidence(code)
+            self.assertEqual(evidence["observation"], expected)
+            self.assertFalse(evidence["remote_process_tree_verified"])
+        with self.assertRaisesRegex(ValueError, "unknown_containment_backend"):
+            shell_jobs._cancel_argv({"containment_backend": "unknown", "argv": ["ssh", "fixture", "true"]}, "a"*32)
+
+    def test_systemd_cancel_observes_original_cgroup_events(self):
+        import shlex
+        import subprocess
+        unit = "mad4b-job-" + "a"*32 + ".service"
+        script = shlex.split(shell_jobs._systemd_cancel(["ssh", "fixture", "true"], "a"*32)[-1])[2]
+        # Exercise the generated shell against a synthetic manager and
+        # original events inode, never the host's systemd or cgroup.
+        manager = (
+            'stat() { printf "cgroup2fs\\n"; }; '
+            'systemctl() { case "$*" in '
+            '*--property=Id*) printf "%s\\n" "$FIXTURE_UNIT";; '
+            '*--property=LoadState*) printf "loaded\\n";; '
+            '*--property=Description*) printf "%s\\n" "$FIXTURE_DESC";; '
+            '*--property=Transient*) printf "yes\\n";; '
+            '*--property=KillMode*) printf "control-group\\n";; '
+            '*--property=InvocationID*) printf "11111111111111111111111111111111\\n";; '
+            '*--property=ControlGroup*) printf "/system.slice/%s\\n" "$FIXTURE_UNIT";; '
+            'stop*) printf "%s\\n" "$FIXTURE_EVENTS" > "$FIXTURE_FILE";; '
+            '*) return 1;; esac; }; '
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp) / "system.slice" / unit / "cgroup.events"
+            events.parent.mkdir(parents=True)
+            local = script.replace("/sys/fs/cgroup", tmp)
+            for content, expected in (("populated 0", 14), ("populated 1", 15),
+                                      ("malformed", 11), ("populated 0\npopulated 1", 11)):
+                events.write_text("populated 1\n")
+                env = {**os.environ, "FIXTURE_UNIT": unit, "FIXTURE_DESC": "MAD4B durable job " + "a"*32,
+                       "FIXTURE_EVENTS": content, "FIXTURE_FILE": str(events)}
+                got = subprocess.run(["bash", "-c", manager + local], env=env,
+                                     capture_output=True, timeout=5)
+                self.assertEqual(got.returncode, expected, got.stderr)
+            events.unlink()
+            got = subprocess.run(["bash", "-c", manager + local], env=env,
+                                 capture_output=True, timeout=5)
+            self.assertEqual(got.returncode, 11, got.stderr)
+            got = subprocess.run(["bash", "-c", manager + local], env={**env, "FIXTURE_DESC": "unrelated"},
+                                 capture_output=True, timeout=5)
+            self.assertEqual(got.returncode, 12, got.stderr)
+
+    def test_systemd_scope_observation_is_not_tree_or_effect_verification(self):
+        for code, empty in ((14, True), (15, False)):
+            evidence = shell_jobs._remote_cancel_evidence(code)
+            self.assertIs(evidence["containment_scope_empty_observed"], empty)
+            self.assertFalse(evidence["remote_process_tree_verified"])
+            self.assertFalse(evidence["effect_verified"])
+        self.assertNotIn("containment_scope_empty_observed", shell_jobs._remote_cancel_evidence(11))
+
+    def test_container_restart_preserves_unobserved_systemd_job(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                "containment_backend": "systemd"})
+            shell_jobs._write(job / "input.json", {"containment_backend": "systemd",
+                "argv": ["ssh", "root@example.invalid", "original secret command"], "timeout": 20})
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                recovery = shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
+            self.assertEqual(recovery["uncertain"], 1)
+            self.assertFalse((job / "result.json").exists())
+            got = shell_jobs.status(job.name)
+            self.assertEqual(got["state"], "recovery_required")
+            self.assertEqual(got["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
+    def test_remote_systemd_observation_does_not_replace_receipt_or_send_original(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                "containment_backend": "systemd"})
+            shell_jobs._write(job / "input.json", {"containment_backend": "systemd",
+                "argv": ["ssh", "root@example.invalid", "original secret command"], "timeout": 20})
+            output = ("Id=mad4b-job-" + job.name + ".service\n"
+                      "Description=MAD4B durable job " + job.name + "\n"
+                      "LoadState=loaded\nTransient=yes\nKillMode=control-group\n"
+                      "InvocationID=" + "1"*32 + "\nActiveState=active\nSubState=running\n").encode()
+            def readback(*args, **kwargs):
+                shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+                return type("R", (), {"returncode": 0, "stdout": output})()
+            with patch.object(shell_jobs.subprocess, "run", side_effect=readback) as remote:
+                got = shell_jobs.observe_remote_job(job.name)
+            self.assertEqual(got["state"], "UNIT_ACTIVITY_OBSERVED")
+            self.assertFalse(got["execution_receipt_verified"])
+            argv = remote.call_args.args[0]
+            self.assertIn("systemctl show", argv[-1])
+            self.assertNotIn("systemctl stop", argv[-1])
+            self.assertNotIn("original secret command", str(argv))
+            status = shell_jobs.status(job.name)
+            self.assertEqual(status["state"], "completed")
+            self.assertEqual(status["latest_remote_state_observation"], got)
+
+    def test_remote_unit_observation_distinguishes_absence_and_identity_mismatch(self):
+        rid = "a"*32
+        unit = "mad4b-job-" + rid + ".service"
+        missing = ("Id=" + unit + "\nLoadState=not-found\n").encode()
+        self.assertEqual(shell_jobs._parse_systemd_state(missing, rid)["state"], "UNIT_NOT_OBSERVED")
+        self.assertEqual(shell_jobs._parse_systemd_state(missing, "b"*32)["state"], "UNCONFIRMED")
+        base = ("Id=" + unit + "\nDescription=MAD4B durable job " + rid +
+                "\nLoadState=loaded\nTransient=yes\nKillMode=control-group\nInvocationID=" +
+                "1"*32 + "\nActiveState=failed\nSubState=failed\n").encode()
+        self.assertEqual(shell_jobs._parse_systemd_state(base, rid)["state"], "UNIT_TERMINAL_STATE_OBSERVED")
+        for raw in (base + b"Id=duplicate\n", base.replace(b"Transient=yes", b"Transient=no"),
+                    base.replace(b"control-group", b"process"), b"banner\n", b"\xff"):
+            self.assertEqual(shell_jobs._parse_systemd_state(raw, rid)["state"], "UNCONFIRMED")
+
+    def test_remote_receipt_script_records_normal_exit_without_overwriting(self):
+        import hashlib
+        import subprocess
+        job_id = "a"*32
+        for code in (0, 9):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                script = root / "run.sh"
+                command = "printf fixture; exit " + str(code)
+                script.write_text(shell_jobs._systemd_receipt_script(command, job_id))
+                script.chmod(0o600)
+                result = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "1"*32},
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertFalse(script.exists())
+                self.assertEqual(result.stdout, b"fixture")
+                receipt = root / "receipt"
+                raw = receipt.read_bytes()
+                digest = hashlib.sha256(command.encode()).hexdigest()
+                observed = shell_jobs._parse_remote_receipt(raw, job_id, digest)
+                self.assertEqual(observed["remote_command_exit_code"], code)
+                self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+                self.assertIsNone(shell_jobs._parse_remote_receipt(raw, "b"*32, digest))
+                self.assertIsNone(shell_jobs._parse_remote_receipt(raw, job_id, "f"*64))
+                self.assertIsNone(shell_jobs._parse_remote_receipt(raw + b"extra", job_id, digest))
+
+    def test_remote_receipt_recovery_is_separate_and_conflict_aware(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as remote:
+                first = shell_jobs.recover_remote_receipt(job.name)
+                self.assertEqual(first["state"], "REMOTE_EXIT_RECORDED")
+                self.assertEqual(first["remote_command_exit_code"], 0)
+                self.assertFalse(first["application_effect_verified"])
+                self.assertNotIn("private command", str(remote.call_args))
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name), first)
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw[:-2] + b"9\n"})()):
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["reason"], "remote_receipt_conflict")
+            self.assertEqual(shell_jobs.status(job.name)["exit_code"], 255)
+            self.assertEqual(json.loads((job / "remote-receipt.json").read_text()), first)
+
+    def test_remote_output_capture_preserves_live_streams_and_bounds_prefix(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "MAX_LOG_BYTES", 16):
+            root = Path(tmp)
+            script = root / "run.sh"
+            command = "printf '%040d' 0; printf '%040d' 1 >&2; exit 9"
+            script.write_text(shell_jobs._systemd_receipt_script(command, "a"*32))
+            result = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "1"*32},
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 9, result.stderr)
+            self.assertEqual(len(result.stdout), 40)
+            self.assertEqual(len(result.stderr), 40)
+            self.assertEqual((root / "stdout").read_bytes(), result.stdout[:16])
+            self.assertEqual((root / "stderr").read_bytes(), result.stderr[:16])
+            self.assertFalse((root / "stdout.fifo").exists())
+            self.assertTrue((root / "receipt").is_file())
+
+    def test_remote_output_page_snapshot_and_binary_content(self):
+        import hashlib
+        import base64
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            ident = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64,
+                     "remote_output_limit": 64}
+            argv = ["ssh", "root@example.invalid", "private command"]
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **ident})
+            shell_jobs._write(job / "input.json", {**ident, "argv": argv})
+            home = Path(tmp) / "remote"
+            remote_dir = home / ".mad4b-shell-jobs" / job.name
+            remote_dir.mkdir(parents=True, mode=0o700)
+            remote_dir.parent.chmod(0o700)
+            data = b"\x00\xffhello world"
+            receipt = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            for name, content in (("receipt", receipt), ("stdout", data)):
+                path = remote_dir / name
+                path.write_bytes(content)
+                path.chmod(0o600)
+            real_run = subprocess.run
+            def fake_ssh(args, **kwargs):
+                return real_run(["bash", "-c", shlex.split(args[-1])[2]], env={**os.environ, "HOME": str(home)}, **kwargs)
+            with patch.object(shell_jobs.subprocess, "run", side_effect=fake_ssh) as remote:
+                first = shell_jobs.read_remote_output_page(job.name, limit=4)
+                self.assertEqual(first["state"], "available")
+                self.assertEqual(base64.b64decode(first["content_base64"]), data[:4])
+                self.assertEqual(first["retained_sha256"], hashlib.sha256(data).hexdigest())
+                second = shell_jobs.read_remote_output_page(job.name, offset=4, limit=64, snapshot=first["snapshot"])
+                self.assertEqual(base64.b64decode(second["content_base64"]), data[4:])
+                self.assertIsNone(second["next_offset"])
+                self.assertNotIn("private command", str(remote.call_args))
+                (remote_dir / "stdout").write_bytes(b"changed content")
+                changed = shell_jobs.read_remote_output_page(job.name, offset=4, limit=4, snapshot=first["snapshot"])
+                self.assertEqual(changed["state"], "changed")
+                (remote_dir / "receipt").unlink()
+                self.assertEqual(shell_jobs.read_remote_output_page(job.name)["state"], "unavailable")
+            with self.assertRaises(ValueError):
+                shell_jobs.read_remote_output_page(job.name, stream="../receipt")
+
+    def test_reconcile_remote_receipt_recovers_exit_without_promoting_local_output(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for index, code in enumerate((0, 9, 255)):
+                job = Path(tmp) / format(index + 1, "032x")
+                job.mkdir()
+                identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+                shell_jobs._write(job / "input.json", identity)
+                shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
+                remote = {"contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                          "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                          "invocation_id": "1"*32, "remote_command_exit_code": code,
+                          "application_effect_verified": False, "remote_process_tree_verified": False,
+                          "automatic_retry": False}
+                shell_jobs._write(job / "remote-receipt.json", remote)
+                with patch.object(shell_jobs.subprocess, "run") as ssh:
+                    got = shell_jobs.status(job.name, include_logs=False)
+                ssh.assert_not_called()
+                evidence = got["execution_evidence"]
+                self.assertEqual(got["exit_code"], 255)
+                self.assertEqual(evidence["local_execution_state"], "UNKNOWN")
+                self.assertEqual(evidence["execution_state"], "COMPLETED" if code == 0 else "FAILED_REPORTED")
+                self.assertEqual(evidence["receipt_state"], "AVAILABLE")
+                self.assertEqual(evidence["remote_command_exit_code"], code)
+                self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+                self.assertFalse(evidence["automatic_retry"])
+                self.assertFalse(evidence["local_streams_drained"])
+                self.assertNotIn("complete_streams", evidence)
+
+    def test_reconcile_remote_conflicts_and_missing_evidence_remain_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", identity)
+            shell_jobs._publish_result(job, {"state": "failed", "exit_code": 9})
+            self.assertEqual(shell_jobs.status(job.name)["execution_evidence"]["execution_state"], "UNKNOWN")
+            remote = {"contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                      "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                      "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                      "application_effect_verified": False, "remote_process_tree_verified": False,
+                      "automatic_retry": False}
+            shell_jobs._write(job / "remote-receipt.json", remote)
+            evidence = shell_jobs.status(job.name)["execution_evidence"]
+            self.assertEqual(evidence["execution_state"], "UNKNOWN")
+            self.assertEqual(evidence["failure_observation"], "LOCAL_REMOTE_RECEIPT_CONFLICT")
+            shell_jobs._write(job / "remote-receipt.json", {**remote, "command_sha256": "f"*64})
+            evidence = shell_jobs.status(job.name)["execution_evidence"]
+            self.assertEqual(evidence["remote_receipt_state"], "INVALID")
+            self.assertEqual(evidence["execution_state"], "UNKNOWN")
+
+    def test_reconcile_remote_receipt_without_local_terminal_record(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", identity)
+            shell_jobs._write(job / "remote-recovery-required.json", {"job_id": job.name})
+            shell_jobs._write(job / "remote-receipt.json", {
+                "contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                "application_effect_verified": False, "remote_process_tree_verified": False,
+                "automatic_retry": False})
+            evidence = shell_jobs.status(job.name)["execution_evidence"]
+            self.assertEqual(evidence["local_receipt_state"], "MISSING")
+            self.assertEqual(evidence["execution_state"], "COMPLETED")
+            self.assertEqual(shell_jobs.summarize_execution_observations([evidence])["execution_state_counts"]["COMPLETED"], 1)
+            self.assertFalse((job / "result.json").exists())
+
+    def test_remote_storage_claim_accounts_for_existing_reservations(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "MAX_LOG_BYTES", 1024), \
+             patch.object(shell_jobs, "MIN_FREE_BYTES", 1024):
+            home = Path(tmp)
+            base = home / ".mad4b-shell-jobs"
+            base.mkdir(mode=0o700)
+            fixture = ('df() { if [[ "$1" = -Pk ]]; then '
+                       'printf "fixture 0 0 %s 0 /\\n" "$FREE"; else '
+                       'printf "fixture 0 0 %s 0 /\\n" "$INODES"; fi; }; ')
+            def claim(rid, free, inodes=100):
+                script = ("set -eu; umask 077; " + fixture + shell_jobs._private_marker_setup()
+                          + shell_jobs._remote_storage_claim_script(rid))
+                return subprocess.run(["bash", "-c", script], env={**os.environ,
+                    "HOME": tmp, "FREE": str(free), "INODES": str(inodes)},
+                    capture_output=True, timeout=15)
+            self.assertEqual(claim("a"*32, 18).returncode, 125)
+            self.assertFalse((base / ("a"*32)).exists())
+            self.assertEqual(claim("a"*32, 30, 11).returncode, 125)
+            self.assertEqual(claim("a"*32, 30).returncode, 0)
+            reservation = base / ("a"*32) / "output-reservation"
+            self.assertEqual(reservation.read_text(), "18\n")
+            self.assertEqual(claim("b"*32, 30).returncode, 125)
+            self.assertFalse((base / ("b"*32)).exists())
+            self.assertEqual(claim("b"*32, 40).returncode, 0)
+            self.assertNotEqual(claim("b"*32, 100).returncode, 0)
+            reservation.write_text("invalid\n")
+            self.assertEqual(claim("c"*32, 100).returncode, 125)
+
+    def test_remote_storage_reservation_released_only_after_receipt(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "MAX_LOG_BYTES", 32):
+            root = Path(tmp)
+            marker = root / "output-reservation"
+            marker.write_text("18\n")
+            script = root / "run.sh"
+            script.write_text(shell_jobs._systemd_receipt_script("exit 9", "a"*32))
+            bad = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "invalid"},
+                                 capture_output=True, timeout=5)
+            self.assertEqual(bad.returncode, 125)
+            self.assertTrue(marker.exists())
+            self.assertFalse((root / "receipt").exists())
+            good = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "1"*32},
+                                  capture_output=True, timeout=5)
+            self.assertEqual(good.returncode, 9, good.stderr)
+            self.assertTrue((root / "receipt").exists())
+            self.assertFalse(marker.exists())
+
+    def test_remote_cleanup_requires_matching_complete_copy_and_explicit_apply(self):
+        import hashlib
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            data = b"fixture output"
+            digest = hashlib.sha256(data).hexdigest()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64,
+                        "remote_output_limit": 64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity, "argv": ["ssh", "root@example.invalid", "private command"]})
+            shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+            shell_jobs._write(job / "remote-receipt.json", {
+                "contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                "application_effect_verified": False, "remote_process_tree_verified": False,
+                "automatic_retry": False})
+            shell_jobs._write(job / "local-drain.json", {
+                "contract": "registry.shell-job-local-drain.v1", "job_id": job.name,
+                "local_streams_drained": True, "local_process_exit_code": 0,
+                "remote_process_tree_verified": False,
+                "streams": {"stdout": {"sha256": digest, "bytes": len(data)},
+                            "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}}})
+            local = job / "stdout.log"
+            local.write_bytes(data)
+            home = Path(tmp) / "remote"
+            remote_dir = home / ".mad4b-shell-jobs" / job.name
+            remote_dir.mkdir(parents=True, mode=0o700)
+            remote_dir.parent.chmod(0o700)
+            receipt = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            for name, value in (("receipt", receipt), ("stdout", data)):
+                f = remote_dir / name
+                f.write_bytes(value)
+                f.chmod(0o600)
+            real_run = subprocess.run
+            def fake_ssh(args, **kwargs):
+                return real_run(["bash", "-c", shlex.split(args[-1])[2]], env={**os.environ, "HOME": str(home)}, **kwargs)
+            with patch.object(shell_jobs.subprocess, "run", side_effect=fake_ssh) as ssh:
+                preview = shell_jobs.cleanup_remote_output(job.name)
+                self.assertEqual(preview["state"], "ELIGIBLE")
+                self.assertTrue((remote_dir / "stdout").exists())
+                calls = ssh.call_count
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True)["reason"],
+                                 "cleanup_digest_confirmation_required")
+                local.write_bytes(b"corrupt")
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)["reason"],
+                                 "complete_local_copy_not_proven")
+                self.assertEqual(ssh.call_count, calls)
+                local.write_bytes(data)
+                (remote_dir / "stdout").write_bytes(b"changed")
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)["state"],
+                                 "UNCONFIRMED")
+                (remote_dir / "stdout").write_bytes(data)
+                marker = remote_dir / "output-reservation"
+                marker.write_text("18\n")
+                self.assertEqual(shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)["state"],
+                                 "UNCONFIRMED")
+                marker.unlink()
+                result = shell_jobs.cleanup_remote_output(job.name, apply=True, expected_sha256=digest)
+                self.assertEqual(result["state"], "REMOVAL_REPORTED")
+                self.assertFalse((remote_dir / "stdout").exists())
+                self.assertEqual((remote_dir / "receipt").read_bytes(), receipt)
+                self.assertEqual(local.read_bytes(), data)
+                self.assertNotIn("private command", str(ssh.call_args))
+
+    def test_retention_tick_claims_once_and_bounds_remote_requests(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            candidates = []
+            for rid, size in (("a"*32, 32), ("b"*32, 16)):
+                (root / rid).mkdir()
+                candidates.append({"job_id": rid, "stream": "stdout", "bytes": size,
+                                   "sha256": hashlib.sha256(b"x"*size).hexdigest(), "finished_at": 1})
+            def discover(age):
+                return [item for item in candidates
+                        if not (root / item["job_id"] / "retention-stdout.json").exists()]
+            def cleanup(job_id, stream, **kwargs):
+                marker = root / job_id / "retention-stdout.json"
+                self.assertEqual(json.loads(marker.read_text())["state"], "CLAIMED")
+                self.assertTrue(kwargs["apply"])
+                return {"state": "UNCONFIRMED"}
+            with patch.object(shell_jobs, "remote_retention_candidates", side_effect=discover), \
+                 patch.object(shell_jobs, "cleanup_remote_output", side_effect=cleanup) as clean:
+                self.assertEqual(len(shell_jobs.remote_retention_tick(60, 1)), 1)
+                self.assertEqual(len(shell_jobs.remote_retention_tick(60, 1)), 1)
+                self.assertEqual(shell_jobs.remote_retention_tick(60, 1), [])
+                self.assertEqual(clean.call_count, 2)
+                self.assertEqual(json.loads((root / ("a"*32) / "retention-stdout.json").read_text())["state"],
+                                 "UNCONFIRMED")
+
+    def test_retention_candidates_preserve_unknown_recent_and_claimed_streams(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            def fixture(rid, size, age, state="COMPLETED"):
+                directory = root / rid
+                directory.mkdir()
+                shell_jobs._write(directory / "status.json", {"containment_backend": "systemd"})
+                shell_jobs._write(directory / "result.json", {"state": "completed"})
+                os.utime(directory / "result.json", (time.time()-age, time.time()-age))
+                data = b"x"*size
+                (directory / "stdout.log").write_bytes(data)
+                return {"state": "completed", "exit_code": 0,
+                        "execution_evidence": {"local_execution_state": "COMPLETED",
+                            "execution_state": state, "remote_receipt_state": "AVAILABLE",
+                            "remote_command_exit_code": 0},
+                        "local_drain": {"streams": {
+                            "stdout": {"bytes": size, "sha256": hashlib.sha256(data).hexdigest()},
+                            "stderr": {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()}}}}
+            records = {"a"*32: fixture("a"*32, 20, 120), "b"*32: fixture("b"*32, 40, 120),
+                       "c"*32: fixture("c"*32, 80, 0),
+                       "d"*32: fixture("d"*32, 90, 120, "UNKNOWN"),
+                       "e"*32: fixture("e"*32, 100, 120)}
+            shell_jobs._write(root / ("e"*32) / "retention-stdout.json", {"state": "CLAIMED"})
+            with patch.object(shell_jobs, "status", side_effect=lambda rid, **kw: records[rid]), \
+                 patch.object(shell_jobs, "cleanup_remote_output") as cleanup:
+                candidates = shell_jobs.remote_retention_candidates(60)
+                self.assertEqual([item["job_id"] for item in candidates], ["b"*32, "a"*32])
+                cleanup.assert_not_called()
 
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
@@ -81,6 +655,74 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "completed")
             self.assertIn("END_MARKER", result["stdout"])
             self.assertLessEqual((Path(tmp) / job["job_id"] / "stdout.log").stat().st_size, shell_jobs.MAX_LOG_BYTES)
+
+    def test_restart_preserves_running_worker_across_fresh_interpreter(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            started = shell_jobs.start([sys.executable, "-c",
+                "import time; time.sleep(2); print('survived restart')"], 15, "fixture")
+            job = Path(tmp) / started["job_id"]
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if shell_jobs.status(job.name).get("local_worker_identity_observed"):
+                    break
+                time.sleep(.02)
+            self.assertTrue(shell_jobs.status(job.name).get("local_worker_identity_observed"))
+            # Fail the fixture if recovery attempts any remote cancellation.
+            source = Path(shell_jobs.__file__).resolve().parent
+            script = ("import json, shell_jobs; from unittest.mock import patch; "
+                      "p=patch.object(shell_jobs.subprocess,'run',side_effect=AssertionError('unexpected cancel')); "
+                      "p.start(); print(json.dumps(shell_jobs.recover_active_jobs()))")
+            result = subprocess.run([sys.executable, "-c", script], cwd=source,
+                                    env={**os.environ, "SHELL_JOB_DIRECTORY": tmp},
+                                    capture_output=True, text=True, timeout=8, check=True)
+            recovered = json.loads(result.stdout)
+            self.assertEqual(recovered["preserved_active"], 1)
+            self.assertEqual(recovered["uncertain"], 0)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                state = shell_jobs.status(job.name)
+                if state["state"] == "completed":
+                    break
+                time.sleep(.05)
+            self.assertEqual(state["state"], "completed")
+            self.assertEqual(state["stdout"], "survived restart" + chr(10))
+
+    def test_restart_worker_identity_requires_matching_boot_namespace_and_start(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            self.assertTrue(shell_jobs._restart_worker_observed(job, metadata))
+            for field, value in (("boot_id", "other"), ("pid_namespace", "other"),
+                                 ("start_ticks", identity["start_ticks"] + 1)):
+                self.assertFalse(shell_jobs._restart_worker_observed(job,
+                    {**metadata, "worker_identity": {**identity, field: value}}))
+            (job / "worker.pid").write_text(str(identity["pid"] + 1))
+            self.assertFalse(shell_jobs._restart_worker_observed(job, metadata))
+            (job / "worker.pid").write_text(str(identity["pid"]))
+            with patch.object(shell_jobs, "_worker_identity", return_value=(identity, "Z")):
+                self.assertFalse(shell_jobs._restart_worker_observed(job, metadata))
+
+    def test_restart_preserves_verified_native_and_inventory_workers(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            for index, kind in enumerate(("native", "inventory")):
+                job = Path(tmp) / format(index + 1, "032x")
+                job.mkdir()
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                    "worker_identity": identity, "job_kind": kind})
+                shell_jobs._write(job / "input.json", {kind: {}, "timeout": 20})
+            with patch.object(shell_jobs, "_request_inventory_stop") as stop, \
+                 patch.object(shell_jobs.subprocess, "run") as remote:
+                report = shell_jobs.recover_active_jobs()
+            self.assertEqual(report["preserved_active"], 2)
+            self.assertEqual(report["uncertain"], 0)
+            stop.assert_not_called()
+            remote.assert_not_called()
+            self.assertFalse(any(Path(tmp).glob("*/result.json")))
 
     def test_startup_recovery_marks_remote_gone(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
@@ -471,6 +1113,83 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(evidence["remote_exit_code"], code)
                 self.assertFalse(evidence["remote_process_tree_verified"])
                 self.assertFalse(evidence["effect_verified"])
+
+    def test_remote_cancel_rejects_invalid_pid_and_wrong_group(self):
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            base = home / ".mad4b-shell-jobs"
+            base.mkdir(mode=0o700)
+            job = base / ("a" * 32)
+            job.mkdir(mode=0o700)
+            marker = job / "process"
+            command = shell_jobs._remote_cancel(["ssh", "fixture", "ignored"], job.name, private_home=True)[-1]
+            for pid in ("0", "1", "-1", "000"):
+                marker.write_text(pid + " 123\n")
+                marker.chmod(0o600)
+                run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                     capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 5, run.stderr)
+            pid = os.getpid()
+            start = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            marker.write_text(f"{pid} {start}\n")
+            # Explicitly avoid running the cancellation against the test
+            # process if it happens to be a session leader.
+            if os.getsid(0) != pid or os.getpgrp() != pid:
+                run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                     capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 9, run.stderr)
+            marker.chmod(0o644)
+            run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                 capture_output=True, timeout=5)
+            self.assertEqual(run.returncode, 7, run.stderr)
+
+    def test_real_private_process_group_cancellation_observes_scope(self):
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / ".mad4b-shell-jobs"
+            base.mkdir(mode=0o700)
+            job = base / ("b" * 32)
+            job.mkdir(mode=0o700)
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     start_new_session=True)
+            try:
+                start = Path(f"/proc/{child.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+                marker = job / "process"
+                marker.write_text(f"{child.pid} {start}\n")
+                marker.chmod(0o600)
+                command = shell_jobs._remote_cancel(["ssh", "fixture", "ignored"], job.name, private_home=True)[-1]
+                # Reap concurrently so the group observation is not a zombie.
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(child.wait, 10)
+                    run = subprocess.run(shlex.split(command), env={**os.environ, "HOME": tmp},
+                                         capture_output=True, timeout=8)
+                    self.assertNotEqual(future.result(), 0)
+                self.assertEqual(run.returncode, 10, run.stderr)
+                self.assertFalse(shell_jobs._remote_cancel_evidence(10)["remote_process_tree_verified"])
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_cancel_observation_survives_racing_completion_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["ssh", "fixture", "ignored"]}))
+            def finish(*args, **kwargs):
+                shell_jobs._publish_result(job, {"state": "failed", "exit_code": 143})
+                return type("R", (), {"returncode": 10})()
+            with patch.object(shell_jobs.subprocess, "run", side_effect=finish):
+                result = shell_jobs.cancel(job.name)
+            self.assertEqual(result["state"], "failed")
+            self.assertEqual(result["latest_remote_cancel_observation"]["observation"],
+                             "PROCESS_GROUP_NOT_OBSERVED_AFTER_SIGNAL")
+            self.assertFalse(result["latest_remote_cancel_observation"]["remote_process_tree_verified"])
 
     def test_recovery_signal_delivery_is_not_tree_termination(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
@@ -1070,4 +1789,11 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(result[stream].encode(), expected[-response_limit:])
                 self.assertEqual(result[stream + "_retained_bytes"], limit)
                 self.assertEqual(result[stream + "_response_truncated"], response_limit < limit)
+                import hashlib
+                digest = hashlib.sha256()
+                for _ in range(repetitions):
+                    digest.update(byte * block)
+                digest.update(marker)
+                self.assertEqual(result["execution_evidence"]["complete_streams"][stream],
+                                 {"sha256": digest.hexdigest(), "bytes": repetitions * block + len(marker)})
             self.assertFalse(result["outcome"]["effect_verified"])

@@ -15,6 +15,42 @@ SCOPE = "hosting-2:staging"
 ROOT = "/home/u948953904/domains/allroyalegypt.com/public_html/staging"
 
 class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_packaged_wordpress_scripts_match_eval_contract(self):
+        import remote_transport as transport
+        from wordpress_scripts import script_body
+        scripts = {
+            "template_read.php": (transport.TEMPLATE_READ_PHP, "MAD4B_TEMPLATE_ID"),
+            "template_write.php": (transport.TEMPLATE_WRITE_PHP, "PRECONDITION_FAILED"),
+            "content_inventory.php": (transport.CONTENT_INVENTORY_PHP, "MAD4B_INVENTORY_OFFSET"),
+            "row_reconcile.php": (transport.ROW_RECONCILE_PHP, "row_digest"),
+        }
+        for name, (body, marker) in scripts.items():
+            with self.subTest(name=name):
+                self.assertEqual(script_body(name), body)
+                self.assertTrue(body.startswith("\n"))
+                self.assertNotIn("<?php", body)
+                self.assertIn(marker, body)
+        for name in ("../remote_transport.py", "/etc/passwd", "missing.php"):
+            with self.assertRaisesRegex(ValueError, "wordpress_script_not_registered"):
+                script_body(name)
+
+    def test_packaged_wordpress_script_missing_or_malformed_fails_closed(self):
+        from wordpress_scripts import script_body
+        with tempfile.TemporaryDirectory() as tmp, patch("wordpress_scripts._DIRECTORY", Path(tmp)):
+            path = Path(tmp) / "template_read.php"
+            with self.assertRaisesRegex(ValueError, "wordpress_script_missing"):
+                script_body(path.name)
+            path.write_bytes(b"not PHP")
+            with self.assertRaisesRegex(ValueError, "wordpress_script_invalid"):
+                script_body(path.name)
+            path.write_bytes(b"<?php\nfixture\n")
+            self.assertEqual(script_body(path.name), "\nfixture\n")
+            other = Path(tmp) / "other.php"
+            path.rename(other)
+            path.symlink_to(other)
+            with self.assertRaisesRegex(ValueError, "wordpress_script_missing"):
+                script_body(path.name)
+
     def test_legacy_alias_uses_matching_managed_site(self):
         from remote_transport import SCOPES, PRODUCTION_READ_SCOPES, scope_for
         for env, aliases in (("staging", SCOPES), ("production", PRODUCTION_READ_SCOPES)):
@@ -34,6 +70,33 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
                         scope_for(TARGET, alias, managed=True)
                 else:
                     self.assertNotIn("management", scope_for(TARGET, alias, managed=True)[1])
+
+    def test_semantic_readback_identity_binds_scope_args_and_key_generation(self):
+        import ssh_binding
+        from remote_transport import readback_semantic_identity
+        target = {"id": TARGET, "host": "fixture.invalid", "port": 22, "username": "operator"}
+        scope = {"root": ROOT, "origin": "https://fixture.invalid", "environment": "staging"}
+        args = {"target_id": TARGET, "scope_id": SCOPE, "operation": "core_version"}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / TARGET
+            directory.mkdir()
+            key = directory / "id_ed25519"
+            key.write_text("fixture")
+            key.chmod(0o600)
+            pin = directory / "known_hosts_verified"
+            pin.write_text("[fixture.invalid]:22 ssh-ed25519 AAAATEST\\n".replace("\\n", "\n"))
+            pin.chmod(0o600)
+            with patch.object(ssh_binding, "BINDING_DIRECTORY", Path(tmp)), patch(
+                    "remote_transport.scope_for", return_value=(target, scope)):
+                initial = readback_semantic_identity(args)
+                self.assertEqual(len(initial), 64)
+                self.assertEqual(initial, readback_semantic_identity(dict(args)))
+                self.assertNotEqual(initial, readback_semantic_identity({**args, "timeout_seconds": 60}))
+                scope["origin"] = "https://other.invalid"
+                self.assertNotEqual(initial, readback_semantic_identity(args))
+                scope["origin"] = "https://fixture.invalid"
+                key.write_text("new fixture generation")
+                self.assertNotEqual(initial, readback_semantic_identity(args))
 
     async def test_other_target_cannot_use_staging_scope(self):
         result = await remote_exec("hosting-1", SCOPE, "site_root")
@@ -123,6 +186,82 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
             result = await remote_exec(TARGET, "hosting-2:production", "migration_preflight")
         self.assertEqual(result["reason"], "migration_staging_only")
         ssh.assert_not_awaited()
+
+    async def test_streamed_transfer_resumes_verified_partial_without_overwrite(self):
+        import subprocess
+        import shlex
+        from remote_transport import transfer_verified_local_artifact
+        payload = b"first checkpoint\x00\xffremaining artifact"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "wp-content/uploads/mad4b-central-transport"
+            parent.mkdir(parents=True)
+            source = root / "source"
+            source.write_bytes(payload)
+            dest = parent / "test.zip"
+            sent = []
+            async def local_ssh(target, command, **kwargs):
+                result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=5)
+                if result.returncode:
+                    raise ValueError("remote_execution_failed")
+                return result.stdout.decode().strip()
+            async def stream(target, command, handle, timeout):
+                remaining = handle.read()
+                sent.append(remaining)
+                # A disconnected first transport delivers only a prefix.
+                data = remaining[:12] if len(sent) == 1 else remaining
+                result = subprocess.run(["bash", "-c", command], input=data, capture_output=True, timeout=5)
+                if result.returncode or result.stdout != b"VERIFIED\n":
+                    raise ValueError("streamed_transfer_unconfirmed")
+            with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": tmp})), \
+                 patch("remote_transport.assert_scope", new=AsyncMock()), \
+                 patch("remote_transport.ssh", side_effect=local_ssh), \
+                 patch("remote_transport._stream_remaining_artifact", side_effect=stream):
+                first = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertEqual(first["state"], "OUTCOME_UNKNOWN")
+                self.assertFalse(dest.exists())
+                second = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertEqual(second["state"], "READBACK_VERIFIED")
+                self.assertEqual(second["resumed_bytes"], 12)
+                self.assertEqual(sent, [payload, payload[12:]])
+                self.assertEqual(dest.read_bytes(), payload)
+                again = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertTrue(again["idempotent"])
+                self.assertEqual(len(sent), 2)
+                dest.write_bytes(b"different")
+                conflict = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+                self.assertEqual(conflict["state"], "OUTCOME_UNKNOWN")
+                self.assertEqual(dest.read_bytes(), b"different")
+
+    async def test_streamed_transfer_rejects_corrupt_checkpoint_without_sending(self):
+        import subprocess
+        from remote_transport import transfer_verified_local_artifact, _resume_transfer_command
+        payload = b"valid contents"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "wp-content/uploads/mad4b-central-transport"
+            parent.mkdir(parents=True)
+            source = root / "source"
+            source.write_bytes(payload)
+            dest = parent / "test.zip"
+            subprocess.run(["bash", "-c", _resume_transfer_command(str(dest), digest, len(payload))],
+                           check=True, capture_output=True)
+            next(parent.glob(".mad4b-transfer-*/partial")).write_bytes(b"wrong")
+            async def local_ssh(target, command, **kwargs):
+                result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=5)
+                if result.returncode:
+                    raise ValueError("remote_execution_failed")
+                return result.stdout.decode().strip()
+            with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": tmp})), \
+                 patch("remote_transport.assert_scope", new=AsyncMock()), \
+                 patch("remote_transport.ssh", side_effect=local_ssh), \
+                 patch("remote_transport._stream_remaining_artifact", new=AsyncMock()) as send:
+                result = await transfer_verified_local_artifact(TARGET, SCOPE, str(source), "test.zip", digest)
+            self.assertEqual(result["reason"], "remote_checkpoint_checksum_mismatch")
+            send.assert_not_awaited()
+            self.assertFalse(dest.exists())
 
     async def test_transfer_rejects_wrong_origin_before_creating_directory(self):
         fake_target = {"id": TARGET, "port": 65002}

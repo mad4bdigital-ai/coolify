@@ -197,6 +197,125 @@ class BulkJobTests(unittest.TestCase):
         self.assertNotIn("private fixture", json.dumps(report))
         self.assertFalse(report["summary"]["application_effect_verified"])
 
+    def test_legacy_scoped_readback_retains_stdout_without_stream_digest(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        metadata = json.loads((job / "status.json").read_text())
+        metadata["job_kind"] = "scoped_readback"
+        shell_jobs._write(job / "status.json", metadata)
+        shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "completed", "exit_code": 0})
+        (job / "stdout.log").write_bytes(b"legacy fixture")
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertEqual((job / "stdout.log").read_bytes(), b"legacy fixture")
+        self.assertFalse((shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")).exists())
+
+    def _completed_native_batch(self, *, verified=True):
+        import native_operations as native
+        request = {"operation": "artifact_delivery", "target_id": "fixture",
+                   "scope_id": "fixture:site", "artifact_sha256": "1" * 64,
+                   "chunk_count": 1, "filename": "fixture.zip"}
+        receipt = {"contract": native.CONTRACT, "state": "VERIFIED",
+                   **{k: request[k] for k in ("operation", "target_id", "scope_id", "filename")},
+                   "expected_sha256": "1" * 64, "observed_sha256": ("1" if verified else "2") * 64}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        status = json.loads((job / "status.json").read_text())
+        status.update(job_kind="native", native_request=request)
+        shell_jobs._write(job / "status.json", status)
+        shell_jobs._write(job / "result.json", {"state": "completed", "native_receipt": receipt})
+        return job, receipt
+
+    def test_native_receipt_survives_history_pruning(self):
+        job, receipt = self._completed_native_batch()
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertFalse(job.exists())
+        report = shell_jobs.batch_status(self.batch_id)
+        evidence = report["items"][0]["execution_evidence"]
+        self.assertEqual(evidence["native_receipt"], receipt)
+        self.assertEqual(evidence["application_effect_state"], "VERIFIED")
+        archived = json.loads((shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")).read_text())
+        self.assertEqual(archived["contract"], "registry.batch-archived-evidence.v2")
+        self.assertNotIn("native_request", json.dumps(archived))
+        self.assertNotIn("chunk_count", json.dumps(archived))
+
+    def test_unverified_native_receipt_is_not_pruned(self):
+        job, _ = self._completed_native_batch(verified=False)
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertTrue(job.exists())
+        self.assertEqual(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"]["execution_state"], "UNKNOWN")
+
+    def test_corrupt_archived_native_evidence_is_not_accepted(self):
+        job, _ = self._completed_native_batch()
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        path = shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")
+        archived = json.loads(path.read_text())
+        archived["execution_evidence"]["native_receipt"]["observed_sha256"] = "2" * 64
+        shell_jobs._write(path, archived)
+        self.assertIsNone(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"])
+
+    def test_full_stream_evidence_survives_history_pruning(self):
+        import hashlib
+        import sys
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        raw = b"binary\\x00payload" * 10000
+        # Run the real local worker, with a deterministic subprocess fixture.
+        shell_jobs._write(job / "input.json", {"argv": [sys.executable, "-c",
+                          "import sys;sys.stdout.buffer.write(b'binary\\\\x00payload'*10000)"], "timeout": 5})
+        with patch.object(shell_jobs, "MAX_LOG_BYTES", 65536):
+            shell_jobs.run_worker(job.name)
+            self.assertEqual((job / "stdout.log").stat().st_size, 65536)
+            with patch.object(shell_jobs, "MAX_JOBS", 1):
+                shell_jobs._prune()
+        self.assertFalse(job.exists())
+        evidence = shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"]
+        self.assertEqual(evidence["complete_streams"]["stdout"],
+                         {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)})
+        self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+        archive = shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")
+        record = json.loads(archive.read_text())
+        record["execution_evidence"]["complete_streams"]["stdout"]["bytes"] += 1
+        shell_jobs._write(archive, record)
+        self.assertIsNone(shell_jobs.batch_status(self.batch_id)["items"][0]["execution_evidence"])
+
+    def test_single_request_recovery_without_original_command(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+            job = shell_jobs.ROOT / report["items"][0]["job_id"]
+            shell_jobs._write(job / "result.json", {"state": "completed", "exit_code": 0})
+            recovered = shell_jobs.recover_single_request(self.batch_id, include_output=True)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(recovered["job_id"], job.name)
+        self.assertEqual(recovered["state"], "completed")
+        self.assertEqual(recovered["output_state"], "available_via_job_log")
+        self.assertFalse(recovered["automatic_retry"])
+
+    def test_single_request_absence_and_multi_member_are_not_execution(self):
+        self.assertEqual(shell_jobs.recover_single_request(self.batch_id)["state"], "request_not_observed")
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            shell_jobs.start_batch(self.batch_id, self.jobs)
+        with self.assertRaisesRegex(ValueError, "request_not_single_member"):
+            shell_jobs.recover_single_request(self.batch_id)
+
+    def test_single_request_recovers_archived_evidence_without_output(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        shell_jobs._write(job / "result.json", {"state": "completed", "exit_code": 0})
+        with patch.object(shell_jobs, "MAX_JOBS", 0):
+            shell_jobs._prune()
+        self.assertFalse(job.exists())
+        recovered = shell_jobs.recover_single_request(self.batch_id, include_output=True)
+        self.assertEqual(recovered["state"], "completed")
+        self.assertEqual(recovered["output_state"], "expired_or_unavailable")
+
     def test_failed_archive_retains_live_job(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
             report = shell_jobs.start_batch(self.batch_id, self.jobs)
@@ -308,7 +427,9 @@ class BulkJobTests(unittest.TestCase):
                 script = shlex.split(command)[2]
                 # Simulate a very short process disappearing before /proc read.
                 # The actual local child must still be waited for and its status preserved.
-                result = subprocess.run(["bash", "-c", "awk() { return 1; }; " + script],
+                self.assertEqual(script.count("/proc/$pid/stat"), 1)
+                script = script.replace("/proc/$pid/stat", "/nonexistent-registry-proc-fixture/$pid/stat")
+                result = subprocess.run(["bash", "-c", script],
                                         env={**os.environ, "HOME": home}, capture_output=True, timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr.decode("utf-8", "replace"))
                 marker = Path(home) / ".mad4b-shell-jobs" / format(index, "032x") / "process"
@@ -640,7 +761,7 @@ digest = hashlib.sha256(data).hexdigest()
 
 async def ssh(target, command, *, max_output=8192, timeout_seconds=None):
     assert timeout_seconds is not None and timeout_seconds > 0
-    if command.startswith("realpath "):
+    if command == "test -d /fixture/site/wp-content/uploads && realpath -e -- /fixture/site/wp-content/uploads":
         return "/fixture/site/wp-content/uploads"
     if command.endswith("option get home"):
         return scope["origin"]

@@ -1,7 +1,9 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import asyncio
+import logging
 import json
 import codecs
+import base64
 import hashlib
 import stat
 import fcntl
@@ -16,7 +18,43 @@ import subprocess
 import sys
 import uuid
 import time
+import threading
 from datetime import datetime, timezone
+
+# Retain only children actually spawned by this process. A single lazy
+# reaper collects their exit status without waiting in the admission path.
+# It never signals a worker or claims that its remote effects settled.
+_REAL_POPEN = subprocess.Popen
+_owned_workers = set()
+_worker_condition = threading.Condition()
+_worker_reaper = None
+
+
+def _reap_owned_workers():
+    global _worker_reaper
+    with _worker_condition:
+        while _owned_workers:
+            for worker in tuple(_owned_workers):
+                if worker.poll() is not None:
+                    _owned_workers.discard(worker)
+            if _owned_workers:
+                _worker_condition.wait(timeout=0.25)
+        _worker_reaper = None
+
+
+def _retain_worker(worker):
+    global _worker_reaper
+    # Synthetic admission fixtures are not OS children.
+    if not isinstance(worker, _REAL_POPEN):
+        return
+    with _worker_condition:
+        _owned_workers.add(worker)
+        if _worker_reaper is None:
+            _worker_reaper = threading.Thread(target=_reap_owned_workers,
+                                              name="registry-worker-reaper", daemon=True)
+            _worker_reaper.start()
+        _worker_condition.notify()
+
 
 ROOT = Path(os.environ.get("SHELL_JOB_DIRECTORY", "/run/mad4b/migration-chunks/shell-jobs"))
 def _resource_setting(name, default, minimum, maximum):
@@ -38,6 +76,16 @@ MAX_JOBS = _resource_setting("SHELL_JOB_HISTORY_TARGET", 500, 1, 100000)
 MIN_FREE_BYTES = _resource_setting("SHELL_JOB_MIN_FREE_BYTES", 64 * 1024 * 1024, 1048576, 1024 ** 4)
 
 
+def _valid_stream_evidence(streams):
+    if not isinstance(streams, dict) or set(streams) != {"stdout", "stderr"}:
+        return False
+    return all(isinstance(item, dict) and set(item) == {"sha256", "bytes"}
+               and isinstance(item["sha256"], str) and len(item["sha256"]) == 64
+               and all(ch in "0123456789abcdef" for ch in item["sha256"])
+               and type(item["bytes"]) is int and item["bytes"] >= 0
+               for item in streams.values())
+
+
 def _local_drain_evidence(directory):
     """Read evidence written by the worker after waiting and flushing both streams."""
     try:
@@ -49,7 +97,8 @@ def _local_drain_evidence(directory):
             or evidence.get("job_id") != directory.name
             or evidence.get("local_streams_drained") is not True
             or type(evidence.get("local_process_exit_code")) is not int
-            or evidence.get("remote_process_tree_verified") is not False):
+            or evidence.get("remote_process_tree_verified") is not False
+            or ("streams" in evidence and not _valid_stream_evidence(evidence["streams"]))):
         return None
     return evidence
 
@@ -166,7 +215,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                              and receipt.get("state") in JOB_STATES
                              and receipt.get("state") not in ("queued", "running"))
             if receipt_valid and receipt.get("state") == "completed":
-                receipt_valid = type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
+                receipt_valid = (_verified_native({**metadata, **receipt}) if status_valid and metadata.get("job_kind") == "native"
+                                 else type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0)
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
@@ -236,11 +286,18 @@ def _prepare_json_record(directory, data, *, max_bytes=None):
     return temp
 
 
+def _notify_evidence_change():
+    from store_events import notify
+    notify(ROOT)
+
+
 def _write(path, data):
     # Unique temporary files prevent concurrent status writers sharing an inode.
     temp = _prepare_json_record(path.parent, data)
     try:
         os.replace(temp, path)
+        if path.name in ("local-drain.json", "remote-state-observation.json"):
+            _notify_evidence_change()
     finally:
         temp.unlink(missing_ok=True)
 
@@ -255,6 +312,7 @@ def _publish_result(directory, data):
     try:
         # A hard link is atomic and fails if another writer won the race.
         os.link(temp, result)
+        _notify_evidence_change()
         return True
     except FileExistsError:
         return False
@@ -281,7 +339,7 @@ def _prune():
             receipt = json.loads((directory / "result.json").read_text())
             # Do not discard uncertain outcomes, including SSH 255 and timeout.
             # A process exit alone is not proof of a verified remote mutation.
-            if receipt.get("state") != "completed" or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
+            if receipt.get("state") != "completed":
                 continue
             children = list(directory.iterdir())
             if any(child.is_symlink() or not child.is_file() for child in children):
@@ -300,7 +358,18 @@ def _prune():
                     or metadata.get("job_id", directory.name) != directory.name):
                 continue
             # Complete inventory artifacts are not disposable log history.
-            if metadata.get("job_kind") == "inventory":
+            kind = metadata.get("job_kind")
+            if kind == "inventory" or metadata.get("containment_backend") == "systemd":
+                # Remote readback still needs the persisted SSH intent.
+                # Do not prune until remote retention is coordinated.
+                continue
+            if kind == "native":
+                # Native success has an effect receipt, not a process exit.
+                # A standalone receipt has no durable batch archive destination.
+                if ("batch_id" not in metadata or not _verified_native({**metadata, **receipt})
+                        or "exit_code" in receipt):
+                    continue
+            elif type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
                 continue
             if "batch_id" in metadata and not _archive_batch_completion(metadata["batch_id"], directory.name):
                 # A batch's reported completion must survive history pruning.
@@ -326,6 +395,7 @@ def _private_marker_setup(create=False):
 
 
 def _remote_wrapper(command, job_id, timeout, *, private_home=False):
+    _path(job_id)
     if private_home:
         # The enrolled noninteractive SSH environment already resolves the
         # native commands. Login profiles can inject banners into stdout.
@@ -334,17 +404,20 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
             "set -eu; umask 077; " + _private_marker_setup(create=True)
             + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
             + "setsid timeout -k 5 " + str(timeout) + " bash -c " + shlex.quote(command) + " & "
-            + "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+            + "pid=$!; if IFS= read -r line < /proc/$pid/stat 2>/dev/null; then "
+            + 'read -ra fields <<< "\u0024{line##*) }"; start="\u0024{fields[19]:-}"; '
             + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; fi; wait \"$pid\""
         )
         return "bash -c " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
     script = (
-        "set -eu; umask 077; mkdir -p /tmp/mad4b-shell-jobs; "
-        "chmod 700 /tmp/mad4b-shell-jobs; "
+        "set -eu; umask 077; mkdir -m 700 /tmp/mad4b-shell-jobs 2>/dev/null || :; "
+        'test -d /tmp/mad4b-shell-jobs && test ! -L /tmp/mad4b-shell-jobs '
+        '&& test -O /tmp/mad4b-shell-jobs && test "$(stat -c %a /tmp/mad4b-shell-jobs)" = 700 || exit 7; '
         "mkdir -m 700 " + shlex.quote(root) + "; "
         "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
-        "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+        "pid=$!; if IFS= read -r line < /proc/$pid/stat 2>/dev/null; then "
+        'read -ra fields <<< "\u0024{line##*) }"; start="\u0024{fields[19]:-}"; '
         "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; fi; "
         "wait \"$pid\""
     )
@@ -352,27 +425,649 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
 
 
 def _remote_cancel(argv, job_id, *, private_home=False):
+    _path(job_id)
     if private_home:
-        _path(job_id)
-        prefix = "set -eu; " + _private_marker_setup() + 'f="$base/' + job_id + '/process"; '
+        prefix = "set -eu; " + _private_marker_setup() + 'root="$base/' + job_id + '"; '
     else:
-        marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
-        prefix = "set -eu; f=" + shlex.quote(marker) + "; "
+        prefix = (
+            'set -eu; base=/tmp/mad4b-shell-jobs; '
+            'test -d "$base" && test ! -L "$base" && test -O "$base" '
+            '&& test "$(stat -c %a "$base")" = 700 || exit 7; '
+            'root="$base/' + job_id + '"; '
+        )
     script = (
-        prefix +
-        "test -f \"$f\" || exit 4; read pid expected < \"$f\"; "
-        "case \"$pid:$expected\" in *[!0-9:]*|'') exit 5;; esac; "
-        "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
-        "test \"$actual\" = \"$expected\" || exit 6; "
-        "kill -TERM -- -\"$pid\"; sleep 2; "
-        "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
-        "if test \"$actual\" = \"$expected\"; then kill -KILL -- -\"$pid\"; fi"
+        prefix
+        + 'test -d "$root" || exit 4; '
+        'test ! -L "$root" && test -O "$root" && test "$(stat -c %a "$root")" = 700 || exit 7; '
+        'f="$root/process"; test -f "$f" || exit 4; '
+        'test ! -L "$f" && test -O "$f" && test "$(stat -c %a "$f")" = 600 || exit 7; '
+        'read -r pid expected extra < "$f" || exit 5; '
+        '[[ "$pid" =~ ^[1-9][0-9]*$ && "$expected" =~ ^[0-9]+$ && -z "$extra" ]] || exit 5; '
+        '[[ "$pid" != 1 ]] || exit 5; '
+        # Linux comm can contain spaces and parentheses. Strip through the
+        # final closing parenthesis before indexing the remaining fields.
+        'identity() { local line; local -a fields; '
+        'IFS= read -r line < "/proc/$pid/stat" 2>/dev/null || return 1; '
+        'read -ra fields <<< "\u0024{line##*) }"; '
+        '[[ "\u0024{fields[19]:-}" = "$expected" ]] || return 1; '
+        '[[ "\u0024{fields[2]:-}" = "$pid" && "\u0024{fields[3]:-}" = "$pid" ]] || return 2; }; '
+        'if identity; then :; else rc=$?; [[ "$rc" = 2 ]] && exit 9; exit 6; fi; '
+        'kill -TERM -- -"$pid" || exit 9; sleep 2; '
+        # Recheck ownership before escalation. Never signal a reused PID or
+        # group after its original leader identity has disappeared.
+        'if identity; then kill -KILL -- -"$pid" || exit 9; '
+        'else rc=$?; [[ "$rc" = 2 ]] && exit 9; fi; '
+        'for i in 1 2 3 4 5; do '
+        'if ! kill -0 -- -"$pid" 2>/dev/null; then exit 10; fi; sleep .2; done; '
+        'exit 8'
     )
     shell = "bash -c " if private_home else "bash -lc "
     return argv[:-1] + [shell + shlex.quote(script)]
 
+def _systemd_unit(job_id):
+    _path(job_id)
+    return "mad4b-job-" + job_id + ".service"
+
+
+def _systemd_receipt_script(command, job_id):
+    _path(job_id)
+    digest = hashlib.sha256(command.encode()).hexdigest()
+    return (
+        'set -eu; umask 077; root=$(dirname -- "$0"); '
+        '[[ "$root" = /* && -d "$root" && ! -L "$root" && -O "$root" '
+        '&& "$(stat -c %a "$root")" = 700 ]] || exit 125; '
+        'invocation="\u0024{INVOCATION_ID:-}"; '
+        '[[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || exit 125; '
+        # The source script is private and removed before dispatch. A
+        # second invocation cannot reuse the same prepared script path.
+        'rm -- "$0"; '
+        'mkfifo -m 600 "$root/stdout.fifo" "$root/stderr.fifo"; '
+        'exec 3>&1 4>&2; '
+        # Preserve live output where possible, but continue draining after a
+        # broken SSH pipe. The retained prefix is bounded independently.
+        'capture() { local name="$1" fd="$2"; set -o pipefail; '
+        'if tee -p "/dev/fd/$fd" < "$root/$name.fifo" | '
+        '{ if head -c ' + str(MAX_LOG_BYTES) + ' > "$root/$name.next"; then h=0; else h=$?; fi; '
+        'cat >/dev/null; exit "$h"; }; then '
+        'mv -- "$root/$name.next" "$root/$name"; fi; }; '
+        'capture stdout 3 & out=$!; capture stderr 4 & err=$!; '
+        'if /bin/bash -lc ' + shlex.quote(command) + ' > "$root/stdout.fifo" 2> "$root/stderr.fifo"; '
+        'then rc=0; else rc=$?; fi; '
+        'wait "$out" || :; wait "$err" || :; '
+        'rm -- "$root/stdout.fifo" "$root/stderr.fifo"; '
+        'tmp=$(mktemp "$root/receipt.XXXXXXXX"); '
+        'printf "MAD4B_REMOTE_RECEIPT_V1 %s %s %s %s\\n" '
+        + job_id + ' ' + digest + ' "$invocation" "$rc" > "$tmp"; '
+        'ln -- "$tmp" "$root/receipt" || { rm -- "$tmp"; exit 125; }; '
+        'rm -- "$tmp"; '
+        # Release only after a normal-exit receipt was published. If the
+        # launcher is killed or submission is uncertain, retain its claim.
+        'rm -f -- "$root/output-reservation"; exit "$rc"'
+    )
+
+
+def _remote_storage_claim_script(job_id):
+    """Serialize estimated output reservations on the remote private volume."""
+    _path(job_id)
+    # Reuse operator settings. Include metadata overhead and conservative
+    # inode headroom, not a filesystem quota or reservation of physical blocks.
+    needed = (2 * MAX_LOG_BYTES + 1023) // 1024 + 16
+    floor = (MIN_FREE_BYTES + 1023) // 1024
+    return (
+        'set -o pipefail; '
+        'exec 8< "$base"; flock -x -w 10 8 || exit 125; '
+        'free=$(df -Pk -- "$base" | awk \'END {print $4}\') || exit 125; '
+        'inodes=$(df -Pi -- "$base" | awk \'END {print $4}\') || exit 125; '
+        '[[ "$free" =~ ^(0|[1-9][0-9]{0,14})$ && "$inodes" =~ ^(0|[1-9][0-9]{0,14})$ ]] || exit 125; '
+        '(( free >= ' + str(floor + needed) + ' && inodes >= 12 )) || exit 125; '
+        'remaining=$((free - ' + str(floor + needed) + ')); left=$((inodes - 12)); '
+        'for marker in "$base"/*/output-reservation; do '
+        '[[ -e "$marker" || -L "$marker" ]] || continue; '
+        'parent=$(dirname -- "$marker"); name=$(basename -- "$parent"); '
+        '[[ "$name" =~ ^[0-9a-f]{32}$ && -d "$parent" && ! -L "$parent" && -O "$parent" '
+        '&& "$(stat -c %a "$parent")" = 700 && -f "$marker" && ! -L "$marker" && -O "$marker" '
+        '&& "$(stat -c %a "$marker")" = 600 ]] || exit 125; '
+        'pending=$(head -c 16 -- "$marker") || exit 125; '
+        '[[ "$pending" =~ ^[1-9][0-9]{0,13}$ ]] || exit 125; '
+        '(( remaining >= pending && left >= 12 )) || exit 125; '
+        'remaining=$((remaining - pending)); left=$((left - 12)); done; '
+        'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
+        'printf "%s\\n" ' + str(needed) + ' > "$root/output-reservation"; '
+        'exec 8<&-; '
+    )
+
+
+def _systemd_job_wrapper(command, job_id, timeout):
+    unit = _systemd_unit(job_id)
+    script = _systemd_receipt_script(command, job_id)
+    # The exclusive directory claim precedes systemd submission. An
+    # existing job ID is never dispatched a second time.
+    outer = (
+        "set -eu; umask 077; " + _private_marker_setup(create=True)
+        + _remote_storage_claim_script(job_id)
+        + 'printf "%s" ' + shlex.quote(script) + ' > "$root/run.sh"; '
+        + 'exec systemd-run --quiet --wait --pipe --collect '
+        '--unit=' + unit + ' --property=Type=exec '
+        '--property=Description=' + shlex.quote("MAD4B durable job " + job_id) + ' '
+        '--property=RuntimeMaxSec=' + str(timeout) + 's '
+        '--property=TimeoutStopSec=5s --property=KillMode=control-group '
+        '-- /bin/bash "$root/run.sh"'
+    )
+    return "bash -lc " + shlex.quote(outer)
+
+def _systemd_cancel(argv, job_id):
+    unit = _systemd_unit(job_id)
+    description = "MAD4B durable job " + job_id
+    script = (
+        "set -eu; unit=" + shlex.quote(unit) + "; "
+        'id=$(systemctl show --property=Id --value "$unit") || exit 12; '
+        'load=$(systemctl show --property=LoadState --value "$unit") || exit 12; '
+        '[[ "$load" = loaded ]] || exit 13; '
+        'desc=$(systemctl show --property=Description --value "$unit") || exit 12; '
+        '[[ "$id" = "$unit" && "$desc" = ' + shlex.quote(description) + ' ]] || exit 12; '
+        'transient=$(systemctl show --property=Transient --value "$unit") || exit 12; '
+        'mode=$(systemctl show --property=KillMode --value "$unit") || exit 12; '
+        '[[ "$transient" = yes && "$mode" = control-group ]] || exit 12; '
+        'invocation=$(systemctl show --property=InvocationID --value "$unit") || exit 12; '
+        '[[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || exit 12; '
+        'cg=$(systemctl show --property=ControlGroup --value "$unit") || exit 12; '
+        # Only inspect the exact default system.slice unit on cgroup v2.
+        # Pin the original events inode before stop. Missing, removed or
+        # unreadable cgroups are not evidence of an empty subtree.
+        'observable=0; '
+        'if [[ "$cg" = "/system.slice/$unit" ]] && '
+        '[[ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ]]; then '
+        'events="/sys/fs/cgroup$cg/cgroup.events"; '
+        'if [[ -f "$events" && ! -L "$events" ]] && { exec 9< "$events"; } 2>/dev/null; then observable=1; fi; fi; '
+        'current=$(systemctl show --property=InvocationID --value "$unit") || exit 12; '
+        '[[ "$current" = "$invocation" ]] || exit 12; '
+        'systemctl stop "$unit" >/dev/null 2>&1 || exit 12; '
+        '[[ "$observable" = 1 ]] || exit 11; '
+        'contents=$(cat <&9 2>/dev/null) || exit 11; '
+        'if grep -qx "populated 0" <<< "$contents" && ! grep -qx "populated 1" <<< "$contents"; then exit 14; fi; '
+        'if grep -qx "populated 1" <<< "$contents" && ! grep -qx "populated 0" <<< "$contents"; then exit 15; fi; '
+        'exit 11'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _systemd_state_argv(argv, job_id):
+    """Read fixed properties for the exact job-derived unit; never signal it."""
+    unit = _systemd_unit(job_id)
+    command = ("systemctl show --no-pager --property=Id --property=Description "
+               "--property=LoadState --property=Transient --property=KillMode "
+               "--property=InvocationID --property=ActiveState --property=SubState -- "
+               + shlex.quote(unit))
+    return argv[:-1] + ["bash -lc " + shlex.quote(command)]
+
+
+def _parse_systemd_state(stdout, job_id):
+    if not isinstance(stdout, bytes) or len(stdout) > 8192:
+        return {"state": "UNCONFIRMED"}
+    try:
+        fields = {}
+        for line in stdout.decode("utf-8", "strict").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key in fields:
+                raise ValueError("invalid_unit_properties")
+            fields[key] = value
+        if fields.get("Id") != _systemd_unit(job_id):
+            return {"state": "UNCONFIRMED"}
+        if fields.get("LoadState") == "not-found":
+            return {"state": "UNIT_NOT_OBSERVED"}
+        invocation = fields.get("InvocationID", "")
+        if (fields.get("LoadState") != "loaded" or fields.get("Transient") != "yes"
+                or fields.get("KillMode") != "control-group"
+                or fields.get("Description") != "MAD4B durable job " + job_id
+                or len(invocation) != 32 or not all(ch in "0123456789abcdef" for ch in invocation)
+                or invocation == "0"*32):
+            return {"state": "UNCONFIRMED"}
+        active = fields.get("ActiveState")
+        if active in ("active", "activating", "reloading", "deactivating"):
+            state = "UNIT_ACTIVITY_OBSERVED"
+        elif active in ("inactive", "failed"):
+            state = "UNIT_TERMINAL_STATE_OBSERVED"
+        else:
+            return {"state": "UNCONFIRMED"}
+        return {"state": state, "unit_active_state": active, "invocation_id": invocation}
+    except (UnicodeError, ValueError):
+        return {"state": "UNCONFIRMED"}
+
+
+def observe_remote_job(job_id):
+    """Explicit readback using the persisted authorized transport, not redispatch."""
+    directory = _path(job_id)
+    metadata = json.loads((directory / "status.json").read_text())
+    payload = json.loads((directory / "input.json").read_text())
+    base = {"contract": "registry.remote-job-observation.v1", "job_id": job_id,
+            "backend": "systemd", "automatic_retry": False,
+            "remote_process_tree_verified": False, "execution_receipt_verified": False}
+    if (metadata.get("job_id") != job_id
+            or metadata.get("containment_backend") != "systemd"
+            or payload.get("containment_backend") != "systemd"
+            or not isinstance(payload.get("argv"), list)
+            or len(payload["argv"]) < 3 or payload["argv"][0] != "ssh"
+            or not all(isinstance(arg, str) for arg in payload["argv"])
+            or not payload["argv"][-2].startswith("root@")):
+        return {**base, "state": "UNCONFIRMED", "reason": "unsupported_or_conflicting_job_identity"}
+    try:
+        remote = subprocess.run(_systemd_state_argv(payload["argv"], job_id),
+                                capture_output=True, timeout=15)
+        observed = (_parse_systemd_state(remote.stdout, job_id) if remote.returncode == 0
+                    else {"state": "UNCONFIRMED"})
+    except (OSError, subprocess.TimeoutExpired):
+        observed = {"state": "UNCONFIRMED"}
+    result = {**base, **observed, "observed_at": datetime.now(timezone.utc).isoformat()}
+    # A separate observation never replaces a worker's execution receipt.
+    _write(directory / "remote-state-observation.json", result)
+    return result
+
+
+def _remote_receipt_argv(argv, job_id):
+    _path(job_id)
+    script = (
+        "set -eu; " + _private_marker_setup()
+        + 'root="$base/' + job_id + '"; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
+        'f="$root/receipt"; test -f "$f" && test ! -L "$f" '
+        '&& test -O "$f" && test "$(stat -c %a "$f")" = 600 || exit 4; '
+        'head -c 513 -- "$f"'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _parse_remote_receipt(raw, job_id, digest):
+    if not isinstance(raw, bytes) or len(raw) > 512:
+        return None
+    try:
+        fields = raw.decode("ascii", "strict").split(" ")
+        if len(fields) != 5 or fields[:3] != ["MAD4B_REMOTE_RECEIPT_V1", job_id, digest]:
+            return None
+        invocation, exit_text = fields[3:]
+        if (len(invocation) != 32 or invocation == "0"*32
+                or any(ch not in "0123456789abcdef" for ch in invocation)
+                or not exit_text.endswith("\n")):
+            return None
+        exit_code = int(exit_text[:-1])
+        if not 0 <= exit_code <= 255 or exit_text != str(exit_code) + "\n":
+            return None
+        return {"invocation_id": invocation, "command_sha256": digest,
+                "remote_command_exit_code": exit_code}
+    except (UnicodeError, ValueError):
+        return None
+
+
+def recover_remote_receipt(job_id):
+    """Fetch the exact remote normal-exit record without replaying the command."""
+    directory = _path(job_id)
+    metadata = json.loads((directory / "status.json").read_text())
+    payload = json.loads((directory / "input.json").read_text())
+    base = {"contract": "registry.remote-command-receipt.v1", "job_id": job_id,
+            "state": "UNCONFIRMED", "automatic_retry": False,
+            "remote_process_tree_verified": False, "application_effect_verified": False}
+    digest = payload.get("remote_intent_sha256")
+    argv = payload.get("argv")
+    if (metadata.get("job_id") != job_id
+            or metadata.get("containment_backend") != "systemd"
+            or payload.get("containment_backend") != "systemd"
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or metadata.get("remote_intent_sha256") != digest
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv)
+            or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+        return {**base, "reason": "unsupported_or_conflicting_job_identity"}
+    try:
+        remote = subprocess.run(_remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
+        parsed = _parse_remote_receipt(remote.stdout, job_id, digest) if remote.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        parsed = None
+    if parsed is None:
+        return {**base, "reason": "remote_receipt_unavailable"}
+    # A previously observed unit incarnation must agree with the receipt.
+    try:
+        observation = json.loads((directory / "remote-state-observation.json").read_text())
+        known = observation.get("invocation_id")
+        if known and known != parsed["invocation_id"]:
+            return {**base, "reason": "remote_invocation_conflict"}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return {**base, "reason": "remote_invocation_unconfirmed"}
+    result = {**base, **parsed, "state": "REMOTE_EXIT_RECORDED"}
+    target = directory / "remote-receipt.json"
+    # First observed receipt is authoritative for remote readback. Keep it
+    # separate from the original local result and do not overwrite it.
+    temp = _prepare_json_record(directory, result)
+    try:
+        try:
+            os.link(temp, target)
+            _notify_evidence_change()
+        except FileExistsError:
+            existing = json.loads(target.read_text())
+            if existing != result:
+                return {**base, "reason": "remote_receipt_conflict"}
+        return result
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _remote_output_argv(argv, job_id, stream, offset, limit, retained_limit):
+    _path(job_id)
+    if (stream not in ("stdout", "stderr") or type(offset) is not int or offset < 0
+            or type(limit) is not int or not 1 <= limit <= MAX_BYTES
+            or type(retained_limit) is not int or retained_limit < 1
+            or offset > retained_limit):
+        raise ValueError("invalid_remote_output_range")
+    script = (
+        "set -eu; set -o pipefail; " + _private_marker_setup()
+        + 'root="$base/' + job_id + '"; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
+        'safe_file() { test -f "$1" && test ! -L "$1" && test -O "$1" '
+        '&& test "$(stat -c %a "$1")" = 600; }; '
+        'safe_file "$root/receipt" || exit 4; '
+        'f="$root/' + stream + '"; safe_file "$f" || exit 4; '
+        'size=$(stat -c %s "$f"); '
+        '[[ "$size" =~ ^[0-9]+$ ]] && (( size <= ' + str(retained_limit) + ' )) || exit 5; '
+        '(( size >= ' + str(offset) + ' )) || exit 6; '
+        'sha=$(sha256sum < "$f"); '
+        'head -c 513 -- "$root/receipt"; '
+        'printf "MAD4B_REMOTE_OUTPUT_V1 %s %s\\n" "$size" "\u0024{sha%% *}"; '
+        'dd if="$f" iflag=skip_bytes,count_bytes skip=' + str(offset) + ' count=' + str(limit) + ' status=none | base64 -w0; '
+        'printf "\\n"; '
+        '[[ "$(sha256sum < "$f")" = "$sha" && "$(stat -c %s "$f")" = "$size" ]] || exit 7'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def read_remote_output_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
+    """Read a bounded binary-safe page of finalized remote retained output."""
+    if stream not in ("stdout", "stderr") or type(offset) is not int or offset < 0:
+        raise ValueError("invalid_remote_output_range")
+    if type(limit) is not int or not 1 <= limit <= MAX_BYTES:
+        raise ValueError("invalid_remote_output_range")
+    if offset and not snapshot:
+        raise ValueError("remote_output_snapshot_required")
+    directory = _path(job_id)
+    metadata = json.loads((directory / "status.json").read_text())
+    payload = json.loads((directory / "input.json").read_text())
+    base = {"contract": "registry.remote-output-page.v1", "job_id": job_id,
+            "stream": stream, "automatic_retry": False, "retained_prefix_only": True}
+    digest, retained_limit = payload.get("remote_intent_sha256"), payload.get("remote_output_limit")
+    argv = payload.get("argv")
+    if (metadata.get("job_id") != job_id or metadata.get("containment_backend") != "systemd"
+            or payload.get("containment_backend") != "systemd"
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or metadata.get("remote_intent_sha256") != digest
+            or type(retained_limit) is not int or retained_limit < 1
+            or metadata.get("remote_output_limit") != retained_limit
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv)
+            or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+        return {**base, "state": "unavailable", "reason": "unsupported_or_conflicting_job_identity"}
+    try:
+        remote = subprocess.run(_remote_output_argv(argv, job_id, stream, offset, limit, retained_limit),
+                                capture_output=True, timeout=20)
+        if remote.returncode != 0:
+            return {**base, "state": "unavailable", "reason": "remote_output_unconfirmed"}
+        raw = remote.stdout
+        if len(raw) > 1024 + ((limit + 2) // 3) * 4:
+            raise ValueError("invalid_remote_output")
+        receipt, header, encoded, trailing = raw.split(b"\n")
+        if trailing:
+            raise ValueError("invalid_remote_output")
+        parsed = _parse_remote_receipt(receipt + b"\n", job_id, digest)
+        if not parsed:
+            raise ValueError("invalid_remote_receipt")
+        for name in ("remote-receipt.json", "remote-state-observation.json"):
+            try:
+                known = json.loads((directory / name).read_text())
+            except FileNotFoundError:
+                continue
+            if known.get("invocation_id") and known["invocation_id"] != parsed["invocation_id"]:
+                raise ValueError("remote_invocation_conflict")
+            if name == "remote-receipt.json" and known.get("remote_command_exit_code") != parsed["remote_command_exit_code"]:
+                raise ValueError("remote_receipt_conflict")
+        prefix, size_text, sha = header.decode("ascii").split(" ")
+        size = int(size_text)
+        if (prefix != "MAD4B_REMOTE_OUTPUT_V1" or str(size) != size_text
+                or not offset <= size <= retained_limit or len(sha) != 64
+                or any(ch not in "0123456789abcdef" for ch in sha)):
+            raise ValueError("invalid_remote_output")
+        content = base64.b64decode(encoded, validate=True)
+        if len(content) != min(limit, size - offset):
+            raise ValueError("invalid_remote_output_length")
+        token = hashlib.sha256(repr((job_id, digest, parsed["invocation_id"], stream, size, sha)).encode()).hexdigest()
+        if snapshot and snapshot != token:
+            return {**base, "state": "changed", "reason": "remote_output_snapshot_changed"}
+        if offset == 0 and len(content) == size and hashlib.sha256(content).hexdigest() != sha:
+            raise ValueError("invalid_remote_output_digest")
+        end = offset + len(content)
+        return {**base, "state": "available", "snapshot": token, "offset": offset,
+                "next_offset": end if end < size else None, "retained_bytes": size,
+                "retention_limit_bytes": retained_limit, "possibly_truncated": size == retained_limit,
+                "retained_sha256": sha, "page_bytes": len(content),
+                "content_base64": encoded.decode("ascii")}
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
+        return {**base, "state": "unavailable", "reason": "remote_output_unconfirmed"}
+
+
+def _remote_output_cleanup_argv(argv, job_id, stream, receipt, size, digest, apply):
+    _path(job_id)
+    if (stream not in ("stdout", "stderr") or type(size) is not int or size < 0
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)):
+        raise ValueError("invalid_cleanup_identity")
+    script = (
+        "set -eu; set -o pipefail; " + _private_marker_setup()
+        + 'exec 8< "$base"; flock -x -w 10 8 || exit 7; '
+        'root="$base/' + job_id + '"; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
+        'safe_file() { test -f "$1" && test ! -L "$1" && test -O "$1" '
+        '&& test "$(stat -c %a "$1")" = 600; }; '
+        'safe_file "$root/receipt" || exit 4; '
+        'cmp -s -- "$root/receipt" <(printf "%s\\n" ' + shlex.quote(receipt) + ') || exit 5; '
+        '[[ ! -e "$root/output-reservation" && ! -L "$root/output-reservation" ]] || exit 6; '
+        'f="$root/' + stream + '"; safe_file "$f" || exit 4; '
+        '[[ "$(stat -c %s "$f")" = ' + str(size) + ' ]] || exit 5; '
+        'sha=$(sha256sum < "$f"); [[ "\u0024{sha%% *}" = ' + digest + ' ]] || exit 5; '
+        + ('rm -- "$f"; ' if apply else '')
+        + 'printf "%s\\n" ' + ("MAD4B_OUTPUT_REMOVED_V1" if apply else "MAD4B_OUTPUT_ELIGIBLE_V1")
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def cleanup_remote_output(job_id, stream="stdout", apply=False, expected_sha256=""):
+    """Preview or remove one redundant retained output, never a receipt or job directory."""
+    if stream not in ("stdout", "stderr") or type(apply) is not bool:
+        raise ValueError("invalid_cleanup_request")
+    directory = _path(job_id)
+    base = {"contract": "registry.remote-output-cleanup.v1", "job_id": job_id,
+            "stream": stream, "state": "UNCONFIRMED", "automatic_retry": False}
+    data = status(job_id, include_logs=False)
+    evidence = data["execution_evidence"]
+    payload = json.loads((directory / "input.json").read_text())
+    argv = payload.get("argv")
+    drain = data.get("local_drain") or {}
+    streams = drain.get("streams")
+    if (data.get("state") != "completed" or data.get("exit_code") != 0
+            or data.get("containment_backend") != "systemd"
+            or evidence.get("local_execution_state") != "COMPLETED"
+            or evidence.get("execution_state") != "COMPLETED"
+            or evidence.get("remote_receipt_state") != "AVAILABLE"
+            or evidence.get("remote_command_exit_code") != 0
+            or drain.get("local_process_exit_code") != 0
+            or not _valid_stream_evidence(streams)
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv)
+            or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+        return {**base, "reason": "settled_duplicate_not_proven"}
+    retained_limit = payload.get("remote_output_limit")
+    size, digest = streams[stream]["bytes"], streams[stream]["sha256"]
+    if type(retained_limit) is not int or not 0 <= size <= retained_limit:
+        return {**base, "reason": "complete_local_copy_not_proven"}
+    if apply and expected_sha256 != digest:
+        return {**base, "reason": "cleanup_digest_confirmation_required"}
+    # Verify the actual retained local file, not just the worker's digest.
+    path = directory / (stream + ".log")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                return {**base, "reason": "complete_local_copy_not_proven"}
+            actual = hashlib.file_digest(handle, "sha256").hexdigest()
+            if actual != digest or os.fstat(handle.fileno()).st_size != size:
+                return {**base, "reason": "complete_local_copy_not_proven"}
+    except OSError:
+        return {**base, "reason": "complete_local_copy_not_proven"}
+    receipt = "MAD4B_REMOTE_RECEIPT_V1 " + " ".join((
+        job_id, payload["remote_intent_sha256"], evidence["remote_invocation_id"], "0"))
+    try:
+        remote = subprocess.run(_remote_output_cleanup_argv(argv, job_id, stream, receipt, size, digest, apply),
+                                capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return {**base, "reason": "cleanup_outcome_unconfirmed"}
+    expected = b"MAD4B_OUTPUT_REMOVED_V1\n" if apply else b"MAD4B_OUTPUT_ELIGIBLE_V1\n"
+    if remote.returncode != 0 or remote.stdout != expected:
+        return {**base, "reason": "cleanup_outcome_unconfirmed"}
+    return {**base, "state": "REMOVAL_REPORTED" if apply else "ELIGIBLE",
+            "sha256": digest, "bytes": size, "receipt_preserved": True,
+            "local_copy_verified": True}
+
+
+def remote_retention_candidates(min_age_seconds):
+    """Local-only candidate discovery; the existing cleanup verifies eligibility."""
+    candidates = []
+    now = time.time()
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            result = directory / "result.json"
+            if result.is_symlink() or not result.is_file() or now - result.stat().st_mtime < min_age_seconds:
+                continue
+            metadata = json.loads((directory / "status.json").read_text())
+            if metadata.get("containment_backend") != "systemd":
+                continue
+            data = status(directory.name, include_logs=False)
+            evidence = data["execution_evidence"]
+            streams = (data.get("local_drain") or {}).get("streams")
+            if (data.get("state") != "completed" or data.get("exit_code") != 0
+                    or evidence.get("local_execution_state") != "COMPLETED"
+                    or evidence.get("execution_state") != "COMPLETED"
+                    or evidence.get("remote_receipt_state") != "AVAILABLE"
+                    or evidence.get("remote_command_exit_code") != 0
+                    or not _valid_stream_evidence(streams)):
+                continue
+            for stream, item in streams.items():
+                marker = directory / ("retention-" + stream + ".json")
+                path = directory / (stream + ".log")
+                if (item["bytes"] > 0 and not marker.exists() and not marker.is_symlink()
+                        and not path.is_symlink() and path.is_file()
+                        and path.stat().st_size == item["bytes"]):
+                    candidates.append({"job_id": directory.name, "stream": stream,
+                                       "sha256": item["sha256"], "bytes": item["bytes"],
+                                       "finished_at": result.stat().st_mtime})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return sorted(candidates, key=lambda item: (-item["bytes"], item["finished_at"],
+                                               item["job_id"], item["stream"]))
+
+
+def remote_retention_tick(min_age_seconds, max_streams):
+    """Bounded opt-in maintenance. Persist claims before remote side effects."""
+    if type(min_age_seconds) is not int or min_age_seconds < 1 or type(max_streams) is not int or max_streams < 1:
+        raise ValueError("invalid_remote_retention_settings")
+    reports = []
+    for item in remote_retention_candidates(min_age_seconds):
+        if len(reports) >= max_streams:
+            break
+        directory = _path(item["job_id"])
+        marker = directory / ("retention-" + item["stream"] + ".json")
+        claim = {"contract": "registry.remote-retention-attempt.v1", **item,
+                 "state": "CLAIMED", "automatic_retry": False}
+        temp = _prepare_json_record(directory, claim)
+        try:
+            try:
+                os.link(temp, marker)
+            except FileExistsError:
+                continue
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+        try:
+            result = cleanup_remote_output(item["job_id"], item["stream"], apply=True,
+                                           expected_sha256=item["sha256"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            result = {"state": "UNCONFIRMED", "reason": "cleanup_outcome_unconfirmed"}
+        report = {**claim, "state": result.get("state", "UNCONFIRMED"), "result": result}
+        _write(marker, report)
+        reports.append(report)
+    return reports
+
+
+async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams):
+    """Service-owned, serial, explicitly enabled maintenance; no retry of claims."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await asyncio.to_thread(remote_retention_tick, min_age_seconds, max_streams)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("remote retention deferred exception_type=%s", type(exc).__name__)
+
+
+def _resolve_systemd_backend(argv, key_name):
+    """Verify the exact durable readiness intent for the same enrolled SSH argv.
+
+    A configured proof is required before any contained dispatch. This is
+    local evidence, not a live cancellation or delegation guarantee.
+    """
+    proof_id = os.environ.get("SHELL_SYSTEMD_READINESS_REQUEST_ID", "")
+    if not proof_id:
+        return None
+    from remote_resources import systemd_readiness_command
+    try:
+        command = systemd_readiness_command(proof_id)
+        identity = {"contract": "registry.direct-root-shell.v1", "command": command,
+                    "key_name": key_name, "timeout_seconds": 25}
+        report = replay_batch(proof_id, identity, page_limit=1)
+        if not report or report["pagination"]["total"] != 1:
+            raise ValueError("systemd_readiness_unconfirmed")
+        member = report["items"][0]
+        proof_job = member["job_id"]
+        payload = json.loads((_path(proof_job) / "input.json").read_text())
+        if (member["admission"]["state"] != "submitted"
+                or payload.get("capture_prefix") is not True
+                or payload["argv"][:-1] != argv[:-1]):
+            raise ValueError("systemd_readiness_unconfirmed")
+        result = direct_result(proof_job)
+        evidence = result.get("execution_evidence") or {}
+        if (result.get("state") != "completed" or result.get("exit_code") != 0
+                or result.get("output_state") != "available"
+                or result.get("stdout_truncated") is not False
+                or evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"
+                or result.get("stdout") != "MAD4B_SYSTEMD_READY_V1 " + proof_id + "\n"):
+            raise ValueError("systemd_readiness_unconfirmed")
+        return proof_id
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise ValueError("systemd_readiness_unconfirmed") from None
+
 
 def _cancel_argv(payload, job_id):
+    backend = payload.get("containment_backend", "legacy_process_group")
+    if backend == "systemd":
+        return _systemd_cancel(payload["argv"], job_id)
+    if backend != "legacy_process_group":
+        raise ValueError("unknown_containment_backend")
     if payload.get("private_home") is True:
         return _remote_cancel(payload["argv"], job_id, private_home=True)
     return _remote_cancel(payload["argv"], job_id)
@@ -382,19 +1077,30 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
+    # No extra worker or authorization path. Coordinate only where a
+    # workflow has an active claim; untouched legacy submissions use the
+    # same existing admission contract.
+    if (ROOT / "_workflows").is_dir():
+        from adaptive_workflow import admission_conflict
+        digest = None
+        if batch_id is not None:
+            manifest = json.loads((_batch_path(batch_id) / "manifest.json").read_text())
+            digest = manifest.get("request_sha256")
+        if admission_conflict(batch_id, inventory is not None or private_home, digest):
+            return {"state": "rejected", "error": "workflow_execution_conflict"}
     _prune()
     reservation = None
     if inventory is not None and expected_payload_bytes is not None:
@@ -413,17 +1119,36 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     if capacity.get("compute", {}).get("memory_capacity_available") is False:
         return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
+    proof_id = None
+    # Only existing asynchronous root SSH admission can opt in. Direct
+    # requests (including readiness probes) and scoped/non-SSH jobs retain
+    # their original behavior.
+    if (native is None and inventory is None and not private_home and not capture_prefix
+            and argv and argv[0] == "ssh" and len(argv) >= 3 and argv[-2].startswith("root@")):
+        try:
+            proof_id = _resolve_systemd_backend(argv, key_name)
+        except ValueError:
+            return {"state": "rejected", "error": "systemd_readiness_unconfirmed"}
     job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
-    if inventory is not None:
+    remote_intent_sha256 = hashlib.sha256(argv[-1].encode()).hexdigest() if proof_id is not None else None
+    if native is not None:
+        payload = {"native": native, "timeout": timeout}
+    elif inventory is not None:
         payload = {"inventory": inventory, "timeout": timeout}
     else:
-        wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
-                   if private_home else _remote_wrapper(argv[-1], job_id, timeout))
+        if proof_id is not None:
+            wrapped = _systemd_job_wrapper(argv[-1], job_id, timeout)
+        else:
+            wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
+                       if private_home else _remote_wrapper(argv[-1], job_id, timeout))
         argv = argv[:-1] + [wrapped]
         payload = {"argv": argv, "timeout": timeout}
+        if proof_id is not None:
+            payload.update(containment_backend="systemd", readiness_request_id=proof_id,
+                           remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
         if private_home:
             payload["private_home"] = True
         if capture_prefix:
@@ -432,12 +1157,19 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
+    if proof_id is not None:
+        metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
+                        remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
     if inventory is not None:
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:
             metadata["expected_payload_bytes"] = expected_payload_bytes
         if memory_reservation_bytes is not None:
             metadata["memory_reservation_bytes"] = memory_reservation_bytes
+    if native is not None:
+        metadata.update(job_kind="native", native_request=native)
+    if private_home and inventory is None:
+        metadata["job_kind"] = "scoped_readback"
     if capture_prefix:
         metadata["job_kind"] = "direct_shell"
         metadata["timeout_seconds"] = timeout
@@ -459,6 +1191,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                                     "failure_stage": "worker_spawn",
                                     "worker_spawn_reported": False})
         return {"job_id": job_id, "state": "failed", "error": "worker_spawn_failed"}
+    _retain_worker(worker)
     (directory / "worker.pid").write_text(str(worker.pid))
     return {"job_id": job_id, "state": "queued"}
 
@@ -505,6 +1238,11 @@ def direct_result(job_id):
     return result
 
 
+def _verified_native(data):
+    from native_operations import verified_receipt
+    return verified_receipt(data.get("native_request"), data.get("native_receipt"))
+
+
 def classify_job_outcome(data):
     """Describe observed process evidence, never infer mutation success or permission.
 
@@ -516,7 +1254,9 @@ def classify_job_outcome(data):
     code = data.get("exit_code")
     if state in ("queued", "running"):
         category = "IN_PROGRESS"
-    elif state == "completed" and type(code) is int and code == 0:
+    elif state == "completed" and data.get("job_kind") == "native" and _verified_native(data):
+        category = "NATIVE_EFFECT_VERIFIED"
+    elif state == "completed" and type(code) is int and code == 0 and data.get("job_kind") != "native":
         category = "PROCESS_EXIT_SUCCESS"
     elif state == "failed" and type(code) is int and code == 255:
         category = "SSH_EXIT_UNCERTAIN"
@@ -536,8 +1276,8 @@ def classify_job_outcome(data):
         "contract": "registry.shell-job-outcome.v1",
         "category": category,
         "process_exit_observed": category in ("PROCESS_EXIT_SUCCESS", "PROCESS_EXIT_FAILURE"),
-        "effect_verified": False,
-        "independent_readback_required": category != "IN_PROGRESS",
+        "effect_verified": category == "NATIVE_EFFECT_VERIFIED",
+        "independent_readback_required": category not in ("IN_PROGRESS", "NATIVE_EFFECT_VERIFIED"),
         "automatic_retry": False,
     }
 
@@ -579,8 +1319,8 @@ def diagnose_job_records(directory, data, receipt_present):
         issues.append("FINAL_RECEIPT_MISSING")
     if receipt_present and state in ("queued", "running"):
         issues.append("RECEIPT_STATE_CONFLICT")
-    if state == "completed" and (type(data.get("exit_code")) is not int
-                                or data["exit_code"] != 0):
+    if state == "completed" and ((data.get("job_kind") == "native" and not _verified_native(data))
+                                or (data.get("job_kind") != "native" and (type(data.get("exit_code")) is not int or data["exit_code"] != 0))):
         issues.append("COMPLETION_EXIT_CODE_INVALID")
     if (directory / "local-drain.json").exists() and not data.get("local_drain"):
         issues.append("LOCAL_DRAIN_INVALID")
@@ -670,7 +1410,7 @@ def project_execution_evidence(data, receipt_present, issues):
         execution = "ACCEPTED"
     elif state == "running" and not receipt_present:
         execution = "RUNNING_REPORTED"
-    elif receipt_present and category == "PROCESS_EXIT_SUCCESS":
+    elif receipt_present and category in ("PROCESS_EXIT_SUCCESS", "NATIVE_EFFECT_VERIFIED"):
         execution = "COMPLETED"
     elif receipt_present and category in ("PROCESS_EXIT_FAILURE", "WORKER_SPAWN_FAILURE"):
         execution = "FAILED_REPORTED"
@@ -679,13 +1419,20 @@ def project_execution_evidence(data, receipt_present, issues):
     else:
         execution = "UNKNOWN"
 
+    drain = data.get("local_drain") or {}
+    streams = drain.get("streams")
+    stream_verified = (execution == "COMPLETED" and category == "PROCESS_EXIT_SUCCESS"
+                       and drain.get("local_process_exit_code") == data.get("exit_code")
+                       and _valid_stream_evidence(streams))
     return {
         "contract": "registry.execution-evidence.v1",
         "execution_state": execution,
+        **({"complete_streams": streams} if stream_verified else {}),
         "failure_observation": _failure_observation(execution, receipt_state, category, issues),
         "client_connection_state": "UNOBSERVED",
         "receipt_state": receipt_state,
-        "application_effect_state": "UNKNOWN",
+        "application_effect_state": "VERIFIED" if execution == "COMPLETED" and category == "NATIVE_EFFECT_VERIFIED" else "UNKNOWN",
+        **({"native_receipt": data["native_receipt"]} if execution == "COMPLETED" and category == "NATIVE_EFFECT_VERIFIED" else {}),
         "worker_identity_observed": data.get("local_worker_identity_observed") is True,
         "local_streams_drained": bool(data.get("local_drain")),
         "automatic_retry": False,
@@ -819,6 +1566,80 @@ def _worker_identity(pid):
     }, fields[0]
 
 
+def _reconcile_remote_execution(directory, data, evidence, issues):
+    """Project retained evidence without changing either receipt or dispatching SSH."""
+    if data.get("containment_backend") != "systemd":
+        return evidence
+    digest = data.get("remote_intent_sha256")
+    if not digest:
+        return evidence  # historical adapter without remote receipt contract
+    original = evidence["execution_state"]
+    merged = {**evidence, "local_execution_state": original,
+              "local_receipt_state": evidence["receipt_state"],
+              "remote_receipt_state": "MISSING"}
+
+    def uncertain(reason):
+        merged.update(execution_state="UNKNOWN", failure_observation=reason)
+        merged.pop("complete_streams", None)
+        return merged
+
+    try:
+        remote = json.loads((directory / "remote-receipt.json").read_text())
+    except FileNotFoundError:
+        # A nonzero systemd client exit can describe unit admission,
+        # transport, or a child exit. Do not infer which from that number.
+        if original == "FAILED_REPORTED" and data.get("failure_stage") != "worker_spawn":
+            return uncertain("REMOTE_COMMAND_RECEIPT_REQUIRED")
+        return merged
+    except (OSError, ValueError):
+        merged["remote_receipt_state"] = "INVALID"
+        return uncertain("REMOTE_RECEIPT_INTEGRITY")
+    try:
+        payload = json.loads((directory / "input.json").read_text())
+        invocation = remote.get("invocation_id", "")
+        code = remote.get("remote_command_exit_code")
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+                or payload.get("containment_backend") != "systemd"
+                or payload.get("remote_intent_sha256") != digest
+                or remote.get("contract") != "registry.remote-command-receipt.v1"
+                or remote.get("job_id") != directory.name or data.get("job_id") != directory.name
+                or remote.get("state") != "REMOTE_EXIT_RECORDED"
+                or remote.get("command_sha256") != digest
+                or not isinstance(invocation, str) or len(invocation) != 32
+                or invocation == "0"*32 or any(ch not in "0123456789abcdef" for ch in invocation)
+                or type(code) is not int or not 0 <= code <= 255
+                or remote.get("application_effect_verified") is not False
+                or remote.get("remote_process_tree_verified") is not False
+                or remote.get("automatic_retry") is not False):
+            raise ValueError("invalid_remote_receipt")
+        observed = data.get("latest_remote_state_observation") or {}
+        if observed.get("invocation_id") and observed["invocation_id"] != invocation:
+            raise ValueError("remote_invocation_conflict")
+    except (OSError, ValueError, TypeError, AttributeError):
+        merged["remote_receipt_state"] = "INVALID"
+        return uncertain("REMOTE_RECEIPT_INTEGRITY")
+    merged.update(remote_receipt_state="AVAILABLE", remote_command_exit_code=code,
+                  remote_invocation_id=invocation)
+    if evidence["receipt_state"] == "INVALID" or "JOB_ID_MISMATCH" in issues:
+        return uncertain("RECORD_INTEGRITY")
+    if (original == "CANCELLATION_REPORTED"
+            or data.get("failure_stage") == "worker_spawn"
+            or (original == "COMPLETED" and code != 0)
+            or (original == "FAILED_REPORTED" and data.get("exit_code") != code)):
+        return uncertain("LOCAL_REMOTE_RECEIPT_CONFLICT")
+    # Local pipes may contain only partial output after a disconnect.
+    # Do not promote their digest into a complete remote command stream.
+    if original != "COMPLETED":
+        merged.pop("complete_streams", None)
+        merged["local_streams_drained"] = False
+    merged.update(execution_state="COMPLETED" if code == 0 else "FAILED_REPORTED",
+                  receipt_state="AVAILABLE", failure_observation="NONE" if code == 0 else "PROCESS_FAILURE_REPORTED",
+                  scope="reconciled_local_and_remote_observations",
+                  application_effect_state="UNKNOWN", automatic_retry=False)
+    return merged
+
+
 def status(job_id, *, include_logs=True):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
@@ -845,6 +1666,22 @@ def status(job_id, *, include_logs=True):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
+    if data.get("containment_backend") == "systemd":
+        if (not receipt_present and not data.get("local_worker_identity_observed")
+                and (directory / "remote-recovery-required.json").is_file()):
+            data["state"] = "recovery_required"
+        try:
+            observed = json.loads((directory / "remote-state-observation.json").read_text())
+            if (isinstance(observed, dict) and observed.get("job_id") == job_id
+                    and observed.get("contract") == "registry.remote-job-observation.v1"
+                    and observed.get("backend") == "systemd"
+                    and observed.get("state") in ("UNCONFIRMED", "UNIT_NOT_OBSERVED",
+                                                 "UNIT_ACTIVITY_OBSERVED", "UNIT_TERMINAL_STATE_OBSERVED")
+                    and observed.get("execution_receipt_verified") is False
+                    and observed.get("remote_process_tree_verified") is False):
+                data["latest_remote_state_observation"] = observed
+        except (OSError, ValueError, AttributeError):
+            pass
     if include_logs:
         for stream in ("stdout", "stderr"):
             path = directory / (stream + ".log")
@@ -861,11 +1698,19 @@ def status(job_id, *, include_logs=True):
                 data[stream + "_retained_bytes"] = 0
                 data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
+    try:
+        observation = json.loads((directory / "cancel-observation.json").read_text())
+        code = observation.get("remote_exit_code")
+        if type(code) is int and observation == _remote_cancel_evidence(code):
+            data["latest_remote_cancel_observation"] = observation
+    except (OSError, ValueError, AttributeError):
+        pass
     data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
     issues = list(dict.fromkeys(data["diagnostics"]["issues"] + record_issues))
     data["diagnostics"]["issues"] = issues
     data["diagnostics"]["evidence_gap_count"] = len(issues)
-    data["execution_evidence"] = project_execution_evidence(data, receipt_present, issues)
+    local_evidence = project_execution_evidence(data, receipt_present, issues)
+    data["execution_evidence"] = _reconcile_remote_execution(directory, data, local_evidence, issues)
     # Legacy outcome consumers must not see a confirmed process exit when
     # the evidence projection identifies invalid or conflicting records.
     outcome_data = data
@@ -873,19 +1718,20 @@ def status(job_id, *, include_logs=True):
             or "JOB_ID_MISMATCH" in issues):
         outcome_data = {"state": "recovery_required"}
     data["outcome"] = classify_job_outcome(outcome_data)
+    if data["execution_evidence"].get("remote_receipt_state") is not None:
+        # Legacy outcome describes local execution only. Consumers use the
+        # reconciled evidence for dependency decisions.
+        data["outcome"]["scope"] = "local_receipt_only"
     data["worker_source_comparison"] = _source_observation_state(
         data.get("worker_source_observation"), _worker_source_observation())
+    # Native input may contain row values and business keys. Only expose the
+    # projected receipt, never the privately stored executable request.
+    data.pop("native_request", None)
     return data
 
 def _validate_inventory_request(request):
-    from remote_transport import validate_inventory_operation
-    if (not isinstance(request, dict)
-            or set(request) != {"target_id", "scope_id", "operation", "post_id"}
-            or any(not isinstance(request[key], str) or not request[key]
-                   for key in ("target_id", "scope_id", "operation"))):
-        raise ValueError("invalid_inventory_job")
-    validate_inventory_operation(request["operation"], request["post_id"])
-
+    from readback_operations import validate_inventory_request
+    validate_inventory_request(request)
 
 class InventoryStopRequested(Exception):
     pass
@@ -897,30 +1743,13 @@ async def execute_inventory_readback(job_id, request, *, stop_check=None, deadli
     Store the complete response separately from bounded worker logs. No
     arbitrary operation or local path is accepted from the request.
     """
-    from remote_transport import remote_wpcli
     directory = _path(job_id)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("invalid_inventory_job")
     _validate_inventory_request(request)
-    options = {}
-    if stop_check is not None:
-        stop_check()
-        options["stop_check"] = stop_check
-    if deadline is not None:
-        options["deadline"] = deadline
-    if measurement is not None:
-        options["measurement"] = measurement
-    result = await remote_wpcli(**request, **options)
-    if stop_check is not None:
-        stop_check()
-    if (not isinstance(result, dict)
-            or result.get("contract") != "mad4b.registry-remote-wpcli.v1"
-            or result.get("state") not in ("VERIFIED", "DENIED")
-            or result.get("mutation_performed") is not False):
-        raise ValueError("invalid_inventory_job_response")
-    if result["state"] == "VERIFIED" and (result.get("scope") != request["scope_id"]
-            or result.get("operation") != request["operation"]):
-        raise ValueError("inventory_job_identity_mismatch")
+    from readback_operations import execute_inventory
+    result = await execute_inventory(request, stop_check=stop_check, deadline=deadline,
+                                     measurement=measurement)
     # Share the existing admission lock during final serialization and
     # publication. Account for other pending reservations, not our own.
     # No remote I/O is performed while holding this lock.
@@ -1019,6 +1848,24 @@ def _remote_cancel_evidence(returncode):
     """
     if returncode == 0:
         observation = "SIGNAL_SEQUENCE_REPORTED"
+    elif returncode == 10:
+        observation = "PROCESS_GROUP_NOT_OBSERVED_AFTER_SIGNAL"
+    elif returncode == 11:
+        observation = "SYSTEMD_UNIT_STOP_REPORTED"
+    elif returncode == 12:
+        observation = "SYSTEMD_UNIT_IDENTITY_OR_STOP_UNCONFIRMED"
+    elif returncode == 13:
+        observation = "SYSTEMD_UNIT_NOT_LOADED"
+    elif returncode == 14:
+        observation = "SYSTEMD_CGROUP_EMPTY_OBSERVED"
+    elif returncode == 15:
+        observation = "SYSTEMD_CGROUP_POPULATED_AFTER_STOP"
+    elif returncode == 8:
+        observation = "PROCESS_GROUP_STILL_OBSERVED"
+    elif returncode == 9:
+        observation = "PROCESS_GROUP_IDENTITY_OR_SIGNAL_UNCONFIRMED"
+    elif returncode == 7:
+        observation = "PROCESS_MARKER_PERMISSIONS_INVALID"
     elif returncode == 6:
         observation = "TRACKED_IDENTITY_NOT_PRESENT"
     elif returncode == 4:
@@ -1031,6 +1878,8 @@ def _remote_cancel_evidence(returncode):
         "contract": "registry.remote-cancel-observation.v1",
         "observation": observation,
         "remote_exit_code": returncode,
+        **({"containment_scope_empty_observed": returncode == 14}
+           if returncode in (14, 15) else {}),
         "remote_process_tree_verified": False,
         "effect_verified": False,
     }
@@ -1068,12 +1917,30 @@ def _run_inventory_worker(directory, payload):
     _publish_result(directory, result)
 
 
+def _run_native_worker(directory, payload):
+    from native_operations import execute, verified_receipt
+    try:
+        receipt = asyncio.run(asyncio.wait_for(execute(payload["native"]), timeout=payload["timeout"]))
+        accepted = verified_receipt(payload["native"], receipt)
+        result = {"state": "completed" if accepted else "recovery_required",
+                  "native_receipt": receipt, "remote_process_tree_verified": False}
+        if not accepted:
+            result["local_worker_exit_verified"] = False
+    except Exception as exc:
+        result = {"state": "timed_out" if isinstance(exc, TimeoutError) else "recovery_required",
+                  "error": type(exc).__name__, "local_worker_exit_verified": False,
+                  "remote_process_tree_verified": False}
+    _publish_result(directory, result)
+
+
 def cancel(job_id):
     directory = _path(job_id)
     state = status(job_id)
     if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
         return state
     payload = json.loads((directory / "input.json").read_text())
+    if "native" in payload:
+        return {**state, "cancel_error": "native_cancellation_not_verified", "remote_process_tree_verified": False}
     if "inventory" in payload:
         _request_inventory_stop(directory)
         return {**status(job_id), "inventory_stop_requested": True,
@@ -1085,6 +1952,8 @@ def cancel(job_id):
         if (directory / "result.json").exists():
             return status(job_id)
         return {**current, "cancel_error": "remote_state_unconfirmed"}
+    # Preserve the observation independently of which execution receipt wins.
+    _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
     # The worker may have completed while cancellation was in flight.
     if (directory / "result.json").exists():
         return status(job_id)
@@ -1095,7 +1964,7 @@ def cancel(job_id):
                                     "remote_cancel_observation": _remote_cancel_evidence(remote.returncode),
                                     "remote_process_tree_verified": False})
         return status(job_id)
-    if remote.returncode != 0:
+    if remote.returncode not in ((11, 14) if payload.get("containment_backend") == "systemd" else (0, 10)):
         return {**status(job_id), "cancel_error": "remote_process_not_confirmed",
                 "remote_exit_code": remote.returncode,
                 "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)}
@@ -1106,6 +1975,19 @@ def cancel(job_id):
                                 "remote_process_tree_verified": False,
                                 "remote_cancel_observation": _remote_cancel_evidence(remote.returncode)})
     return status(job_id)
+
+PIPE_DRAIN_GRACE_SECONDS = 2.0
+
+
+def _kill_owned_child(proc):
+    """Signal only our still-unreaped local session leader's process group."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
 
 def run_worker(job_id):
     directory = _path(job_id)
@@ -1121,25 +2003,33 @@ def run_worker(job_id):
         # Identity evidence is diagnostic only; its absence is reported on read.
         pass
     _write(directory / "status.json", metadata)
+    if "native" in payload:
+        _run_native_worker(directory, payload)
+        return
     if "inventory" in payload:
         _run_inventory_worker(directory, payload)
         return
+    proc = None
+    selector = None
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
-        proc = subprocess.Popen(payload["argv"], stdout=subprocess.PIPE,
+        from ssh_binding import pooled_worker_argv
+        proc = subprocess.Popen(pooled_worker_argv(payload["argv"]), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
         (directory / "child.pid").write_text(str(proc.pid))
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
         capture_prefix = payload.get("capture_prefix") is True
         prefixes = {name: bytearray() for name in buffers} if capture_prefix else {}
         totals = {name: 0 for name in buffers}
+        digests = {name: hashlib.sha256() for name in buffers}
         dirty = set(buffers)
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
         deadline = time.monotonic() + payload["timeout"] + 20
         timed_out = False
+        drain_deadline = None
         last_flush = 0.0
 
         def flush():
@@ -1153,10 +2043,23 @@ def run_worker(job_id):
                 dirty.remove(name)
 
         try:
-            while selector.get_map() or proc.poll() is None:
-                if time.monotonic() >= deadline and proc.poll() is None:
+            while True:
+                now = time.monotonic()
+                exited = proc.poll() is not None
+                if exited and not selector.get_map():
+                    break
+                if exited and drain_deadline is None:
+                    drain_deadline = min(deadline, now + PIPE_DRAIN_GRACE_SECONDS)
+                if not exited and now >= deadline and not timed_out:
                     timed_out = True
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    _kill_owned_child(proc)
+                    drain_deadline = now + PIPE_DRAIN_GRACE_SECONDS
+                if drain_deadline is not None and now >= drain_deadline:
+                    # Do not publish a complete drain receipt if EOF was not
+                    # observed. Once the leader is reaped, its PID/group may
+                    # be reused; do not signal that stale group identifier.
+                    flush()
+                    raise TimeoutError("local_pipe_drain_incomplete")
                 for key, _ in selector.select(timeout=.1):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -1164,8 +2067,9 @@ def run_worker(job_id):
                         key.fileobj.close()
                         continue
                     tail = buffers[key.data]
+                    totals[key.data] += len(chunk)
+                    digests[key.data].update(chunk)
                     if capture_prefix:
-                        totals[key.data] += len(chunk)
                         prefix = prefixes[key.data]
                         prefix.extend(chunk[:max(0, DIRECT_PREFIX_BYTES - len(prefix))])
                     dirty.add(key.data)
@@ -1179,6 +2083,7 @@ def run_worker(job_id):
             flush()
         finally:
             selector.close()
+            selector = None
         # Publish independent local I/O evidence after the final flush. It does
         # not replace the first execution receipt (including cancellation).
         _write(directory / "local-drain.json", {
@@ -1186,6 +2091,8 @@ def run_worker(job_id):
             "job_id": job_id,
             "local_streams_drained": True,
             "local_process_exit_code": proc.returncode,
+            "streams": {name: {"sha256": digest.hexdigest(), "bytes": totals[name]}
+                        for name, digest in digests.items()},
             "remote_process_tree_verified": False,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         })
@@ -1200,17 +2107,48 @@ def run_worker(job_id):
             result["direct_output_bytes"] = totals
         _publish_result(directory, result)
     except Exception as exc:
-        # A worker exception does not establish that its subprocess exited
-        # or that all local output has been published.
+        # Do not claim EOF or remote settlement on exceptional cleanup.
+        if proc is not None:
+            _kill_owned_child(proc)
         _publish_result(directory, {"state": "failed", "error": type(exc).__name__,
                                     "failure_stage": "worker_runtime",
                                     "local_worker_exit_verified": False})
+    finally:
+        if selector is not None:
+            selector.close()
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            try:
+                proc.wait(timeout=PIPE_DRAIN_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                _retain_worker(proc)
+
+def _restart_worker_observed(directory, metadata):
+    """Preserve a matching live worker; never infer remote completion from it."""
+    recorded = metadata.get("worker_identity")
+    if (metadata.get("job_id") != directory.name or metadata.get("state") != "running"
+            or not isinstance(recorded, dict) or type(recorded.get("pid")) is not int
+            or recorded["pid"] <= 1):
+        return False
+    try:
+        # The worker writes its own identity before executing. The parent
+        # PID marker may be absent if admission was interrupted after spawn.
+        marker = directory / "worker.pid"
+        if marker.exists() and int(marker.read_text()) != recorded["pid"]:
+            return False
+        identity, process_state = _worker_identity(recorded["pid"])
+        return recorded == identity and process_state not in ("Z", "X", "x")
+    except (OSError, ValueError, IndexError, TypeError):
+        return False
+
 
 def recover_active_jobs():
-    """Fail closed after MCP restart: terminate orphaned remote jobs and persist outcome."""
+    """Preserve observed live workers; reconcile genuinely orphaned jobs without replay."""
     if not ROOT.is_dir():
-        return {"scanned": 0, "recovered": 0, "uncertain": 0}
-    scanned = recovered = uncertain = 0
+        return {"scanned": 0, "recovered": 0, "uncertain": 0, "preserved_active": 0}
+    scanned = recovered = uncertain = preserved_active = 0
     for directory in ROOT.iterdir():
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -1235,7 +2173,31 @@ def recover_active_jobs():
                 uncertain += 1
                 continue
             scanned += 1
+            if _restart_worker_observed(directory, current):
+                # Registry restarts are not cancellation requests. This
+                # observation says nothing about remote process completion.
+                preserved_active += 1
+                continue
+            # A worker could have published a terminal receipt while its
+            # identity was being inspected. The first receipt is authoritative.
+            if (directory / "result.json").exists():
+                recovered += 1
+                continue
             payload = json.loads(input_file.read_text())
+            if "systemd" in (payload.get("containment_backend"), current.get("containment_backend")):
+                # Container replacement is not a cancellation request. Keep
+                # uncertain jobs pending explicit readback/cancellation.
+                # No startup SSH fan-out or synthetic terminal receipt.
+                _write(directory / "remote-recovery-required.json", {
+                    "job_id": directory.name, "backend": "systemd",
+                    "reason": "local_worker_not_observed"})
+                uncertain += 1
+                continue
+            if "native" in payload:
+                _publish_result(directory, {"state": "recovery_required", "recovery_error": "native_interrupted",
+                                            "local_worker_exit_verified": False, "remote_process_tree_verified": False})
+                uncertain += 1
+                continue
             if "inventory" in payload:
                 _request_inventory_stop(directory)
                 # Never replay or infer remote termination from local restart.
@@ -1247,7 +2209,8 @@ def recover_active_jobs():
                 continue
             remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
-            if remote.returncode == 0:
+            _write(directory / "cancel-observation.json", _remote_cancel_evidence(remote.returncode))
+            if remote.returncode in ((11, 14) if payload.get("containment_backend") == "systemd" else (0, 10)):
                 outcome = {"state": "interrupted", "remote_cancel_reported": True}
                 recovered += 1
             elif remote.returncode == 6:
@@ -1266,7 +2229,8 @@ def recover_active_jobs():
             _publish_result(directory, {
                 "state": "recovery_required", "recovery_error": type(exc).__name__
             })
-    return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
+    return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain,
+            "preserved_active": preserved_active}
 
 
 
@@ -1338,14 +2302,31 @@ def _archive_batch_completion(batch_id, job_id):
                 or manifest.get("batch_id") != batch_id
                 or job_id not in manifest.get("job_ids", [])):
             return False
-        evidence = status(job_id, include_logs=False)["execution_evidence"]
-        if (evidence.get("execution_state") != "COMPLETED"
+        data = status(job_id, include_logs=False)
+        evidence = data["execution_evidence"]
+        if (data.get("batch_id") != batch_id or evidence.get("execution_state") != "COMPLETED"
                 or evidence.get("receipt_state") != "AVAILABLE"):
             return False
-        _write(directory / (job_id + ".archived.json"), {
-            "contract": "registry.batch-archived-evidence.v1",
-            "batch_id": batch_id, "job_id": job_id, "execution_evidence": evidence,
-        })
+        record = {"contract": "registry.batch-archived-evidence.v1",
+                  "batch_id": batch_id, "job_id": job_id, "execution_evidence": evidence}
+        if data.get("job_kind") == "native":
+            if (evidence.get("application_effect_state") != "VERIFIED"
+                    or not isinstance(evidence.get("native_receipt"), dict)):
+                return False
+            record["contract"] = "registry.batch-archived-evidence.v2"
+            record["evidence_sha256"] = _batch_request_digest(record)
+        elif evidence.get("application_effect_state") != "UNKNOWN":
+            return False
+        elif data.get("job_kind") == "scoped_readback" and (
+                not _valid_stream_evidence(evidence.get("complete_streams"))
+                or evidence.get("local_streams_drained") is not True):
+            # Legacy acceptance still needs retained stdout; a v1 archive
+            # cannot prove its digest after the live record disappears.
+            return False
+        elif _valid_stream_evidence(evidence.get("complete_streams")):
+            record["contract"] = "registry.batch-archived-evidence.v2"
+            record["evidence_sha256"] = _batch_request_digest(record)
+        _write(directory / (job_id + ".archived.json"), record)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -1363,12 +2344,29 @@ def _archived_batch_completion(directory, batch_id, job_id):
     try:
         record = json.loads((directory / (job_id + ".archived.json")).read_text())
         evidence = record["execution_evidence"]
-        if (record.get("contract") == "registry.batch-archived-evidence.v1"
-                and record.get("batch_id") == batch_id and record.get("job_id") == job_id
-                and evidence.get("contract") == "registry.execution-evidence.v1"
-                and evidence.get("execution_state") == "COMPLETED"
-                and evidence.get("receipt_state") == "AVAILABLE"
-                and evidence.get("application_effect_state") == "UNKNOWN"):
+        if (record.get("batch_id") != batch_id or record.get("job_id") != job_id
+                or evidence.get("contract") != "registry.execution-evidence.v1"
+                or evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"):
+            return None
+        contract = record.get("contract")
+        if (contract == "registry.batch-archived-evidence.v1"
+                and evidence.get("application_effect_state") == "UNKNOWN"
+                and "native_receipt" not in evidence
+                and "complete_streams" not in evidence):
+            return evidence
+        if (contract == "registry.batch-archived-evidence.v2"
+                and set(record) == {"contract", "batch_id", "job_id", "execution_evidence", "evidence_sha256"}
+                and record["evidence_sha256"] == _batch_request_digest(
+                    {k: v for k, v in record.items() if k != "evidence_sha256"})
+                and ((evidence.get("application_effect_state") == "VERIFIED"
+                      and isinstance(evidence.get("native_receipt"), dict)
+                      and evidence["native_receipt"].get("state") == "VERIFIED"
+                      and "complete_streams" not in evidence)
+                     or (evidence.get("application_effect_state") == "UNKNOWN"
+                         and "native_receipt" not in evidence
+                         and evidence.get("local_streams_drained") is True
+                         and _valid_stream_evidence(evidence.get("complete_streams"))))):
             return evidence
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
@@ -1390,6 +2388,56 @@ def replay_batch(batch_id, request_identity, *, page_limit=None):
     if manifest["request_sha256"] != _batch_request_digest(request_identity):
         raise BatchError("batch_id_conflict")
     return batch_status(batch_id, limit=page_limit)
+
+
+
+def recover_single_request(request_id, *, include_output=False):
+    """Read a single-member request using the existing durable batch evidence."""
+    try:
+        directory = _batch_path(request_id)
+    except ValueError:
+        raise ValueError("invalid_request_id") from None
+    base = {"contract": "registry.single-request-recovery.v1", "request_id": request_id,
+            "batch_id": request_id, "automatic_retry": False}
+    if not directory.exists():
+        # Absence of a local record is not proof of non-execution.
+        return {**base, "state": "request_not_observed", "execution_evidence": None}
+    report = batch_status(request_id, limit=1)
+    if report["pagination"]["total"] != 1:
+        raise ValueError("request_not_single_member")
+    member = report["items"][0]
+    job_id, admission = member["job_id"], member["admission"]
+    evidence = member.get("execution_evidence")
+    observed = evidence.get("execution_state") if evidence else None
+    states = {"ACCEPTED": "queued", "RUNNING_REPORTED": "running", "COMPLETED": "completed",
+              "FAILED_REPORTED": "failed", "CANCELLATION_REPORTED": "cancelled"}
+    state = "rejected" if admission["state"] == "rejected" else states.get(observed, "execution_state_unconfirmed")
+    result = {**base, "job_id": job_id, "state": state,
+              "admission": admission, "execution_evidence": evidence,
+              "output_state": "not_requested"}
+    if not include_output:
+        return result
+    # Do not mask corrupt live evidence or infer an exit from an unknown state.
+    result["output_state"] = "unavailable"
+    if state in ("rejected", "execution_state_unconfirmed"):
+        return result
+    try:
+        data = status(job_id, include_logs=False)
+        if data.get("job_kind") == "direct_shell":
+            direct = direct_result(job_id)
+            # A racing receipt may change the state; only expose output when
+            # its execution evidence remains consistent with this observation.
+            if direct.get("execution_evidence") == evidence:
+                for field in ("stdout", "stderr", "stdout_truncated", "stderr_truncated",
+                              "output_state", "exit_code", "timed_out", "max_output_bytes", "timeout_observation"):
+                    if field in direct:
+                        result[field] = direct[field]
+        elif data.get("job_kind") in (None, "scoped_readback"):
+            result["output_state"] = "available_via_job_log"
+    except (OSError, ValueError, KeyError, TypeError):
+        if evidence and evidence.get("execution_state") == "COMPLETED" and not _path(job_id).exists():
+            result["output_state"] = "expired_or_unavailable"
+    return result
 
 
 def readback_duration_history(*, include_volume=False):
@@ -1452,6 +2500,12 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
         raise ValueError("empty_or_invalid_batch")
     for job in jobs:
         if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
+            continue
+        if isinstance(job, dict) and set(job) == {"native", "timeout_seconds", "key_name"}:
+            from native_operations import validate
+            validate(job["native"])
+            if type(job["timeout_seconds"]) is not int or not 1 <= job["timeout_seconds"] <= 86400 or not isinstance(job["key_name"], str):
+                raise ValueError("invalid_prepared_job")
             continue
         if (isinstance(job, dict) and {"inventory", "timeout_seconds", "key_name"} <= set(job)
                 and set(job) <= {"inventory", "timeout_seconds", "key_name",

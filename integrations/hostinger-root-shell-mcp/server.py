@@ -129,6 +129,86 @@ _CHUNK_WORKSPACE = Path(os.environ.get("MIGRATION_CHUNK_WORKSPACE", "/var/lib/ma
 
 
 @server.tool()
+async def discover_row_reconciliation_workflow(target_id: str, scope_id: str,
+                                               desired_rows: list[dict], plan_id: str = "",
+                                               max_parallel: int | None = None) -> dict:
+    """Read target row digests and generate only missing/different row CAS tasks.
+
+    Desired rows: id, table, full key, values, expected_row_digest, optional mode
+    (ensure, insert_missing, update_only). Expected digest uses destination
+    row canonicalization. Without plan_id, preview only; with plan_id, save
+    an immutable DAG if all reads are conclusive and gaps exist. No execution.
+    """
+    from batch_reconciliation import discover_row_gaps
+    from adaptive_workflow import create
+    from remote_transport import list_readback_operations
+    try:
+        if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
+            raise ValueError("invalid_max_parallel")
+        if plan_id and not re.fullmatch(r"[0-9a-f]{32}", plan_id):
+            raise ValueError("invalid_plan_id")
+        report, tasks = await discover_row_gaps(target_id, scope_id, desired_rows)
+        report["workflow_saved"] = False
+        if plan_id and report["state"] == "READY":
+            catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+            report["workflow"] = create(plan_id, tasks, max_parallel, 1, catalog)
+            report["workflow_saved"] = True
+        return report
+    except ValueError as exc:
+        # Validation errors contain no row values; only expose a known shape.
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-zA-Z0-9_:.\-]{1,160}", code) else "row_gap_validation_failed",
+                "remote_mutation_performed": False}
+    except (OSError, KeyError, TypeError):
+        return {"error": "row_gap_planning_unavailable", "remote_mutation_performed": False}
+
+
+@server.tool()
+async def discover_cross_site_row_reconciliation(source_target_id: str, source_scope_id: str,
+                                                  source_table: str, target_id: str, scope_id: str,
+                                                  target_table: str, identity_contract: str,
+                                                  after: dict[str, str] | None = None,
+                                                  limit: int = 25, mode: str = "ensure") -> dict:
+    """Preview cross-site row gaps from one registered source inventory page.
+
+    Requires shared_primary_key_and_row_schema explicitly; no WPML or local-ID
+    mapping is inferred. No plan is saved and no mutation is dispatched.
+    Pass next_key as after for the next page. Row values are not returned.
+    """
+    from batch_reconciliation import discover_cross_site_row_gaps
+    try:
+        return await discover_cross_site_row_gaps(
+            source_target_id, source_scope_id, source_table, target_id, scope_id,
+            target_table, {} if after is None else after, limit, identity_contract, mode)
+    except ValueError as exc:
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-zA-Z0-9_:.\\-]{1,160}", code) else "cross_site_validation_failed",
+                "remote_mutation_performed": False, "workflow_saved": False}
+
+
+@server.tool()
+async def discover_cross_site_semantic_identities(source_target_id: str, source_scope_id: str,
+                                                   source_table: str, target_id: str, scope_id: str,
+                                                   target_table: str, identity_fields: dict[str, str],
+                                                   page_size: int = 100, page_budget: int = 25) -> dict:
+    """Preview source-to-destination local key mappings from semantic columns.
+
+    identity_fields maps source column names to destination column names.
+    Scan both admitted inventories; never infer a match from partial pages or
+    ambiguous keys. Budget is per inventory. No writes or workflow persistence.
+    """
+    from batch_reconciliation import discover_semantic_row_identities
+    try:
+        return await discover_semantic_row_identities(
+            source_target_id, source_scope_id, source_table, target_id, scope_id,
+            target_table, identity_fields, page_size, page_budget)
+    except ValueError as exc:
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-zA-Z0-9_:.\\-]{1,160}", code) else "semantic_identity_validation_failed",
+                "remote_mutation_performed": False, "workflow_saved": False}
+
+
+@server.tool()
 async def remote_wordpress_operation(target_id: str, scope_id: str,
                                      operation: str) -> dict:
     """Execute native maintenance operations via the site's enrolled SSH identity."""
@@ -153,23 +233,8 @@ async def migration_deliver_artifact(target_id: str, scope_id: str,
                                      artifact_sha256: str, chunk_count: int,
                                      filename: str) -> dict:
     """Assemble verified chunks, then deliver by enrolled SSH with remote readback."""
-    if not re.fullmatch(r"[a-f0-9]{64}", artifact_sha256):
-        return {"state": "DENIED", "reason": "invalid_artifact_digest"}
-    destination = _CHUNK_WORKSPACE / "assembled" / (artifact_sha256 + ".artifact")
-    try:
-        if destination.exists():
-            digest = hashlib.sha256()
-            with destination.open("rb") as stream:
-                while block := stream.read(1024 * 1024):
-                    digest.update(block)
-            if digest.hexdigest() != artifact_sha256:
-                raise ValueError("existing_artifact_checksum_mismatch")
-        else:
-            assemble(_CHUNK_WORKSPACE, artifact_sha256, chunk_count, destination)
-        return await transfer_verified_local_artifact(
-            target_id, scope_id, str(destination), filename, artifact_sha256)
-    except (ValueError, OSError) as exc:
-        return {"state": "DENIED", "reason": str(exc)[:120]}
+    from native_operations import deliver_artifact
+    return await deliver_artifact(target_id, scope_id, artifact_sha256, chunk_count, filename)
 
 
 @server.tool()
@@ -284,15 +349,46 @@ def _root_shell_argv(command, key_path):
 
 
 @server.tool()
-def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600) -> dict:
-    """Start a durable root SSH job and return its ID without waiting for completion."""
+def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600,
+                    request_id: str = "") -> dict:
+    """Start a durable root SSH job without waiting for completion.
+
+    Supply a unique 32-character lowercase hexadecimal request_id before
+    submission to recover lost responses and prevent duplicate dispatch.
+    Omitting it retains the legacy standalone job contract.
+    """
+    import re
+    from shell_jobs import start, start_batch, replay_batch, recover_single_request
     if not command or not command.strip():
         return {"error": "command is empty"}
-    keys = available_keys()
-    if key_name not in keys:
-        return {"selection_required": True, "choices": list(keys)}
-    from shell_jobs import start
-    return start(_root_shell_argv(command, keys[key_name]), timeout_seconds, key_name)
+    if "\x00" in command:
+        return {"error": "invalid_shell_command"}
+    if not request_id:
+        keys = available_keys()
+        if key_name not in keys:
+            return {"selection_required": True, "choices": list(keys)}
+        return start(_root_shell_argv(command, keys[key_name]), timeout_seconds, key_name)
+    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return {"error": "invalid_request_id"}
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
+        return {"error": "invalid_shell_timeout"}
+    identity = {"contract": "registry.async-root-shell.v1", "command": command,
+                "key_name": key_name, "timeout_seconds": timeout_seconds}
+    try:
+        existing = replay_batch(request_id, identity, page_limit=1)
+        if existing is None:
+            keys = available_keys()
+            if key_name not in keys:
+                return {"selection_required": True, "choices": list(keys), "request_id": request_id}
+            job = {"argv": _root_shell_argv(command, keys[key_name]),
+                   "timeout_seconds": timeout_seconds, "key_name": key_name}
+            start_batch(request_id, [job], request_identity=identity, page_limit=1)
+        return recover_single_request(request_id)
+    except ValueError as exc:
+        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "execution_state_unconfirmed",
+                "request_id": request_id, "automatic_retry": False}
+    except (OSError, KeyError, TypeError, IndexError):
+        return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
 
 
 @server.tool()
@@ -402,6 +498,75 @@ def get_shell_job(job_id: str, stream: str = "", offset: int = 0,
         return {"error": "job_not_found"}
     except OSError:
         return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+def get_shell_request(request_id: str, include_output: bool = False) -> dict:
+    """Recover a single-member durable request without resending its command.
+
+    The request ID is the batch ID. Returns existing admission and execution
+    evidence, with optional retained direct-shell output. No dispatch or retry.
+    For ordinary async shell logs use get_shell_job with the returned job ID.
+    """
+    from shell_jobs import recover_single_request
+    try:
+        return recover_single_request(request_id, include_output=include_output)
+    except ValueError as exc:
+        return {"error": str(exc) if str(exc) in ("invalid_request_id", "request_not_single_member") else "request_state_unconfirmed",
+                "request_id": request_id, "automatic_retry": False}
+    except (OSError, KeyError, TypeError, IndexError):
+        return {"error": "request_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
+
+
+@server.tool()
+async def cleanup_shell_remote_output(job_id: str, stream: str = "stdout",
+                                      apply: bool = False, expected_sha256: str = "") -> dict:
+    """Preview redundant remote output cleanup; apply explicitly with preview digest.
+
+    Only a settled contained job with matching remote receipt and verified
+    complete local duplicate is eligible. Never removes a receipt or job ID.
+    """
+    from shell_jobs import cleanup_remote_output
+    try:
+        return await asyncio.to_thread(cleanup_remote_output, job_id, stream, apply, expected_sha256)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_cleanup_unavailable", "job_id": job_id, "automatic_retry": False}
+
+
+@server.tool()
+async def read_shell_remote_output(job_id: str, stream: str = "stdout", offset: int = 0,
+                                  limit: int = 65536, snapshot: str = "") -> dict:
+    """Read one binary-safe retained remote output page; no command replay."""
+    from shell_jobs import read_remote_output_page
+    try:
+        return await asyncio.to_thread(read_remote_output_page, job_id, stream, offset, limit, snapshot)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_output_unavailable", "job_id": job_id, "automatic_retry": False}
+
+
+@server.tool()
+async def get_shell_remote_receipt(job_id: str) -> dict:
+    """Read a recorded remote normal command exit; never replay the command."""
+    from shell_jobs import recover_remote_receipt
+    try:
+        return await asyncio.to_thread(recover_remote_receipt, job_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_receipt_unavailable", "job_id": job_id, "automatic_retry": False}
+
+
+@server.tool()
+async def observe_shell_remote_state(job_id: str) -> dict:
+    """Read systemd job state over its existing persisted SSH connection.
+
+    Explicit read-only observation, not execution, cancellation or a final
+    receipt. Missing units cannot establish completion after disconnection.
+    """
+    from shell_jobs import observe_remote_job
+    try:
+        return await asyncio.to_thread(observe_remote_job, job_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_job_observation_unavailable", "job_id": job_id,
+                "automatic_retry": False}
 
 
 @server.tool()
@@ -519,6 +684,23 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
 
 
 @server.tool()
+async def get_remote_resource_capacity(target_id: str, scope_id: str) -> dict:
+    """Observe enrolled target CPU/load, visible memory and site filesystem.
+
+    An observation is not a quota guarantee. Uses existing scoped SSH
+    identity checks and a short cache; no remote mutation.
+    """
+    from remote_resources import dispatch_limit
+    from remote_transport import observe_site_resources as observe
+    try:
+        result = await observe(target_id, scope_id)
+        return {**result, "readback_dispatch_estimate": dispatch_limit(result),
+                "mutation_dispatch_estimate": dispatch_limit(result, mutation=True)}
+    except (ValueError, OSError, KeyError):
+        return {"error": "remote_resource_observation_unavailable"}
+
+
+@server.tool()
 def get_bulk_resource_capacity() -> dict:
     """Observe local disk reservations, visible memory headroom and CPU availability."""
     from shell_jobs import ROOT, resource_status, local_compute_capacity
@@ -566,6 +748,230 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
         return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
     except (OSError, ValueError):
         return {"error": "job_storage_unavailable", "batch_id": batch_id, "automatic_retry": False}
+
+
+
+async def _submit_native_workflow_batch(batch_id, operations):
+    from native_operations import validate
+    from shell_jobs import replay_batch, start_batch
+    identity = {"contract": "registry.native-workflow-batch.v1", "operations": operations}
+    existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=1)
+    if existing is not None:
+        return existing
+    prepared = []
+    for item in operations:
+        try:
+            request = {k: v for k, v in item.items() if k != "timeout_seconds"}
+            validate(request)
+            timeout = item.get("timeout_seconds", 3600)
+            if type(timeout) is not int or not 1 <= timeout <= 86400:
+                raise ValueError("invalid_native_timeout")
+            prepared.append({"native": request, "timeout_seconds": timeout, "key_name": request["target_id"]})
+        except ValueError:
+            prepared.append({"rejection": "invalid_native_operation"})
+    return await asyncio.to_thread(start_batch, batch_id, prepared, request_identity=identity, page_limit=1)
+
+
+@server.tool()
+async def get_coolify_provider_capabilities() -> dict:
+    """Discover compatible read-only Coolify schemas from an optional configured provider."""
+    from coolify_provider import discover
+    return await discover()
+
+
+@server.tool()
+def get_adaptive_workflow_operation_catalog() -> dict:
+    """Discover executable workflow kinds and native adapter readiness."""
+    from native_operations import catalog, acceptance_catalog, ready
+    from remote_transport import list_readback_operations
+    return {"contract": "registry.workflow-operation-catalog.v1",
+            "native_adapters": [{**spec, "workflow_dispatch_supported": ready(spec["operation"])}
+                                for spec in catalog().values()],
+            "readback": list_readback_operations(),
+            "acceptance": acceptance_catalog(),
+            "shell": {"kind": "shell", "independent_readback_required": True},
+            "cross_provider_runtime": ready("coolify_deployment_readback"),
+            "cross_provider_runtime_basis": "binding_configured_not_live_acceptance"}
+
+
+@server.tool()
+def preview_adaptive_workflow_dependencies(tasks: list[dict], max_parallel: int | None = None,
+                                           readback_retries: int = 1) -> dict:
+    """Preview exact producer/readback edges without saving, executing or echoing task arguments."""
+    from adaptive_workflow import discover_dependencies
+    from remote_transport import list_readback_operations
+    try:
+        catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        planned, edges = discover_dependencies(tasks, max_parallel, readback_retries, catalog)
+        return {"contract": "registry.workflow-dependency-discovery.v1", "inferred_edges": edges,
+                "dependencies": {task["id"]: task.get("depends_on", []) for task in planned},
+                "execution_performed": False, "remote_discovery_performed": False}
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_catalog_unavailable"}
+
+
+@server.tool()
+def create_adaptive_workflow(plan_id: str, tasks: list[dict], max_parallel: int | None = None,
+                             readback_retries: int = 1, infer_dependencies: bool = False) -> dict:
+    """Persist an immutable DAG of registered readbacks and authorized root shell steps.
+
+    Each task has id, kind ('readback', 'shell' or registered 'native'), args, optional depends_on.
+    A shell task requires verification: {args: registered readback arguments,
+    expected_stdout_sha256: exact expected digest}. Readback tasks may specify
+    expected_stdout_sha256. Optional infer_dependencies adds exact unambiguous
+    producer/readback edges; preview_adaptive_workflow_dependencies shows them.
+    Use a stable 32-hex plan_id. Creation never executes.
+    Use advance_adaptive_workflow to observe and dispatch ready work.
+    """
+    from adaptive_workflow import create, discover_dependencies
+    from remote_transport import list_readback_operations
+    try:
+        catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        if type(infer_dependencies) is not bool:
+            raise ValueError("invalid_dependency_discovery_flag")
+        if infer_dependencies:
+            tasks, _ = discover_dependencies(tasks, max_parallel, readback_retries, catalog)
+        return create(plan_id, tasks, max_parallel, readback_retries, catalog)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_or_catalog_unavailable"}
+
+
+@server.tool()
+def extend_adaptive_workflow(plan_id: str, extension_id: str, expected_revision: int,
+                             tasks: list[dict], infer_dependencies: bool = False) -> dict:
+    """Append tasks using an exact revision and stable extension ID; never dispatch.
+
+    Existing tasks, dependencies and attempts are immutable. Successful
+    extensions pause autorun; enabling execution is a separate action.
+    """
+    from adaptive_workflow import extend
+    from remote_transport import list_readback_operations
+    try:
+        catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
+        return extend(plan_id, extension_id, expected_revision, tasks, catalog,
+                      infer_dependencies=infer_dependencies)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_or_catalog_unavailable"}
+
+
+@server.tool()
+def get_adaptive_workflow_telemetry() -> dict:
+    """Aggregate durable checkpoint states and process-lifetime wave metrics.
+
+    No task IDs, arguments, paths, logs, credentials, remote reads or dispatch.
+    Invalid checkpoints are counted, not repaired or silently deemed healthy.
+    """
+    from adaptive_workflow import telemetry
+    try:
+        return telemetry()
+    except ValueError as exc:
+        return {"error": "workflow_coordinator_busy" if str(exc) == "workflow_coordinator_busy"
+                else "workflow_telemetry_unavailable"}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_telemetry_unavailable"}
+
+
+@server.tool()
+def maintain_adaptive_workflow_retention(min_age_seconds: int = 86400, apply: bool = False) -> dict:
+    """Preview or reclaim unlocked successful workflow dispatch fences locally.
+
+    Keeps checkpoints, manifests, receipts and unsettled claims; no SSH.
+    """
+    from adaptive_workflow import maintain_retention
+    try:
+        return maintain_retention(min_age_seconds, apply)
+    except ValueError as exc:
+        return {"error": str(exc) if str(exc) in ("invalid_workflow_retention_policy",
+                "workflow_coordinator_busy") else "workflow_retention_unavailable"}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_retention_unavailable"}
+
+
+@server.tool()
+def get_adaptive_workflow(plan_id: str) -> dict:
+    """Read a saved workflow checkpoint and receipts; no dispatch or secret arguments."""
+    from adaptive_workflow import inspect
+    try:
+        return inspect(plan_id)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"error": "workflow_not_found_or_invalid"}
+
+
+@server.tool()
+async def advance_adaptive_workflow(plan_id: str) -> dict:
+    """Observe existing receipts and dispatch a resource-aware wave of ready DAG nodes.
+
+    Use the same plan_id across reconnects. No automatic mutation retry;
+    uncertain submissions retain their original batch IDs. Call again for
+    subsequent waves, or enable the service-owned closure loop with set_adaptive_workflow_autorun.
+    """
+    from adaptive_workflow import advance
+    try:
+        from remote_transport import observe_site_resources as observe, readback_semantic_identity
+        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
+def set_adaptive_workflow_autorun(plan_id: str, enabled: bool) -> dict:
+    """Explicitly enable or pause autonomous dispatch for this saved workflow.
+
+    The service persists this choice and advances the immutable plan independently
+    of the request until closure or attention is required. Pausing stops new
+    admissions, not running jobs. Never retries an uncertain mutation.
+    """
+    from adaptive_workflow import set_autorun
+    try:
+        return set_autorun(plan_id, enabled)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
+def reconcile_adaptive_workflow_claim(plan_id: str, task_id: str, expected_revision: int,
+                                      expected_batch_id: str) -> dict:
+    """Reconcile an exact existing claim using persisted receipts only.
+
+    Inspect the workflow first and supply its revision and latest attempt
+    batch ID. For a supported remote shell job, get_shell_remote_receipt
+    can recover missing evidence separately. This tool never dispatches,
+    deletes a claim, overrides acceptance, or repeats a command.
+    """
+    from adaptive_workflow import reconcile_claim
+    try:
+        return reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
+def recheck_adaptive_workflow_verifier(plan_id: str, task_id: str) -> dict:
+    """Reopen a failed independent verifier of a completed shell step.
+
+    Preserve the original write receipt and all prior attempts. Do not
+    repeat the shell command, accept a changed predicate, or automatically
+    enable dispatch. Uncertain writes and active verifiers are not eligible.
+    """
+    from adaptive_workflow import recheck
+    try:
+        return recheck(plan_id, task_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
 
 
 @server.tool()
@@ -652,8 +1058,60 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
         return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
 
 
+@server.tool()
+async def get_root_containment_capabilities(key_name: str = "", request_id: str = "") -> dict:
+    """Read Linux containment hints through the existing root SSH authority.
+
+    No cgroup creation, scope creation, or change of execution backend.
+    A supplied request ID can recover the same probe without redispatch.
+    """
+    from remote_resources import observe_root_containment
+    return await observe_root_containment(exec_root_shell, key_name, request_id)
+
+
+@server.tool()
+async def prove_root_systemd_readiness(key_name: str, request_id: str) -> dict:
+    """Explicitly run a short, uniquely named transient systemd service.
+
+    This creates a temporary infrastructure unit; it does not change any
+    application or persistent service configuration. Use a new durable
+    request ID for a new probe. Does not activate a job containment backend.
+    """
+    from remote_resources import prove_root_systemd_readiness as prove
+    return await prove(exec_root_shell, key_name, request_id)
+
+
+async def run_registry_service(transport="streamable-http"):
+    """Own the coordinator in the server process, not in an HTTP request."""
+    from adaptive_workflow import autonomous_loop
+    from remote_transport import observe_site_resources as observe
+    poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
+    if not 0 < poll_seconds < float("inf"):
+        raise ValueError("invalid_workflow_poll_seconds")
+    from shell_jobs import remote_retention_loop, _resource_setting
+    retention_interval = _resource_setting("SHELL_REMOTE_RETENTION_INTERVAL_SECONDS", 0, 0, 86400)
+    retention_age = _resource_setting("SHELL_REMOTE_RETENTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
+    retention_streams = _resource_setting("SHELL_REMOTE_RETENTION_STREAMS_PER_TICK", 4, 1, 1000)
+    from remote_transport import readback_semantic_identity
+    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity))
+    maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams))
+                   if retention_interval else None)
+    try:
+        if transport == "stdio":
+            await server.run_stdio_async()
+        elif transport == "streamable-http":
+            await server.run_streamable_http_async()
+        else:
+            raise ValueError("invalid_registry_transport")
+    finally:
+        running = [coordinator] + ([maintenance] if maintenance is not None else [])
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+
 if __name__ == "__main__":
     from shell_jobs import recover_active_jobs
     recovery = recover_active_jobs()
     print("shell_job_recovery=" + repr(recovery), flush=True)
-    server.run(transport="streamable-http")
+    asyncio.run(run_registry_service())

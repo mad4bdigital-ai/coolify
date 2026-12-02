@@ -1,0 +1,1389 @@
+"""Cooperative, durable DAG coordination over the existing Registry jobs.
+
+No new execution worker or authorization path. A client advances bounded
+waves; interruption never causes redispatch of an uncertain intent.
+"""
+import asyncio
+import logging
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+import threading
+import time
+from collections import Counter
+from contextlib import contextmanager
+
+import shell_jobs as jobs
+
+
+CONTRACT = "registry.adaptive-workflow.v1"
+SUCCESS = {"completed", "verified"}
+ACTIVE = {"dispatching", "running", "unknown"}
+TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
+RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict"}
+
+
+# Bounded, process-local diagnostics. Never use task names, arguments,
+# identifiers, exception messages or caller-controlled strings as labels.
+_METRIC_NAMES = frozenset({
+    "advance_manual", "advance_autonomous", "dispatch_attempt", "submission_exception",
+    "dispatch_unknown_observed", "lock_contention", "scheduler_wakeup",
+    "scheduler_idle_scan", "scheduler_active_scan", "scheduler_scan_error",
+    "scheduler_store_wakeup",
+    "defer_capacity", "defer_conflict", "defer_equivalent_readback",
+    "defer_adapter", "defer_provider", "defer_observation", "defer_revision",
+})
+_metrics = Counter()
+_metrics_lock = threading.Lock()
+_metrics_started = time.monotonic()
+
+
+def _count(name):
+    if name not in _METRIC_NAMES:
+        return
+    with _metrics_lock:
+        _metrics[name] += 1
+
+
+def telemetry():
+    with _metrics_lock:
+        counts = {name: _metrics[name] for name in sorted(_METRIC_NAMES)}
+    report = _checkpoint_and_wave_telemetry()
+    return {**report, "contract": "registry.workflow-telemetry.v1",
+            "scope": "current_registry_process",
+            "uptime_seconds": max(0, int(time.monotonic() - _metrics_started)),
+            "persistent": False, "counts": counts,
+            "dispatch_attempt_is_not_execution_receipt": True}
+
+
+def _directory(plan_id):
+    jobs._path(plan_id)
+    return jobs.ROOT / "_workflows" / plan_id
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@contextmanager
+def _lock():
+    base = jobs.ROOT / "_workflows"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Do not block an asyncio event loop behind an in-flight admission.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _count("lock_contention")
+            raise ValueError("workflow_coordinator_busy") from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _relock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _count("lock_contention")
+        raise ValueError("workflow_coordinator_busy") from None
+
+
+def _fence_fd(directory, attempt, *, create=False):
+    path = directory / ("dispatch-" + attempt["batch_id"] + ".lock")
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        os.close(fd)
+        raise ValueError("invalid_dispatch_fence")
+    return fd
+
+
+@contextmanager
+def _dispatch_fence(directory, attempt):
+    fd = _fence_fd(directory, attempt, create=True)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _dispatch_inflight(record, attempt):
+    if attempt.get("claim_revision") is None or attempt["state"] != "dispatching":
+        return False
+    try:
+        fd = _fence_fd(_directory(record["plan_id"]), attempt)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _save(directory, record):
+    jobs._write(directory / "checkpoint.json", record)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _load(directory):
+    """Reject incomplete or structurally inconsistent claims, never recreate them."""
+    checkpoint = directory / "checkpoint.json"
+    if directory.is_symlink() or checkpoint.is_symlink():
+        raise ValueError("workflow_checkpoint_invalid")
+    try:
+        record = json.loads(checkpoint.read_text())
+    except FileNotFoundError:
+        if directory.exists():
+            raise ValueError("workflow_checkpoint_missing") from None
+        raise
+    except (ValueError, UnicodeError):
+        raise ValueError("workflow_checkpoint_invalid") from None
+    try:
+        if (not isinstance(record, dict) or record.get("contract") != CONTRACT
+                or record.get("plan_id") != directory.name
+                or record.get("intent_sha256") != _digest(record["intent"])
+                or type(record.get("revision")) is not int or record["revision"] < 0):
+            raise ValueError
+        tasks = record["intent"]["tasks"]
+        nodes = record["nodes"]
+        if not isinstance(tasks, list) or not tasks or not isinstance(nodes, dict):
+            raise ValueError
+        names = [task["id"] for task in tasks]
+        if len(set(names)) != len(names) or set(names) != set(nodes):
+            raise ValueError
+        for task in tasks:
+            name = task["id"]
+            node = nodes[name]
+            phase = node["phase"]
+            state = node["state"]
+            attempts = node["attempts"]
+            if (not isinstance(name, str) or phase not in ("execute", "verify")
+                    or (phase == "verify" and task["kind"] != "shell")
+                    or state not in ACTIVE | TERMINAL | {"pending"}
+                    or not isinstance(attempts, list)
+                    or (state in ACTIVE and not attempts)):
+                raise ValueError
+            for index, attempt in enumerate(attempts):
+                attempt_phase = attempt["phase"]
+                if (attempt_phase not in ("execute", "verify")
+                        or (attempt_phase == "verify" and task["kind"] != "shell")
+                        or attempt["batch_id"] != _digest(
+                            [CONTRACT, directory.name, name, attempt_phase, index])[:32]
+                        or attempt["state"] not in ACTIVE | TERMINAL):
+                    raise ValueError
+            if state in ACTIVE and attempts[-1]["phase"] != phase:
+                raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        raise ValueError("workflow_checkpoint_invalid") from None
+    return record
+
+
+def _readback_args(args, catalog):
+    if not isinstance(args, dict) or not {"target_id", "scope_id", "operation"} <= args.keys():
+        raise ValueError("invalid_readback_args")
+    for key in ("target_id", "scope_id", "operation"):
+        if type(args[key]) is not str or not args[key]:
+            raise ValueError("invalid_readback_args")
+    spec = catalog.get(args["operation"])
+    if spec is None:
+        raise ValueError("operation_not_registered")
+    allowed = {"target_id", "scope_id", "operation", "timeout_seconds", *spec.get("parameters", [])}
+    if spec.get("family") == "inventory":
+        allowed.add("expected_payload_bytes")
+    if set(args) - allowed or any(type(v) not in (str, int) for v in args.values()):
+        raise ValueError("invalid_readback_args")
+    return args
+
+
+def _validate(tasks, max_parallel, readback_retries, catalog):
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("empty_workflow")
+    if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
+        raise ValueError("invalid_max_parallel")
+    if type(readback_retries) is not int or readback_retries < 0:
+        raise ValueError("invalid_readback_retries")
+    index = {}
+    for task in tasks:
+        if not isinstance(task, dict) or set(task) - {"id", "kind", "args", "depends_on", "verification", "expected_stdout_sha256"}:
+            raise ValueError("invalid_task")
+        name = task.get("id")
+        if type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) or name in index:
+            raise ValueError("invalid_or_duplicate_task_id")
+        deps = task.get("depends_on", [])
+        if not isinstance(deps, list) or any(type(v) is not str for v in deps) or len(set(deps)) != len(deps):
+            raise ValueError("invalid_dependencies")
+        args = task.get("args")
+        kind = task.get("kind")
+        if kind == "shell":
+            if (not isinstance(args, dict) or set(args) - {"command", "key_name", "timeout_seconds"}
+                    or type(args.get("command")) is not str or not args["command"].strip()
+                    or "\x00" in args["command"] or type(args.get("key_name")) is not str
+                    or not args["key_name"] or any(type(v) not in (str, int) for v in args.values())):
+                raise ValueError("invalid_shell_args")
+            # A process exit is not an acceptance condition for opaque writes.
+            verification = task.get("verification")
+            if not isinstance(verification, dict) or set(verification) != {"args", "expected_stdout_sha256"}:
+                raise ValueError("shell_requires_independent_readback")
+            _readback_args(verification["args"], catalog)
+            expected = verification["expected_stdout_sha256"]
+            if "expected_stdout_sha256" in task:
+                raise ValueError("invalid_shell_acceptance")
+        elif kind == "native":
+            from native_operations import validate
+            if not isinstance(args, dict) or "verification" in task or "expected_stdout_sha256" in task:
+                raise ValueError("invalid_native_task")
+            validate({k: v for k, v in args.items() if k != "timeout_seconds"})
+            timeout = args.get("timeout_seconds", 3600)
+            if type(timeout) is not int or not 1 <= timeout <= 86400:
+                raise ValueError("invalid_native_timeout")
+            expected = None
+        elif kind == "readback":
+            _readback_args(args, catalog)
+            if "verification" in task:
+                raise ValueError("invalid_readback_acceptance")
+            expected = task.get("expected_stdout_sha256")
+        else:
+            raise ValueError("unsupported_task_kind")
+        if (kind == "shell" or expected is not None):
+            if type(expected) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise ValueError("invalid_acceptance_digest")
+            request = verification["args"] if kind == "shell" else args
+            if catalog[request["operation"]].get("family") == "inventory":
+                raise ValueError("inventory_stdout_acceptance_unsupported")
+        index[name] = task
+    # Kahn's algorithm: validate the whole graph without recursion or fixed depth.
+    remaining = {name: set(task.get("depends_on", [])) for name, task in index.items()}
+    if any(set(deps) - index.keys() for deps in remaining.values()):
+        raise ValueError("unknown_dependency")
+    reverse = {name: [] for name in index}
+    for name, deps in remaining.items():
+        for dep in deps:
+            reverse[dep].append(name)
+    ready = [name for name, deps in remaining.items() if not deps]
+    count = 0
+    while ready:
+        name = ready.pop()
+        count += 1
+        for child in reverse[name]:
+            remaining[child].remove(name)
+            if not remaining[child]:
+                ready.append(child)
+    if count != len(index):
+        raise ValueError("dependency_cycle")
+
+
+def discover_dependencies(tasks, max_parallel, readback_retries, catalog):
+    """Infer only exact, uniquely produced registered readback dependencies.
+
+    This is a deterministic plan transformation, not a remote inspection.
+    Never guess a database or filesystem alias, a SQL artifact relationship,
+    or an ordering between competing writers. Explicit dependencies remain.
+    """
+    from native_operations import effect_footprint, readback_effect_key
+    _validate(tasks, max_parallel, readback_retries, catalog)
+    producers = {}
+    for task in tasks:
+        if task["kind"] != "native":
+            continue
+        args = {k: v for k, v in task["args"].items() if k != "timeout_seconds"}
+        for key in effect_footprint(args)["produces"]:
+            producers.setdefault(tuple(key), []).append(task["id"])
+    planned, edges = [], []
+    for task in tasks:
+        item = dict(task)
+        if task["kind"] == "readback":
+            args = task["args"]
+            op = args["operation"]
+            key = readback_effect_key(args)
+            if key is not None:
+                matches = producers.get(key, [])
+                if len(matches) > 1:
+                    raise ValueError("ambiguous_readback_producer:" + task["id"])
+                if matches and matches[0] not in task.get("depends_on", []):
+                    item["depends_on"] = [*task.get("depends_on", []), matches[0]]
+                    edges.append({"producer": matches[0], "consumer": task["id"], "operation": op})
+        planned.append(item)
+    _validate(planned, max_parallel, readback_retries, catalog)
+    return planned, edges
+
+
+def create(plan_id, tasks, max_parallel, readback_retries, catalog):
+    directory = _directory(plan_id)
+    intent = {"tasks": tasks, "max_parallel": max_parallel, "readback_retries": readback_retries}
+    digest = _digest(intent)
+    with _lock():
+        if directory.exists() or directory.is_symlink():
+            record = _load(directory)
+            if digest not in (record["intent_sha256"], record.get("initial_intent_sha256")):
+                raise ValueError("workflow_id_conflict")
+            return _view(record)
+        _validate(tasks, max_parallel, readback_retries, catalog)
+        record = {"contract": CONTRACT, "plan_id": plan_id, "intent": intent,
+                  "intent_sha256": digest, "revision": 0, "autorun": {"enabled": False, "state": "disabled"},
+                  "nodes": {task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
+                            for task in tasks}}
+        # Publish the complete checkpoint and its directory together.
+        # Readers and other plans must never see an incomplete claim.
+        with tempfile.TemporaryDirectory(prefix=".pending-", dir=directory.parent) as pending:
+            from pathlib import Path
+            staged = Path(pending)
+            _save(staged, record)
+            os.rename(staged, directory)
+        fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return _view(record)
+
+
+def extend(plan_id, extension_id, expected_revision, tasks, catalog, *, infer_dependencies=False):
+    """Append a validated graph revision without dispatch or editing existing nodes."""
+    directory = _directory(plan_id)
+    jobs._path(extension_id)
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("invalid_workflow_revision")
+    if type(infer_dependencies) is not bool or not isinstance(tasks, list) or not tasks:
+        raise ValueError("invalid_workflow_extension")
+    request_digest = _digest({"tasks": tasks, "infer_dependencies": infer_dependencies,
+                              "expected_revision": expected_revision})
+    with _lock():
+        record = _load(directory)
+        extensions = record.get("extensions", {})
+        existing = extensions.get(extension_id)
+        if existing is not None:
+            if existing["request_sha256"] != request_digest:
+                raise ValueError("workflow_extension_id_conflict")
+            return {**_view(record), "extension": existing, "idempotent": True}
+        if record["revision"] != expected_revision:
+            raise ValueError("workflow_revision_conflict")
+        old_tasks = record["intent"]["tasks"]
+        combined = [*old_tasks, *tasks]
+        parallel = record["intent"]["max_parallel"]
+        retries = record["intent"]["readback_retries"]
+        _validate(combined, parallel, retries, catalog)
+        edges = []
+        if infer_dependencies:
+            planned, edges = discover_dependencies(combined, parallel, retries, catalog)
+            if planned[:len(old_tasks)] != old_tasks:
+                raise ValueError("workflow_extension_changes_existing_dependencies")
+            combined = planned
+        new_tasks = combined[len(old_tasks):]
+        record.setdefault("initial_intent_sha256", record["intent_sha256"])
+        record["intent"] = {**record["intent"], "tasks": combined}
+        record["intent_sha256"] = _digest(record["intent"])
+        record["nodes"].update({task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
+                                for task in new_tasks})
+        record["revision"] += 1
+        # Approval of earlier autorun is not approval of newly added work.
+        record["autorun"] = {"enabled": False, "state": "paused"}
+        entry = {"extension_id": extension_id, "request_sha256": request_digest,
+                 "revision": record["revision"], "added_task_ids": [t["id"] for t in new_tasks],
+                 "inferred_edges": edges}
+        record["extensions"] = {**extensions, extension_id: entry}
+        _save(directory, record)
+        return {**_view(record), "extension": entry, "idempotent": False}
+
+
+def _view(record):
+    nodes = record["nodes"]
+    counts = dict(Counter(node["state"] for node in nodes.values()))
+    states = set(counts)
+    closure = ("CLOSED" if states <= SUCCESS else
+               "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
+    return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
+            "closure": closure, "counts": counts, "nodes": nodes,
+            "intent_sha256": record["intent_sha256"],
+            "extension_count": len(record.get("extensions", {})),
+            "autorun": record.get("autorun", {"enabled": False, "state": "disabled"}),
+            "application_effect_verified": False,
+            "all_declared_acceptance_conditions_met": closure == "CLOSED",
+            "automatic_mutation_retry": False,
+            "coordination_scope": "workflows_on_this_registry_volume"}
+
+
+def inspect(plan_id):
+    return _view(_load(_directory(plan_id)))
+
+
+def maintain_retention(min_age_seconds=86400, apply=False):
+    """Reclaim only unlocked successful dispatch fences; preserve durable evidence."""
+    if type(min_age_seconds) is not int or min_age_seconds < 0 or type(apply) is not bool:
+        raise ValueError("invalid_workflow_retention_policy")
+    counts = Counter(eligible=0, removed=0, retained_unsettled=0, locked=0,
+                     too_recent=0, invalid_plans=0, invalid_fences=0)
+    base = jobs.ROOT / "_workflows"
+    if base.is_dir():
+        with _lock():
+            now = time.time()
+            for directory in base.iterdir():
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                try:
+                    jobs._path(directory.name)
+                except ValueError:
+                    continue
+                try:
+                    record = _load(directory)
+                except (OSError, ValueError, KeyError, TypeError):
+                    counts["invalid_plans"] += 1
+                    continue
+                removed = False
+                for node in record["nodes"].values():
+                    for attempt in node["attempts"]:
+                        path = directory / ("dispatch-" + attempt["batch_id"] + ".lock")
+                        try:
+                            fd = _fence_fd(directory, attempt)
+                        except FileNotFoundError:
+                            continue
+                        except (OSError, ValueError):
+                            counts["invalid_fences"] += 1
+                            continue
+                        try:
+                            if node["state"] not in SUCCESS or attempt["state"] not in SUCCESS:
+                                counts["retained_unsettled"] += 1
+                                continue
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                counts["locked"] += 1
+                                continue
+                            info = os.fstat(fd)
+                            current = path.stat(follow_symlinks=False)
+                            if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+                                counts["invalid_fences"] += 1
+                                continue
+                            if now - info.st_mtime < min_age_seconds:
+                                counts["too_recent"] += 1
+                                continue
+                            counts["eligible"] += 1
+                            if apply:
+                                path.unlink()
+                                removed = True
+                                counts["removed"] += 1
+                        except OSError:
+                            counts["invalid_fences"] += 1
+                        finally:
+                            os.close(fd)
+                if removed:
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+    return {"contract": "registry.workflow-retention.v1", "apply": apply,
+            "min_age_seconds": min_age_seconds, "counts": dict(counts),
+            "checkpoints_removed": 0, "receipts_removed": 0,
+            "execution_dispatched": False, "remote_readback_performed": False}
+
+
+def _capacity(max_parallel):
+    data = jobs.resource_status(include_compute=True)
+    compute = data.get("compute", {})
+    cpu = compute.get("effective_cpu_count") or 1
+    load = compute.get("host_load_1m")
+    # Local observations, not remote host capacity. Leave one slot for
+    # forward progress under load, subject to the existing admission checks.
+    target = max(1, int(cpu - max(0, load or 0)))
+    if max_parallel is not None:
+        target = min(target, max_parallel)
+    reserve = data.get("new_job_reservation_bytes") or 1
+    free_slots = max(0, 1 + (data["free_bytes"] - data["required_free_bytes"]) // reserve)
+    if not data["capacity_available"] or compute.get("memory_capacity_available") is False:
+        free_slots = 0
+    return min(target, free_slots), {"local_concurrency_target": target, "disk_dispatch_slots": free_slots,
+                                    "remote_capacity_verified": False}
+
+
+def _operation(task, phase):
+    if phase == "verify":
+        return "readback", task["verification"]["args"]
+    return task["kind"], task["args"]
+
+
+def _batch_identity(kind, args):
+    if kind == "shell":
+        return {"contract": "registry.root-shell-batch.v1", "jobs": [args],
+                "default_key_name": "", "default_timeout_seconds": None}
+    if kind == "native":
+        return {"contract": "registry.native-workflow-batch.v1", "operations": [args]}
+    return {"contract": "registry.scoped-readback-batch.v1", "operations": [args]}
+
+
+def _observe(attempt, task, phase):
+    kind, args = _operation(task, phase)
+    try:
+        report = jobs.replay_batch(attempt["batch_id"], _batch_identity(kind, args), page_limit=1)
+        if report is None:
+            return "unknown", "dispatch_receipt_missing"
+        item = report["items"][0]
+        if attempt.get("job_id") is not None and attempt["job_id"] != item["job_id"]:
+            return "unknown", "dispatch_member_identity_conflict"
+        attempt["job_id"] = item["job_id"]
+        evidence = item.get("execution_evidence")
+        attempt["execution_evidence"] = evidence
+        admission = item["admission"]
+        if admission["state"] == "rejected":
+            return "rejected", admission.get("error", "admission_rejected")
+        if not evidence:
+            return "unknown", "execution_evidence_missing"
+        state = evidence.get("execution_state")
+        receipt = evidence.get("receipt_state")
+        if state in ("ACCEPTED", "RUNNING_REPORTED") and receipt == "PENDING":
+            return "running", None
+        if state == "FAILED_REPORTED" and receipt == "AVAILABLE":
+            return "failed", "process_failure_reported"
+        if state != "COMPLETED" or receipt != "AVAILABLE":
+            return "unknown", "execution_outcome_unconfirmed"
+        if kind == "native":
+            from native_operations import verified_receipt
+            request = {k: v for k, v in args.items() if k != "timeout_seconds"}
+            native = evidence.get("native_receipt")
+            if evidence.get("application_effect_state") != "VERIFIED" or not verified_receipt(request, native):
+                return "unknown", "native_acceptance_unconfirmed"
+            attempt["acceptance"] = native
+            return "verified", None
+        # Prefer the worker's complete binary stream digest, including
+        # bytes discarded by bounded log retention or later history pruning.
+        # Legacy workers require complete retained bytes and drain evidence.
+        expected = (task["verification"]["expected_stdout_sha256"] if phase == "verify"
+                    else task.get("expected_stdout_sha256"))
+        if expected is not None:
+            streams = evidence.get("complete_streams")
+            if streams is not None:
+                if not jobs._valid_stream_evidence(streams) or evidence.get("local_streams_drained") is not True:
+                    return "unknown", "complete_stdout_not_proven"
+                actual = streams["stdout"]["sha256"]
+            else:
+                directory = jobs._path(item["job_id"])
+                with (directory / "stdout.log").open("rb") as handle:
+                    raw = handle.read(jobs.MAX_LOG_BYTES)
+                if len(raw) >= jobs.MAX_LOG_BYTES or not evidence.get("local_streams_drained"):
+                    return "unknown", "complete_stdout_not_proven"
+                actual = hashlib.sha256(raw).hexdigest()
+            attempt["acceptance"] = {"expected_sha256": expected, "observed_sha256": actual,
+                                     "matched": actual == expected}
+            return ("verified", None) if actual == expected else ("verification_failed", "readback_mismatch")
+        return "completed", None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return "unknown", "receipt_readback_unavailable"
+
+
+def _refresh_attempt(record, task, node):
+    """Refresh one existing claim using durable evidence, never submit."""
+    if node["state"] not in ACTIVE:
+        return False
+    before = _digest(node)
+    attempt = node["attempts"][-1]
+    if _dispatch_inflight(record, attempt):
+        return False
+    state, reason = _observe(attempt, task, node["phase"])
+    attempt.update(state=state, reason=reason)
+    node.update(state=state, reason=reason)
+    kind, _ = _operation(task, node["phase"])
+    if state == "completed" and kind == "shell":
+        node.update(state="pending", phase="verify", reason=None)
+    elif state == "failed" and kind == "readback":
+        same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
+        if len(same_phase) <= record["intent"]["readback_retries"]:
+            node.update(state="pending", reason="eligible_readback_retry")
+    elif state == "rejected" and reason in RESOURCE_REJECTIONS:
+        node.update(state="pending", reason="resource_deferred")
+    return before != _digest(node)
+
+
+def _refresh(record):
+    changed = False
+    tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+    for name, node in record["nodes"].items():
+        changed = _refresh_attempt(record, tasks[name], node) or changed
+    for name, node in record["nodes"].items():
+        if node["state"] == "pending" and any(record["nodes"][dep]["state"] in TERMINAL - SUCCESS
+                                                for dep in tasks[name].get("depends_on", [])):
+            node.update(state="blocked_dependency", reason="dependency_not_accepted")
+            changed = True
+    return changed
+
+
+def _workflow_records():
+    base = jobs.ROOT / "_workflows"
+    if not base.is_dir():
+        return
+    for directory in base.iterdir():
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        yield _load(directory)
+
+
+def _independent_effects(kind, args, other_kind, other_args):
+    """Compare trusted effect footprints only within an established class."""
+    if kind != "native" or other_kind != "native":
+        return False
+    from native_operations import effect_footprint
+    try:
+        first, second = (effect_footprint({k: v for k, v in item.items() if k != "timeout_seconds"})
+                         for item in (args, other_args))
+        # Only this registered class has a proven bounded concurrency rule.
+        # Database writes remain opaque even when their logical keys differ.
+        if first["concurrency_class"] != "bounded_artifact_delivery" or second["concurrency_class"] != first["concurrency_class"]:
+            return False
+        left = {tuple(key) for key in first["exclusive_resources"]}
+        right = {tuple(key) for key in second["exclusive_resources"]}
+        return bool(left and right and left.isdisjoint(right))
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def admission_conflict(batch_id, readback, request_digest=None):
+    """Called only under the existing job-volume admission lock.
+
+    Match a coordinated attempt to its original batch intent, not just an
+    identifier supplied by an unrelated caller. No command text is emitted.
+    """
+    held = []
+    own = None
+    for record in _workflow_records():
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        for name, node in record["nodes"].items():
+            task = tasks[name]
+            kind, args = _operation(task, node["phase"])
+            active = node["state"] in ACTIVE
+            opaque_claim = (task["kind"] == "native" and node["state"] in ACTIVE | {"failed"}) or (task["kind"] == "shell" and (
+                (node["phase"] == "verify" and node["state"] not in SUCCESS)
+                or (node["phase"] == "execute" and node["state"] in ACTIVE | {"failed"})))
+            if not active and not opaque_claim:
+                continue
+            current = node["attempts"][-1] if node["attempts"] else {}
+            match = (batch_id is not None and current.get("batch_id") == batch_id
+                     and current.get("phase") == node["phase"]
+                     and current.get("state") == "dispatching"
+                     and request_digest == jobs._batch_request_digest(_batch_identity(kind, args))
+                     and readback == (kind == "readback"))
+            if match:
+                if own is not None:
+                    return True
+                own = (kind, args)
+                continue
+            held.append((kind if active else "shell_claim", args, active, opaque_claim))
+    for kind, args, active, opaque_claim in held:
+        # Only the exact registered workflow admission may use this
+        # exception. Unrelated standalone callers remain conservative.
+        if own and _independent_effects(*own, kind, args):
+            continue
+        if not readback or (opaque_claim and kind != "readback" and active):
+            return True
+    return False
+
+
+def _external_activity(records=None):
+    """Observe active durable jobs outside saved workflows under the job lock.
+
+    Old uncertain receipts are counted separately, not presumed active.
+    This does not establish remote process-tree settlement.
+    """
+    owned = {attempt["batch_id"] for record in (_workflow_records() if records is None else records)
+             for node in record["nodes"].values() for attempt in node["attempts"]}
+    active = []
+    unresolved = 0
+    for directory in jobs.ROOT.iterdir():
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        try:
+            data = jobs.status(directory.name, include_logs=False)
+            if data.get("batch_id") in owned:
+                continue
+            evidence = data["execution_evidence"]
+            state = evidence.get("execution_state")
+            if state in ("ACCEPTED", "RUNNING_REPORTED") or (
+                    evidence.get("worker_identity_observed") and not evidence.get("local_streams_drained")):
+                context = data.get("readback_timing_context") or {}
+                operation = context.get("operation")
+                # Legacy scoped readbacks carry a registered operation and
+                # use private-home wrapping. General shell uses a SHA digest.
+                from readback_operations import is_registered_durable_readback
+                readback = (data.get("job_kind") in ("inventory", "scoped_readback")
+                            or is_registered_durable_readback(operation))
+                item = {"job_id": directory.name, "kind": "readback" if readback else "shell"}
+                if readback and isinstance(context.get("target_id"), str):
+                    item["target_id"] = context["target_id"]
+                active.append(item)
+            elif state == "UNKNOWN":
+                unresolved += 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if (directory / "worker.pid").exists() or (directory / "input.json").exists():
+                unresolved += 1
+    return active, unresolved
+
+
+@contextmanager
+def _admission_lock():
+    fd = os.open(jobs.ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _reserve_dispatch(directory, record, name, node, attempt, kind):
+    # Share the *existing* admission lock with standalone durable jobs.
+    # Publish the claim before releasing it; the subsequent normal admission
+    # validates its own batch and remains the sole worker creation path.
+    with _admission_lock():
+        active, unresolved = _external_activity()
+        if any(kind != "readback" or item["kind"] == "shell" for item in active):
+            return False, len(active), unresolved
+        attempt["claim_revision"] = record["revision"] + 1
+        node["attempts"].append(attempt)
+        node.update(state="dispatching", reason=None)
+        record["revision"] += 1
+        _save(directory, record)
+        return True, len(active), unresolved
+
+
+def _active_claims(records=None):
+    """Conservative conflicts; reuse only a fresh lock-scoped snapshot."""
+    active = []
+    for record in _workflow_records() if records is None else records:
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        for name, node in record["nodes"].items():
+            task = tasks[name]
+            if node["state"] in ACTIVE:
+                kind, args = _operation(task, node["phase"])
+                active.append((record["plan_id"], name, kind, node["state"], args))
+            # Keep the opaque write claim through its independent readback.
+            if task["kind"] == "shell" and node["phase"] == "verify" and node["state"] not in SUCCESS:
+                active.append((record["plan_id"], name, "shell_claim", node["state"], {}))
+            if task["kind"] in ("shell", "native") and node["phase"] == "execute" and node["state"] == "failed":
+                active.append((record["plan_id"], name, "shell_claim", node["state"], {}))
+    return active
+
+
+def _active_target_counts(resolve_identity, external_active, records=None):
+    counts = Counter()
+    for record in _workflow_records() if records is None else records:
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        for name, node in record["nodes"].items():
+            if node["state"] not in ACTIVE:
+                continue
+            kind, args = _operation(tasks[name], node["phase"])
+            if kind != "shell":
+                group = resolve_identity(args["target_id"])
+                previous = node["attempts"][-1].get("resource_group") if node["attempts"] else None
+                for identity in {group, previous} - {None}:
+                    counts[identity] += 1
+    for item in external_active:
+        if item["kind"] == "readback" and item.get("target_id"):
+            counts[resolve_identity(item["target_id"])] += 1
+    return counts
+
+
+def _refresh_workflows(directory, record):
+    """Refresh local receipts only; caller holds the coordinator lock."""
+    for other in directory.parent.iterdir():
+        if not other.is_dir() or other.is_symlink():
+            continue
+        try:
+            jobs._path(other.name)
+        except ValueError:
+            continue
+        current = record if other == directory else _load(other)
+        if _refresh(current):
+            current["revision"] += 1
+            _save(other, current)
+
+
+def _inflight_readback_identities(records):
+    """Concurrent independent readbacks across and within plans; no result reuse."""
+    return {node["attempts"][-1]["semantic_readback_sha256"]
+            for record in records
+            for task in record["intent"]["tasks"]
+            for node in [record["nodes"][task["id"]]]
+            if task["kind"] == "readback" and node["phase"] == "execute"
+            and node["state"] in ("dispatching", "running") and node["attempts"]
+            and isinstance(node["attempts"][-1].get("semantic_readback_sha256"), str)}
+
+
+def _semantic_readback_identity(identify_readback, args):
+    if identify_readback is None:
+        return None
+    try:
+        value = identify_readback(args)
+        return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # Missing identity must not substitute for normal admission checks.
+        return None
+
+
+def _observation_requests(record, submit_native):
+    """Snapshot only currently eligible, distinct scoped readbacks."""
+    from native_operations import ready, provider
+    budget, capacity = _capacity(None)
+    records = list(_workflow_records())
+    claims = _active_claims(records)
+    active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
+    external, _ = _external_activity(records)
+    slots = min(budget, capacity["local_concurrency_target"] - len(active)) - len(external)
+    plan_limit = record["intent"]["max_parallel"]
+    if plan_limit is not None:
+        slots = min(slots, plan_limit - sum(c[0] == record["plan_id"] for c in active))
+    if slots <= 0:
+        return []
+    keys = {}
+    for task in record["intent"]["tasks"]:
+        name = task["id"]
+        node = record["nodes"][name]
+        if node["state"] != "pending" or not all(
+                record["nodes"][dep]["state"] in SUCCESS for dep in task.get("depends_on", [])):
+            continue
+        kind, args = _operation(task, node["phase"])
+        if kind == "shell":
+            continue
+        other = [c for c in claims if c[:2] != (record["plan_id"], name)]
+        if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other):
+            continue
+        if kind == "native":
+            if (submit_native is None or not ready(args["operation"])
+                    or provider(args["operation"]) != "registry"
+                    or any(not _independent_effects(kind, args, c[2], c[4]) for c in other)):
+                continue
+        key = (args["target_id"], args["scope_id"])
+        keys.setdefault(key, kind == "native")
+    return list(keys)
+
+
+_TELEMETRY_REASONS = frozenset({
+    "no_available_dispatch_slot", "coordinated_execution_conflict", "opaque_write_claim",
+    "equivalent_readback_inflight", "native_adapter_unavailable", "resource_observation_required",
+    "remote_resource_pressure", "remote_capacity_unverified", "external_durable_execution_conflict",
+    "revision_changed_during_observation", "revision_changed_during_submission",
+    "provider_rate_limited", "provider_unavailable", "provider_authentication_or_access_denied",
+    "provider_session_busy", "provider_backpressure_state_invalid", "provider_transport_unavailable",
+    "dispatch_receipt_missing", "dispatch_member_identity_conflict", "execution_evidence_missing",
+    "process_failure_reported", "execution_outcome_unconfirmed", "native_acceptance_unconfirmed",
+    "complete_stdout_not_proven", "receipt_readback_unavailable", "readback_mismatch",
+    "eligible_readback_retry", "resource_deferred", "dependency_not_accepted",
+    "explicit_verifier_recheck", "dependency_recheck", "admission_rejected",
+}) | RESOURCE_REJECTIONS
+_DURATION_BUCKETS = (0.01, 0.05, 0.1, 0.5, 1, 5, 15, 30, 60, 300)
+_wave_metrics = {"manual": Counter(), "scheduler": Counter()}
+
+
+def _reason_label(reason):
+    return reason if isinstance(reason, str) and reason in _TELEMETRY_REASONS else "other"
+
+
+def _record_wave(entry, elapsed, report, outcome):
+    dispatch = (report or {}).get("dispatch", {})
+    reasons = Counter(_reason_label(value) for value in dispatch.get("deferred", {}).values())
+    submitted = len(dispatch.get("submitted_intents", []))
+    bucket = next((str(value) for value in _DURATION_BUCKETS if elapsed <= value), "overflow")
+    with _metrics_lock:
+        counts = _wave_metrics[entry]
+        counts["waves"] += 1
+        counts["outcome:" + outcome] += 1
+        counts["submitted"] += submitted
+        counts["duration:" + bucket] += 1
+        for label, count in reasons.items():
+            counts["deferred:" + label] += count
+    # Avoid repeated log lines for idle polling. No raw request data or
+    # user-controlled labels are emitted; counters retain every observed wave.
+    if submitted or outcome != "returned":
+        logging.getLogger(__name__).info(json.dumps({
+            "event": "workflow_wave", "entry_point": entry, "outcome": outcome,
+            "elapsed_seconds": round(elapsed, 6), "submitted": submitted,
+            "deferred": dict(reasons)}, sort_keys=True))
+
+
+def _checkpoint_and_wave_telemetry():
+    """Local-only aggregate; does not refresh receipts, dispatch or alter plans."""
+    states, closures, kinds, reasons = Counter(), Counter(), Counter(), Counter()
+    plans = invalid = ready_tasks = attempts = enabled = 0
+    records = []
+    base = jobs.ROOT / "_workflows"
+    # The normal coordinator lock makes the plan snapshot coherent. Never
+    # initialize storage solely to answer telemetry.
+    if base.is_dir():
+        with _lock():
+            for directory in base.iterdir():
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                try:
+                    jobs._path(directory.name)
+                except ValueError:
+                    continue
+                try:
+                    record = _load(directory)
+                except (OSError, ValueError, KeyError, TypeError):
+                    invalid += 1
+                    continue
+                records.append(record)
+            for record in records:
+                plans += 1
+                nodes = record["nodes"]
+                closures[_view(record)["closure"]] += 1
+                enabled += bool(record.get("autorun", {}).get("enabled"))
+                for task in record["intent"]["tasks"]:
+                    node = nodes[task["id"]]
+                    states[node["state"]] += 1
+                    kinds[task["kind"] if task["kind"] in ("shell", "native", "readback") else "other"] += 1
+                    attempts += len(node["attempts"])
+                    if node.get("reason"):
+                        reasons[_reason_label(node["reason"])] += 1
+                    if node["state"] == "pending" and all(
+                            nodes.get(dep, {}).get("state") in SUCCESS for dep in task.get("depends_on", [])):
+                        ready_tasks += 1
+    with _metrics_lock:
+        metrics = {entry: dict(counts) for entry, counts in _wave_metrics.items()}
+    return {"observed_at_epoch": time.time(),
+            "checkpoint_snapshot": {"readable_plans": plans, "invalid_plans": invalid,
+                "complete": invalid == 0, "closures": dict(closures), "task_states": dict(states),
+                "task_kinds": dict(kinds), "node_reasons": dict(reasons),
+                "ready_tasks": ready_tasks, "attempts": attempts, "autorun_enabled_plans": enabled},
+            "wave_metrics": {"scope": "current_process_since_start", "duration_unit": "seconds",
+                "duration_bucket_upper_bounds": list(_DURATION_BUCKETS), "buckets_cumulative": False,
+                "by_entry_point": metrics},
+            "remote_readback_performed": False, "execution_dispatched": False}
+
+
+async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
+    started = time.monotonic()
+    report = None
+    outcome = "returned"
+    try:
+        report = await _advance(plan_id, submit_shell, submit_readback, autonomous=autonomous,
+                                submit_native=submit_native, observe_remote=observe_remote,
+                                identify_readback=identify_readback)
+        return report
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        try:
+            _record_wave("scheduler" if autonomous else "manual", time.monotonic() - started,
+                         report, outcome)
+        except Exception:
+            # Observability failure must never change admission or receipts.
+            pass
+
+
+async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None):
+    _count("advance_autonomous" if autonomous else "advance_manual")
+    directory = _directory(plan_id)
+    observations = {}
+    snapshot_revision = None
+    if observe_remote:
+        # Only local checkpoint work is protected by this first lock.
+        with _lock():
+            record = _load(directory)
+            if autonomous and not record.get("autorun", {}).get("enabled"):
+                return _view(record)
+            _refresh_workflows(directory, record)
+            snapshot_revision = record["revision"]
+            keys = _observation_requests(record, submit_native)
+        from remote_resources import dispatch_limit
+        for target_id, scope_id in keys:
+            observation = await observe_remote(target_id, scope_id)
+            observations[(target_id, scope_id)] = {**observation,
+                "dispatch_limit": dispatch_limit(observation)}
+    with _lock() as coordinator_fd:
+        record = _load(directory)
+        if autonomous and not record.get("autorun", {}).get("enabled"):
+            return _view(record)
+        if snapshot_revision is not None and record["revision"] != snapshot_revision:
+            return {**_view(record), "dispatch": {
+                "submitted_intents": [], "deferred": {"workflow": "revision_changed_during_observation"},
+                "remote_capacity_verified": False, "remote_observations": []}}
+        # Recompute all claims and budgets after the unlocked observations.
+        _refresh_workflows(directory, record)
+        budget, capacity = _capacity(None)
+        records = list(_workflow_records())
+        claims = _active_claims(records)
+        # Unknown admissions can still represent running workers.
+        active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
+        slots = max(0, min(budget, capacity["local_concurrency_target"] - len(active)))
+        plan_limit = record["intent"]["max_parallel"]
+        if plan_limit is not None:
+            slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
+        dispatched = []
+        deferred = {}
+        external_active, external_unresolved = _external_activity(records)
+        slots = max(0, slots - len(external_active))
+        from remote_resources import resource_identity
+        identities = {}
+
+        def resolve_identity(target_id):
+            if target_id not in identities:
+                identities[target_id] = resource_identity(target_id)
+            return identities[target_id]
+
+        target_counts = _active_target_counts(resolve_identity, external_active, records) if observe_remote else Counter()
+        inflight_reads = _inflight_readback_identities(records) if identify_readback else set()
+        if slots <= 0:
+            _count("defer_capacity")
+            deferred["capacity"] = "no_available_dispatch_slot"
+        for task in record["intent"]["tasks"]:
+            if slots <= 0:
+                break
+            name = task["id"]
+            node = record["nodes"][name]
+            if node["state"] != "pending":
+                continue
+            if not all(record["nodes"][dep]["state"] in SUCCESS for dep in task.get("depends_on", [])):
+                continue
+            kind, args = _operation(task, node["phase"])
+            other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
+            # Arbitrary root commands have unknown write sets. Do not infer
+            # disjoint resources from a caller-provided label or key alias.
+            if kind != "readback" and any(not _independent_effects(kind, args, c[2], c[4]) for c in other_claims):
+                _count("defer_conflict")
+                deferred[name] = "coordinated_execution_conflict"
+                continue
+            if kind == "readback" and any(c[2] in ("shell", "shell_claim", "native") for c in other_claims):
+                _count("defer_conflict")
+                deferred[name] = "opaque_write_claim"
+                continue
+            semantic_identity = None
+            if task["kind"] == "readback" and node["phase"] == "execute":
+                semantic_identity = _semantic_readback_identity(identify_readback, args)
+                if semantic_identity is not None and semantic_identity in inflight_reads:
+                    _count("defer_equivalent_readback")
+                    deferred[name] = "equivalent_readback_inflight"
+                    continue
+            external_provider = False
+            if kind == "native":
+                from native_operations import ready, provider, admission_block
+                if submit_native is None or not ready(args["operation"]):
+                    _count("defer_adapter")
+                    deferred[name] = "native_adapter_unavailable"
+                    continue
+                blocked = admission_block(args["operation"])
+                if blocked:
+                    _count("defer_provider")
+                    deferred[name] = blocked
+                    continue
+                external_provider = provider(args["operation"]) != "registry"
+            resource_group = None
+            if observe_remote and kind != "shell" and not external_provider:
+                from remote_resources import dispatch_limit
+                target_id, scope_id = args["target_id"], args["scope_id"]
+                key = (target_id, scope_id)
+                if key not in observations:
+                    # A newly eligible task must not trigger remote I/O while
+                    # holding the coordinator lock. Observe on the next wave.
+                    _count("defer_observation")
+                    deferred[name] = "resource_observation_required"
+                    continue
+                observation = observations[key]
+                limit = dispatch_limit(observation, mutation=kind == "native")
+                resource_group = resolve_identity(target_id)
+                if target_counts[resource_group] >= limit:
+                    _count("defer_capacity")
+                    deferred[name] = "remote_resource_pressure" if observation.get("state") == "OBSERVED" else "remote_capacity_unverified"
+                    continue
+            attempt = {"phase": node["phase"], "batch_id": _digest(
+                [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
+                       "state": "dispatching"}
+            if resource_group is not None:
+                attempt["resource_group"] = resource_group
+            if semantic_identity is not None:
+                attempt["semantic_readback_sha256"] = semantic_identity
+            with _dispatch_fence(directory, attempt):
+                reserved, observed_active, observed_unresolved = _reserve_dispatch(
+                    directory, record, name, node, attempt, kind)
+                if not reserved:
+                    _count("defer_conflict")
+                    deferred[name] = "external_durable_execution_conflict"
+                    continue
+                claim_revision = attempt["claim_revision"]
+                batch_id = attempt["batch_id"]
+                # Persisted claim remains visible to both the workflow
+                # coordinator and the existing standalone admission guard.
+                fcntl.flock(coordinator_fd, fcntl.LOCK_UN)
+                try:
+                    submit = {"shell": submit_shell, "readback": submit_readback, "native": submit_native}[kind]
+                    _count("dispatch_attempt")
+                    await submit(batch_id, [args])
+                except Exception:
+                    _count("submission_exception")
+                    # Lost submission response is not a failed command.
+                    pass
+                _relock(coordinator_fd)
+                record = _load(directory)
+                node = record["nodes"][name]
+                current = node["attempts"][-1] if node["attempts"] else {}
+                if (node["state"] != "dispatching" or current.get("state") != "dispatching"
+                        or current.get("batch_id") != batch_id
+                        or current.get("claim_revision") != claim_revision
+                        or current.get("phase") != node["phase"]):
+                    raise ValueError("workflow_dispatch_fence_conflict")
+                changed_during_submit = record["revision"] != claim_revision
+                # Merge only the owned attempt into the latest checkpoint,
+                # never replace an intervening pause or appended graph.
+                attempt = current
+                state, reason = _observe(attempt, task, node["phase"])
+                if state == "unknown":
+                    _count("dispatch_unknown_observed")
+                attempt.update(state=state, reason=reason)
+                node.update(state=state, reason=reason)
+                if state == "completed" and kind == "shell":
+                    node.update(state="pending", phase="verify", reason=None)
+                elif state == "failed" and kind == "readback":
+                    same_phase = [a for a in node["attempts"] if a["phase"] == node["phase"]]
+                    if len(same_phase) <= record["intent"]["readback_retries"]:
+                        node.update(state="pending", reason="eligible_readback_retry")
+                elif state == "rejected" and reason in RESOURCE_REJECTIONS:
+                    node.update(state="pending", reason="resource_deferred")
+                record["revision"] += 1
+                _save(directory, record)
+            dispatched.append(name)
+            slots -= 1
+            if changed_during_submit:
+                _count("defer_revision")
+                deferred["workflow"] = "revision_changed_during_submission"
+                break
+            # Other plans may have admitted work while the lock was open.
+            # Recompute all shared budgets before claiming another task.
+            records = list(_workflow_records())
+            claims = _active_claims(records)
+            active = [c for c in claims if c[2] != "shell_claim" and c[3] in ACTIVE]
+            external_active, external_unresolved = _external_activity(records)
+            budget, capacity = _capacity(None)
+            slots = max(0, min(slots, budget, capacity["local_concurrency_target"] - len(active))
+                        - len(external_active))
+            if plan_limit is not None:
+                slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
+            if observe_remote:
+                target_counts = _active_target_counts(resolve_identity, external_active, records)
+            if identify_readback:
+                inflight_reads = _inflight_readback_identities(records)
+        if autonomous and record.get("autorun", {}).get("enabled"):
+            control = record["autorun"]
+            view = _view(record)
+            if view["closure"] in ("CLOSED", "ATTENTION_REQUIRED"):
+                next_control = {"enabled": False, "state": view["closure"].lower()}
+            else:
+                next_control = {"enabled": True, "state": "waiting" if not dispatched else "running"}
+            if control != next_control:
+                record["autorun"] = next_control
+                record["revision"] += 1
+                _save(directory, record)
+        return {**_view(record), "dispatch": {"submitted_intents": dispatched, "deferred": deferred,
+                                                    "external_active_observed": len(external_active),
+                                                    "external_unresolved_observed": external_unresolved,
+                                                    "remote_process_tree_verified": False, **capacity,
+                                                    "remote_capacity_verified": False,
+                                                    "remote_observations": list(observations.values()),
+                                                    "remote_accounting_scope": "exact_enrolled_host_group_and_known_external_readbacks"}}
+
+
+def set_autorun(plan_id, enabled):
+    """Persist explicit opt-in to service-owned dispatch; pause never cancels jobs."""
+    if type(enabled) is not bool:
+        raise ValueError("invalid_autorun_state")
+    directory = _directory(plan_id)
+    with _lock():
+        record = _load(directory)
+        if enabled and _view(record)["closure"] != "OPEN":
+            raise ValueError("workflow_requires_reconciliation_or_is_closed")
+        control = {"enabled": enabled, "state": "waiting" if enabled else "paused"}
+        if record.get("autorun") != control:
+            record["autorun"] = control
+            record["revision"] += 1
+            _save(directory, record)
+            _wake_scheduler()
+        return _view(record)
+
+
+async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None, report_scan_errors=False):
+    """One service-owned scan; only explicitly enabled immutable plans dispatch."""
+    base = jobs.ROOT / "_workflows"
+    if not base.is_dir():
+        return []
+    reports = []
+    for directory in sorted(base.iterdir()):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            jobs._path(directory.name)
+        except ValueError:
+            continue
+        try:
+            record = _load(directory)
+            if not record.get("autorun", {}).get("enabled"):
+                continue
+            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
+            if report_scan_errors:
+                reports.append({"scan_deferred": True})
+    return reports
+
+
+# Notifications are hints only; periodic scans remain authoritative for
+# cross-process changes, missed notifications and durable worker receipts.
+_scheduler_events = set()
+_scheduler_events_lock = threading.Lock()
+
+
+def _wake_scheduler():
+    _count("scheduler_wakeup")
+    with _scheduler_events_lock:
+        registrations = tuple(_scheduler_events)
+    for loop, event in registrations:
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            # A service loop may close concurrently with a notification.
+            continue
+
+
+def _next_poll_delay(base, current, reports):
+    if reports is None or reports:
+        return base
+    return min(max(base, 30.0), current * 2)
+
+
+async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None, identify_readback=None):
+    """Service-owned scheduling with wakeup and bounded idle fallback."""
+    if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
+        raise ValueError("invalid_workflow_poll_seconds")
+    event = asyncio.Event()
+    registration = (asyncio.get_running_loop(), event)
+    with _scheduler_events_lock:
+        _scheduler_events.add(registration)
+    from store_events import StoreWake
+
+    def store_wakeup():
+        _count("scheduler_store_wakeup")
+        event.set()
+
+    watcher = StoreWake(jobs.ROOT, registration[0], store_wakeup)
+    delay = poll_seconds
+    try:
+        while True:
+            event.clear()
+            watcher.start()
+            reports = None
+            try:
+                reports = await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, report_scan_errors=True)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
+            if reports is None or any(report.get("scan_deferred") for report in reports):
+                _count("scheduler_scan_error")
+            else:
+                _count("scheduler_active_scan" if reports else "scheduler_idle_scan")
+            delay = _next_poll_delay(poll_seconds, delay, reports)
+            try:
+                await asyncio.wait_for(event.wait(), timeout=delay)
+                delay = poll_seconds
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        try:
+            watcher.close()
+        finally:
+            with _scheduler_events_lock:
+                _scheduler_events.discard(registration)
+
+
+def reconcile_claim(plan_id, task_id, expected_revision, expected_batch_id):
+    """Explicit receipt-only reconciliation of an exact existing active claim.
+
+    No new worker, remote command, retry, claim deletion, or acceptance override.
+    An optional remote receipt must have been recovered through the existing
+    receipt API before this local projection is refreshed.
+    """
+    directory = _directory(plan_id)
+    jobs._path(expected_batch_id)
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("invalid_workflow_revision")
+    with _lock():
+        record = _load(directory)
+        if record["revision"] != expected_revision:
+            raise ValueError("workflow_revision_conflict")
+        if task_id not in record["nodes"]:
+            raise ValueError("unknown_workflow_task")
+        node = record["nodes"][task_id]
+        attempt = node["attempts"][-1] if node["attempts"] else {}
+        if attempt.get("batch_id") != expected_batch_id:
+            raise ValueError("workflow_attempt_conflict")
+        if node["state"] not in ACTIVE:
+            raise ValueError("workflow_claim_not_reconcilable")
+        if _dispatch_inflight(record, attempt):
+            raise ValueError("workflow_dispatch_inflight")
+        previous = node["state"]
+        task = next(task for task in record["intent"]["tasks"] if task["id"] == task_id)
+        changed = _refresh_attempt(record, task, node)
+        # Keep explicit recovery separate from autonomous dispatch.
+        if record.get("autorun", {}).get("enabled"):
+            record["autorun"] = {"enabled": False, "state": "paused"}
+            changed = True
+        if changed:
+            record["revision"] += 1
+            _save(directory, record)
+            # Other enabled plans may now be able to proceed. This does not
+            # resume the reconciled plan or authorize a new mutation.
+            _wake_scheduler()
+        return {**_view(record), "reconciliation": {
+            "task_id": task_id, "batch_id": expected_batch_id, "previous_state": previous,
+            "state": node["state"], "phase": node["phase"], "reason": node.get("reason"),
+            "checkpoint_changed": changed, "execution_dispatched": False,
+            "remote_readback_performed": False, "automatic_retry": False}}
+
+
+def recheck(plan_id, task_id):
+    """Reopen only the independent verifier of an already completed write."""
+    directory = _directory(plan_id)
+    with _lock():
+        record = _load(directory)
+        if task_id not in record["nodes"]:
+            raise ValueError("unknown_workflow_task")
+        node = record["nodes"][task_id]
+        task = next(task for task in record["intent"]["tasks"] if task["id"] == task_id)
+        if (task["kind"] != "shell" or node["phase"] != "verify"
+                or node["state"] not in ("verification_failed", "failed", "rejected")):
+            raise ValueError("workflow_verifier_not_recheckable")
+        executed = [a for a in node["attempts"] if a["phase"] == "execute"]
+        if (len(executed) != 1 or executed[0].get("state") != "completed"
+                or executed[0].get("execution_evidence", {}).get("receipt_state") != "AVAILABLE"
+                or executed[0].get("execution_evidence", {}).get("execution_state") != "COMPLETED"):
+            raise ValueError("workflow_write_receipt_unconfirmed")
+        node.update(state="pending", reason="explicit_verifier_recheck")
+        for dependent in record["nodes"].values():
+            if dependent["state"] == "blocked_dependency":
+                dependent.update(state="pending", reason="dependency_recheck")
+        record["autorun"] = {"enabled": False, "state": "paused"}
+        record["revision"] += 1
+        _save(directory, record)
+        return _view(record)

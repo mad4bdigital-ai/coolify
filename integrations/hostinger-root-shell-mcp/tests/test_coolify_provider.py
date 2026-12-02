@@ -1,0 +1,169 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+import coolify_provider as cp
+
+
+class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unconfigured(self):
+        with patch.object(cp, "binding", return_value=None):
+            result = await cp.discover()
+        self.assertEqual(result["state"], "UNAVAILABLE")
+        self.assertEqual(result["capabilities"], [])
+
+    async def test_rate_limit_persisted_and_shared_by_later_sessions(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_rate_limited"):
+                    await cp._response_gate(SimpleNamespace(status_code=429, headers={"Retry-After": "180"}))
+            self.assertEqual(cp.admission_block(), "provider_rate_limited")
+            with self.assertRaisesRegex(cp.ProviderDeferred, "provider_rate_limited"):
+                with cp._session_gate():
+                    self.fail("session must not open")
+            with patch.object(cp.time, "time", return_value=1180):
+                with cp._session_gate():
+                    self.assertIsNone(cp.admission_block())
+
+    async def test_access_denied_stays_blocked_without_automatic_retry(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            with cp._session_gate():
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_authentication_or_access_denied"):
+                    await cp._response_gate(SimpleNamespace(status_code=403, headers={}))
+            with patch.object(cp.time, "time", return_value=10**12):
+                self.assertEqual(cp.admission_block(), "provider_authentication_or_access_denied")
+                with self.assertRaises(cp.ProviderDeferred):
+                    await cp._request_gate(None)
+
+    async def test_service_unavailable_http_date_and_exclusive_session(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        from email.utils import formatdate
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_session_busy"):
+                    with cp._session_gate():
+                        self.fail("concurrent session")
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_unavailable"):
+                    await cp._response_gate(SimpleNamespace(status_code=503,
+                        headers={"Retry-After": formatdate(1400, usegmt=True)}))
+            with patch.object(cp.time, "time", return_value=1399):
+                self.assertEqual(cp.admission_block(), "provider_unavailable")
+            with patch.object(cp.time, "time", return_value=1400):
+                self.assertIsNone(cp.admission_block())
+            self.assertEqual(cp._retry_not_before("invalid", 1000, 30), 1030)
+
+    async def test_invalid_backpressure_record_fails_closed(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            directory = cp._gate_directory()
+            directory.mkdir(mode=0o700)
+            (directory / "backpressure.json").write_text("[]")
+            self.assertEqual(cp.admission_block(), "provider_backpressure_state_invalid")
+            with self.assertRaises(cp.ProviderDeferred):
+                with cp._session_gate():
+                    self.fail("invalid record")
+
+    async def test_transport_timeout_persists_cooldown_without_http_status(self):
+        import tempfile
+        import json
+        from pathlib import Path
+        import shell_jobs
+        import httpx
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                failure = ExceptionGroup("transport", [httpx.ConnectError("private"), TimeoutError()])
+                self.assertTrue(cp._defer_transport_failure(failure, httpx.TransportError))
+            state = json.loads((cp._gate_directory() / "backpressure.json").read_text())
+            self.assertIsNone(state["http_status"])
+            self.assertEqual(state["retry_not_before"], 1030)
+            self.assertNotIn("private", str(state))
+            with self.assertRaisesRegex(cp.ProviderDeferred, "provider_unavailable"):
+                with cp._session_gate():
+                    self.fail("must not open another session")
+            with patch.object(cp.time, "time", return_value=1030):
+                self.assertIsNone(cp.admission_block())
+
+    async def test_transport_failure_preserves_access_denial_and_rejects_mixed_errors(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        import httpx
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            with cp._session_gate():
+                mixed = ExceptionGroup("mixed", [httpx.ConnectError("fixture"), ValueError("schema")])
+                self.assertFalse(cp._defer_transport_failure(mixed, httpx.TransportError))
+                self.assertIsNone(cp.admission_block())
+                with self.assertRaises(cp.ProviderDeferred):
+                    await cp._response_gate(SimpleNamespace(status_code=403, headers={}))
+                self.assertTrue(cp._defer_transport_failure(TimeoutError(), httpx.TransportError))
+                self.assertEqual(cp.admission_block(), "provider_authentication_or_access_denied")
+
+    async def test_schema_discovery_and_pagination(self):
+        tool = SimpleNamespace(name="get_deployment", inputSchema={"type": "object",
+            "properties": {"uuid": {"type": "string"}}, "required": ["uuid"]})
+        unknown = SimpleNamespace(name="arbitrary", inputSchema={})
+        session = SimpleNamespace(list_tools=AsyncMock(side_effect=[
+            SimpleNamespace(tools=[tool], nextCursor="next"),
+            SimpleNamespace(tools=[unknown], nextCursor=None)]))
+        result = await cp.discover_session(session)
+        self.assertEqual(result, [{"tool": "get_deployment", "schema_compatible": True,
+                                   "workflow_dispatch_supported": True}])
+        self.assertEqual(session.list_tools.await_count, 2)
+
+    async def test_incompatible_schema_and_duplicate(self):
+        tool = SimpleNamespace(name="get_deployment", inputSchema={"type": "object",
+            "properties": {"uuid": {"type": "string"}}, "required": ["uuid", "extra"]})
+        self.assertFalse(cp.compatible(tool, "uuid"))
+        session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(
+            tools=[tool, tool], nextCursor=None)))
+        with self.assertRaisesRegex(ValueError, "duplicate_provider_tool"):
+            await cp.discover_session(session)
+
+
+    async def test_exact_deployment_receipt(self):
+        import native_operations as native
+        request = {"operation": "coolify_deployment_readback", "target_id": "coolify", "scope_id": "application",
+                   "deployment_uuid": "deployment", "expected_commit": "a" * 40}
+        data = {"deployment_uuid": "deployment", "application_uuid": "application",
+                "commit": "a" * 40, "status": "finished"}
+        for observed, accepted in ((data, True), ({**data, "commit": "b" * 40}, False),
+                                   ({**data, "application_uuid": "other"}, False),
+                                   ({**data, "status": "in_progress"}, False)):
+            with patch.object(cp, "with_session", new=AsyncMock(return_value=observed)):
+                receipt = await native.execute(request)
+            self.assertEqual(native.verified_receipt(request, receipt), accepted)
+            self.assertFalse(receipt["mutation_performed"])
+        with self.assertRaises(ValueError):
+            native.validate({**request, "url": "https://other.example"})
+
+    async def test_execute_discovers_schema_and_calls_only_registered_read(self):
+        import native_operations as native
+        request = {"operation": "coolify_deployment_readback", "target_id": "coolify", "scope_id": "application",
+                   "deployment_uuid": "deployment", "expected_commit": "a" * 40}
+        tool = SimpleNamespace(name="get_deployment", inputSchema={"type": "object",
+            "properties": {"uuid": {"type": "string"}}, "required": ["uuid"]})
+        session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[tool], nextCursor=None)),
+            call_tool=AsyncMock(return_value=SimpleNamespace(isError=False,
+                structuredContent={"data": {"deployment_uuid": "deployment", "application_uuid": "application",
+                                             "commit": "a" * 40, "status": "finished", "logs": "private"}}, content=[])))
+        async def use(action):
+            return await action(session)
+        with patch.object(cp, "with_session", side_effect=use):
+            receipt = await native.execute(request)
+            self.assertTrue(native.verified_receipt(request, receipt))
+            self.assertNotIn("logs", receipt)
+            session.call_tool.assert_awaited_once_with("get_deployment", {"uuid": "deployment"})
+            tool.inputSchema["required"].append("extra")
+            self.assertFalse(native.verified_receipt(request, await native.execute(request)))
+            self.assertEqual(session.call_tool.await_count, 1)

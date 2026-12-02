@@ -1,0 +1,287 @@
+"""Offline tests for remote resource observation and conservative scheduling."""
+import os
+import unittest
+from unittest.mock import AsyncMock, patch
+import remote_resources as rr
+import remote_transport as site_adapter
+
+
+class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        rr._CACHE.clear()
+        rr._LOCKS.clear()
+
+    def test_parse_and_pressure(self):
+        data = rr.parse_observation("8 2.5 1048576 204800 200")
+        observed = {"state": "OBSERVED", "resources": data}
+        with patch.dict(os.environ, {"REGISTRY_REMOTE_WORKER_MEMORY_BYTES": str(64 * 1024 ** 2)}):
+            self.assertEqual(rr.dispatch_limit(observed), 5)
+            data["load_1m"] = 8
+            self.assertEqual(rr.dispatch_limit(observed), 0)
+            data["load_1m"] = 0
+            data["scope_filesystem_available_inodes"] = 0
+            self.assertEqual(rr.dispatch_limit(observed, mutation=True), 0)
+            self.assertEqual(rr.dispatch_limit({"state": "UNAVAILABLE"}), 1)
+        for raw in ("0 0 1 1 1", "4 nan 1 1 1", "4 1 -1 1 1", "invalid"):
+            with self.assertRaises(ValueError):
+                rr.parse_observation(raw)
+
+    async def test_scoped_cached_probe_and_revalidation(self):
+        target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
+        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
+        with patch.object(site_adapter, "scope_for", return_value=(target, scope)) as resolve, patch.object(
+                rr, "ssh", new=AsyncMock(return_value="4 0.5 1000000 1000000 100")) as ssh:
+            first = await site_adapter.observe_site_resources("fixture", "fixture:site")
+            second = await site_adapter.observe_site_resources("fixture", "fixture:site")
+            self.assertEqual(first["state"], "OBSERVED")
+            self.assertTrue(second["cached"])
+            self.assertEqual(resolve.call_count, 2)
+            ssh.assert_awaited_once()
+            command = ssh.call_args.args[1]
+            self.assertLess(command.index("realpath"), command.index("getconf"))
+            self.assertLess(command.index("option get home"), command.index("getconf"))
+            self.assertLess(command.index("wp_get_environment_type"), command.index("getconf"))
+            self.assertNotIn("fixture.invalid", str(first))
+            resolve.side_effect = ValueError("scope_not_enrolled")
+            self.assertEqual((await site_adapter.observe_site_resources("fixture", "fixture:site"))["state"], "UNAVAILABLE")
+            ssh.assert_awaited_once()
+
+    async def test_concurrent_same_scope_shares_probe_not_other_scope(self):
+        import asyncio
+        target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
+        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
+        async def probe(*args, **kwargs):
+            await asyncio.sleep(.01)
+            return "4 0.5 1000000 1000000 100"
+        with patch.object(site_adapter, "scope_for", return_value=(target, scope)) as resolve, \
+             patch.object(rr, "ssh", side_effect=probe) as ssh:
+            results = await asyncio.gather(*(site_adapter.observe_site_resources("fixture", "fixture:site") for _ in range(8)))
+            self.assertEqual(resolve.call_count, 8)
+            self.assertEqual(ssh.await_count, 1)
+            self.assertEqual(sum(r["cached"] for r in results), 7)
+            await site_adapter.observe_site_resources("fixture", "fixture:other")
+            self.assertEqual(ssh.await_count, 2)
+            target["username"] = "other"
+            await site_adapter.observe_site_resources("fixture", "fixture:site")
+            self.assertEqual(ssh.await_count, 3)
+
+    def test_coalesced_scope_guard_stops_resource_read_on_mismatch(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from remote_transport import scope_identity_guard
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "site"
+            (root / "wp-content/uploads").mkdir(parents=True)
+            fixture = ('wp() { case "$*" in '
+                       '*"option get home") printf "%s\\n" "$ORIGIN";; '
+                       '*"wp_get_environment_type"*) printf "%s\\n" "$ENVIRONMENT";; '
+                       '*) return 1;; esac; }; ')
+            guard = scope_identity_guard({"root": str(root), "origin": "https://fixture.invalid",
+                                          "environment": "production"})
+            def run(origin, environment):
+                return subprocess.run(["bash", "-c", fixture + guard + 'printf "RESOURCE\\n"'],
+                                      env={**os.environ, "ORIGIN": origin, "ENVIRONMENT": environment},
+                                      capture_output=True, timeout=5)
+            good = run("https://fixture.invalid/", "production")
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(good.stdout, b"RESOURCE\n")
+            for origin, env in (("https://other.invalid", "production"),
+                                ("https://fixture.invalid", "staging")):
+                bad = run(origin, env)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(bad.stdout, b"")
+            uploads = root / "wp-content/uploads"
+            uploads.rmdir()
+            for kind in ("missing", "file", "symlink"):
+                if kind == "file":
+                    uploads.write_text("not a directory")
+                elif kind == "symlink":
+                    uploads.unlink()
+                    outside = Path(tmp) / "outside"
+                    outside.mkdir()
+                    uploads.symlink_to(outside, target_is_directory=True)
+                bad = run("https://fixture.invalid", "production")
+                self.assertNotEqual(bad.returncode, 0, kind)
+                self.assertEqual(bad.stdout, b"", kind)
+
+    async def test_separate_scope_check_also_requires_existing_directory(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from remote_transport import assert_scope
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "site"
+            root.joinpath("wp-content").mkdir(parents=True)
+            calls = []
+            async def local_ssh(target, command, **kwargs):
+                calls.append(command)
+                result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=5)
+                if result.returncode:
+                    raise ValueError("remote_execution_failed")
+                return result.stdout.decode().strip()
+            scope = {"root": str(root), "origin": "https://fixture.invalid"}
+            with patch("remote_transport.ssh", side_effect=local_ssh):
+                with self.assertRaisesRegex(ValueError, "remote_execution_failed"):
+                    await assert_scope({}, scope)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("realpath -e", calls[0])
+
+    async def test_failed_coalesced_probe_is_cached_without_extra_connection(self):
+        target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
+        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
+        with patch.object(site_adapter, "scope_for", return_value=(target, scope)), \
+             patch.object(rr, "ssh", new=AsyncMock(side_effect=ValueError("remote_execution_failed"))) as ssh:
+            first = await site_adapter.observe_site_resources("fixture", "fixture:site")
+            second = await site_adapter.observe_site_resources("fixture", "fixture:site")
+            self.assertEqual(first["state"], "UNAVAILABLE")
+            self.assertTrue(second["cached"])
+            ssh.assert_awaited_once()
+
+    async def test_generic_observer_without_wordpress_and_namespace_isolation(self):
+        target = {"host": "fixture.invalid", "port": 22, "username": "operator"}
+        guard = "set -eu; set -o pipefail; test -d /; "
+        def resolve(target_id, scope_id):
+            return target, "/", guard
+        with patch.object(rr, "ssh", new=AsyncMock(return_value="4 0.5 1000000 1000000 100")) as ssh:
+            first = await rr.observe("fixture", "host", resolve=resolve, namespace="linux")
+            second = await rr.observe("fixture", "host", resolve=resolve, namespace="linux")
+            third = await rr.observe("fixture", "host", resolve=resolve, namespace="other")
+            self.assertEqual(first["state"], "OBSERVED")
+            self.assertTrue(second["cached"])
+            self.assertFalse(third["cached"])
+            self.assertEqual(ssh.await_count, 2)
+            self.assertNotIn("wp ", ssh.await_args.args[1])
+
+    async def test_generic_resolver_failure_prevents_probe(self):
+        def denied(*args):
+            raise ValueError("scope_not_enrolled")
+        with patch.object(rr, "ssh", new=AsyncMock()) as ssh:
+            result = await rr.observe("fixture", "host", resolve=denied, namespace="linux")
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            ssh.assert_not_awaited()
+
+    def test_resource_core_has_no_application_adapter_imports(self):
+        import ast
+        from pathlib import Path
+        imports = set()
+        for node in ast.walk(ast.parse(Path(rr.__file__).read_text())):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imports.add((node.module or "").split(".")[0])
+        self.assertTrue(imports <= {"asyncio", "hashlib", "ipaddress", "math", "os",
+                                   "shlex", "re", "time", "ssh_binding", "providers"}, imports)
+
+    async def test_invalid_scope_never_connects(self):
+        with patch.object(site_adapter, "scope_for", side_effect=ValueError("denied")), patch.object(
+                rr, "ssh", new=AsyncMock()) as ssh:
+            self.assertEqual((await site_adapter.observe_site_resources("fixture", "unknown"))["state"], "UNAVAILABLE")
+            ssh.assert_not_awaited()
+
+
+    def test_exact_enrolled_host_group_across_ports_and_accounts(self):
+        targets = {"a": {"kind": "ssh", "host": "HOST.Example.", "port": 22, "username": "one"},
+                   "b": {"kind": "ssh", "host": "host.example", "port": 2222, "username": "two"},
+                   "c": {"kind": "ssh", "host": "other.example"}}
+        with patch.object(rr, "registered_target", side_effect=lambda name: targets[name]):
+            self.assertEqual(rr.resource_identity("a"), rr.resource_identity("b"))
+            self.assertNotEqual(rr.resource_identity("a"), rr.resource_identity("c"))
+        self.assertEqual(rr._host_group("2001:0db8::1"), rr._host_group("2001:db8::1"))
+
+    def test_unknown_identity_falls_back(self):
+        with patch.object(rr, "registered_target", side_effect=ValueError("not enrolled")):
+            self.assertEqual(rr.resource_identity("a"), "target:a")
+            self.assertNotEqual(rr.resource_identity("a"), rr.resource_identity("b"))
+
+    async def test_containment_probe_reuses_root_authority_and_redacts_output(self):
+        execute = AsyncMock(return_value={"state": "completed", "exit_code": 0,
+                            "output_state": "available", "stdout_truncated": False,
+                            "execution_evidence": {"execution_state": "COMPLETED"},
+                            "stdout": "MAD4B_CONTAINMENT_V1 1 1 0 1 1 1",
+                            "stderr": "private fixture", "request_id": "a"*32})
+        got = await rr.observe_root_containment(execute, "fixture", "a"*32)
+        execute.assert_awaited_once_with(rr._CONTAINMENT_COMMAND, "fixture", 20, "a"*32)
+        self.assertEqual(got["candidate_backends"], ["cgroup_v2", "systemd"])
+        self.assertFalse(got["containment_verified"])
+        self.assertFalse(got["delegation_verified"])
+        self.assertEqual(got["active_backend"], "legacy_process_group")
+        self.assertNotIn("private fixture", str(got))
+
+    async def test_containment_unconfirmed_or_malformed_is_not_capability(self):
+        base = {"state": "completed", "exit_code": 0, "output_state": "available",
+                "stdout_truncated": False, "execution_evidence": {"execution_state": "COMPLETED"},
+                "stdout": "MAD4B_CONTAINMENT_V1 1 1 0 1 1 1"}
+        for changes in ({"stdout": "unexpected banner"}, {"stdout_truncated": True},
+                        {"execution_evidence": {"execution_state": "UNKNOWN"}}, {"exit_code": 255}):
+            result = await rr.observe_root_containment(AsyncMock(return_value={**base, **changes}))
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            self.assertNotIn("candidate_backends", result)
+
+    def test_fixed_containment_command_runs_without_mutation(self):
+        import subprocess
+        result = subprocess.run(["bash", "-c", rr._CONTAINMENT_COMMAND],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observed = rr.parse_containment_observation(result.stdout)
+        self.assertEqual(set(observed), set(rr._CONTAINMENT_FIELDS))
+        self.assertTrue(all(type(v) is bool for v in observed.values()))
+
+    async def test_systemd_proof_requires_real_receipt_and_matching_nonce(self):
+        rid = "a"*32
+        base = {"state": "completed", "exit_code": 0, "request_id": rid,
+                "output_state": "available", "stdout_truncated": False,
+                "execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE"},
+                "stdout": "MAD4B_SYSTEMD_READY_V1 " + rid + "\n"}
+        execute = AsyncMock(return_value=base)
+        result = await rr.prove_root_systemd_readiness(execute, "fixture", rid)
+        execute.assert_awaited_once_with(rr.systemd_readiness_command(rid), "fixture", 25, rid)
+        self.assertEqual(result["state"], "PROBE_VERIFIED")
+        self.assertTrue(result["unit_membership_verified"])
+        self.assertFalse(result["backend_activated"])
+        self.assertFalse(result["remote_process_tree_verified"])
+        for changes in ({"stdout": "MAD4B_SYSTEMD_READY_V1 " + "b"*32 + "\n"},
+                        {"request_id": "b"*32}, {"stdout_truncated": True},
+                        {"execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "MISSING"}},
+                        {"exit_code": 255}):
+            result = await rr.prove_root_systemd_readiness(AsyncMock(return_value={**base, **changes}), "fixture", rid)
+            self.assertEqual(result["state"], "UNCONFIRMED")
+            self.assertFalse(result["unit_membership_verified"])
+
+    async def test_systemd_proof_invalid_id_never_dispatches(self):
+        execute = AsyncMock()
+        for rid in ("", "../unit", "a"*31, "A"*32):
+            result = await rr.prove_root_systemd_readiness(execute, "fixture", rid)
+            self.assertEqual(result["error"], "invalid_request_id")
+            self.assertFalse(result["probe_submission_attempted"])
+        execute.assert_not_awaited()
+
+    def test_systemd_proof_command_is_bounded_and_fixed(self):
+        import shlex
+        import subprocess
+        rid = "a"*32
+        command = rr.systemd_readiness_command(rid)
+        argv = shlex.split(command)
+        self.assertEqual(argv[0], "systemd-run")
+        self.assertIn("--unit=mad4b-probe-" + rid + ".service", argv)
+        self.assertIn("--property=RuntimeMaxSec=10s", argv)
+        self.assertIn("--property=KillMode=control-group", argv)
+        self.assertIn("--collect", argv)
+        self.assertEqual(command, rr.systemd_readiness_command(rid))
+        self.assertNotEqual(command, rr.systemd_readiness_command("b"*32))
+        # Test the actual inner membership predicate using synthetic input.
+        inner = argv[-1]
+        result = subprocess.run(["sh", "-n", "-c", inner], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for membership, expected_code in (("0::/system.slice/mad4b-probe-" + rid + ".service", 0),
+                                          ("0::/system.slice/unrelated.service", 1)):
+            import tempfile
+            from pathlib import Path
+            with tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / "membership"
+                fixture.write_text(membership + "\n")
+                local = inner.replace("/proc/self/cgroup", shlex.quote(str(fixture)))
+                result = subprocess.run(["sh", "-c", local], capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected_code)
+                if expected_code == 0:
+                    self.assertEqual(result.stdout, "MAD4B_SYSTEMD_READY_V1 " + rid + "\n")

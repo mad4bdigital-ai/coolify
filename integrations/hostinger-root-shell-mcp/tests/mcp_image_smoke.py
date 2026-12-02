@@ -33,8 +33,73 @@ async def smoke():
                 tools = {tool.name: tool for tool in listed.tools}
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_readback_operation_catalog",
-                            "get_shell_job", "start_shell_batch"}
+                            "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
+                            "get_adaptive_workflow", "get_adaptive_workflow_telemetry", "maintain_adaptive_workflow_retention", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
+                            "extend_adaptive_workflow",
+                            "recheck_adaptive_workflow_verifier", "reconcile_adaptive_workflow_claim", "get_root_containment_capabilities",
+                            "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output", "cleanup_shell_remote_output"}
                 assert required <= tools.keys(), required - tools.keys()
+                invalid_extension = response(await session.call_tool("extend_adaptive_workflow",
+                    {"plan_id": "invalid", "extension_id": "invalid", "expected_revision": 0, "tasks": []}))
+                assert "error" in invalid_extension
+                invalid_claim = response(await session.call_tool("reconcile_adaptive_workflow_claim",
+                    {"plan_id": "invalid", "task_id": "fixture", "expected_revision": 0, "expected_batch_id": "0"*32}))
+                assert "error" in invalid_claim
+                telemetry = response(await session.call_tool("get_adaptive_workflow_telemetry", {}))
+                assert telemetry["contract"] == "registry.workflow-telemetry.v1"
+                assert telemetry["execution_dispatched"] is False
+                assert telemetry["remote_readback_performed"] is False
+                retention = response(await session.call_tool("maintain_adaptive_workflow_retention", {}))
+                assert retention["contract"] == "registry.workflow-retention.v1"
+                assert retention["apply"] is False and retention["counts"]["removed"] == 0
+                assert retention["execution_dispatched"] is False
+                cleanup = response(await session.call_tool("cleanup_shell_remote_output", {"job_id": "invalid"}))
+                assert cleanup["error"] == "remote_cleanup_unavailable"
+                output = response(await session.call_tool("read_shell_remote_output",
+                    {"job_id": "invalid"}))
+                assert output["error"] == "remote_output_unavailable"
+                missing_receipt = response(await session.call_tool("get_shell_remote_receipt",
+                    {"job_id": "invalid"}))
+                assert missing_receipt["error"] == "remote_receipt_unavailable"
+                missing_remote_job = response(await session.call_tool("observe_shell_remote_state",
+                    {"job_id": "invalid"}))
+                assert missing_remote_job["error"] == "remote_job_observation_unavailable"
+                containment = response(await session.call_tool("get_root_containment_capabilities",
+                    {"key_name": "unmounted-fixture"}))
+                assert containment["state"] == "UNAVAILABLE" and containment["containment_verified"] is False
+                proof = response(await session.call_tool("prove_root_systemd_readiness",
+                    {"key_name": "unmounted-fixture", "request_id": "invalid"}))
+                assert proof["error"] == "invalid_request_id" and not proof["probe_submission_attempted"]
+                remote_capacity = response(await session.call_tool("get_remote_resource_capacity", {"target_id": "fixture", "scope_id": "unknown"}))
+                assert remote_capacity["state"] == "UNAVAILABLE" and remote_capacity["quota_verified"] is False
+                adapters = response(await session.call_tool("get_adaptive_workflow_operation_catalog", {}))
+                assert adapters["native_adapters"][0]["operation"] == "artifact_delivery"
+                assert all(adapter["workflow_dispatch_supported"] for adapter in adapters["native_adapters"] if adapter["provider"] == "registry")
+                external = next(adapter for adapter in adapters["native_adapters"] if adapter["operation"] == "coolify_deployment_readback")
+                assert external["workflow_dispatch_supported"] is False
+                discovery = response(await session.call_tool("get_coolify_provider_capabilities", {}))
+                assert discovery["state"] == "UNAVAILABLE" and discovery["capabilities"] == []
+                assert "registered_readback" in adapters["acceptance"]
+                semantic = response(await session.call_tool("discover_cross_site_semantic_identities", {
+                    "source_target_id": "source", "source_scope_id": "source:site", "source_table": "src_items",
+                    "target_id": "fixture", "scope_id": "fixture:site", "target_table": "dst_items",
+                    "identity_fields": {}}))
+                assert semantic["error"] == "invalid_semantic_identity_fields"
+                assert semantic["remote_mutation_performed"] is False
+                cross = response(await session.call_tool("discover_cross_site_row_reconciliation", {
+                    "source_target_id": "source", "source_scope_id": "source:site", "source_table": "src_items",
+                    "target_id": "fixture", "scope_id": "fixture:site", "target_table": "dst_items",
+                    "identity_contract": "local_ids"}))
+                assert cross["error"] == "cross_site_identity_contract_required"
+                assert cross["remote_mutation_performed"] is False
+                gaps = response(await session.call_tool("discover_row_reconciliation_workflow", {"target_id": "fixture", "scope_id": "fixture:site", "desired_rows": []}))
+                assert gaps["error"] == "empty_or_invalid_desired_rows" and gaps["remote_mutation_performed"] is False
+                assert adapters["native_adapters"][0]["effect_model"] == "registered"
+                preview = response(await session.call_tool("preview_adaptive_workflow_dependencies", {"tasks": [
+                    {"id": "reader", "kind": "readback", "args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "file_sha256", "filename": "a.zip"}},
+                    {"id": "delivery", "kind": "native", "args": {"operation": "artifact_delivery", "target_id": "fixture", "scope_id": "fixture:site", "artifact_sha256": "1" * 64, "chunk_count": 1, "filename": "a.zip"}}]}))
+                assert preview["dependencies"]["reader"] == ["delivery"] and preview["execution_performed"] is False
+                assert {"artifact_delivery", "row_reconciliation", "database_import", "sql_execute", "template_cas"} <= {adapter["operation"] for adapter in adapters["native_adapters"]}
                 catalog = response(await session.call_tool("get_readback_operation_catalog", {}))
                 operations = {item["operation"] for item in catalog["operations"]}
                 assert {"query_inventory", "listing_inventory", "filter_inventory",
@@ -74,6 +139,18 @@ async def smoke():
                 shell_cancel = response(await session.call_tool("cancel_job_batch", {"batch_id": shell_id}))
                 assert shell_cancel["cancellation_requested"] and shell_cancel["cancellation_attempt_count"] == 0
                 assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))
+                plan_id = uuid.uuid4().hex
+                tasks = [{"id": "probe", "kind": "readback", "args": {
+                    "target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version",
+                    "timeout_seconds": 0}}]
+                plan = response(await session.call_tool("create_adaptive_workflow",
+                    {"plan_id": plan_id, "tasks": tasks}))
+                assert plan["counts"] == {"pending": 1}, plan
+                observed = response(await session.call_tool("get_adaptive_workflow", {"plan_id": plan_id}))
+                assert observed["revision"] == 0
+                advanced = response(await session.call_tool("advance_adaptive_workflow", {"plan_id": plan_id}))
+                assert advanced["nodes"]["probe"]["state"] == "rejected", advanced
+                print("adaptive_workflow_mcp: persisted=true existing_admission_reused=true remote_calls=0")
                 print(f"mcp_image_smoke: registered_tools={len(tools)} native_operations={len(operations)} rejected=4 remote_calls=0")
 
 
@@ -264,6 +341,10 @@ server.server.run(transport="streamable-http")
                             assert time.monotonic() < deadline, batch
                             await asyncio.sleep(.2)
                         job_id = batch["items"][0]["job_id"]
+                        recovered = response(await session.call_tool("get_shell_request",
+                            {"request_id": request_id, "include_output": True}))
+                        assert recovered["job_id"] == job_id and recovered["state"] == "completed", recovered
+                        assert recovered["stdout"] == "disconnect_result\n", recovered
                         replay = response(await session.call_tool("exec_root_shell", arguments))
                         assert replay["job_id"] == job_id and replay["stdout"] == "disconnect_result\n"
                         conflict = response(await session.call_tool("exec_root_shell",
@@ -285,10 +366,160 @@ server.server.run(transport="streamable-http")
                 await asyncio.to_thread(process.wait)
 
 
+async def autonomous_workflow_smoke():
+    """Use the real service loop and MCP tools with no remote credentials."""
+    import time
+    with tempfile.TemporaryDirectory() as directory:
+        env = {**os.environ, "SHELL_SSH_HOST": "example.invalid",
+               "SHELL_JOB_DIRECTORY": str(Path(directory) / "jobs"),
+               "INFRA_REGISTRY_FILE": "/app/infrastructure-registry.json",
+               "REGISTRY_WORKFLOW_POLL_SECONDS": "0.1"}
+        params = StdioServerParameters(command="python",
+            args=["-c", "import asyncio; from server import run_registry_service; asyncio.run(run_registry_service('stdio'))"],
+            env=env, cwd="/app")
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                plan_id = uuid.uuid4().hex
+                tasks = [{"id": "probe", "kind": "readback", "args": {
+                    "target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version",
+                    "timeout_seconds": 0}}]
+                created = response(await session.call_tool("create_adaptive_workflow",
+                    {"plan_id": plan_id, "tasks": tasks}))
+                assert created["autorun"]["enabled"] is False
+                await asyncio.sleep(.3)
+                pending = response(await session.call_tool("get_adaptive_workflow", {"plan_id": plan_id}))
+                assert pending["counts"] == {"pending": 1}
+                enabled = response(await session.call_tool("set_adaptive_workflow_autorun",
+                    {"plan_id": plan_id, "enabled": True}))
+                assert enabled["autorun"]["enabled"]
+                deadline = time.monotonic() + 5
+                while True:
+                    result = response(await session.call_tool("get_adaptive_workflow", {"plan_id": plan_id}))
+                    if result["autorun"]["state"] == "attention_required":
+                        break
+                    assert time.monotonic() < deadline, result
+                    await asyncio.sleep(.1)
+                assert result["nodes"]["probe"]["state"] == "rejected"
+                assert len(result["nodes"]["probe"]["attempts"]) == 1
+                assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))
+                print("adaptive_autorun_mcp: explicit_opt_in=true autonomous_dispatch=true attention_stop=true remote_calls=0")
+
+
+async def active_job_service_restart():
+    """Restart the MCP process, not the container; preserve the durable worker."""
+    import socket
+    import subprocess
+    import sys
+    import time
+    from mcp.client.streamable_http import streamablehttp_client
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {**os.environ, "SHELL_SSH_HOST": "example.invalid",
+               "SHELL_JOB_DIRECTORY": str(root / "jobs"),
+               "INFRA_REGISTRY_FILE": "/app/infrastructure-registry.json",
+               "SHELL_REMOTE_RETENTION_INTERVAL_SECONDS": "0"}
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        entry = """
+import asyncio, sys
+from pathlib import Path
+import server
+from shell_jobs import recover_active_jobs
+def fixture(command, key_path):
+    import shlex
+    code = "from pathlib import Path; import time,sys; p=Path(sys.argv[1]); f=p.open('a'); f.write('started'+chr(10)); f.close(); time.sleep(4); print('restart_result')"
+    # Keep the actual wrapper contract: the final argument is a shell command.
+    return ["/bin/bash", "-c", shlex.join([sys.executable, "-c", code, sys.argv[1]])]
+server._root_shell_argv = fixture
+server.available_keys = lambda: {"fixture": Path("/fixture/key")}
+server.server.settings.host = "127.0.0.1"
+server.server.settings.port = int(sys.argv[2])
+report = recover_active_jobs()
+Path(sys.argv[3]).write_text(str(report["preserved_active"]))
+asyncio.run(server.run_registry_service())
+"""
+        url = f"http://127.0.0.1:{port}/mcp"
+        marker = root / "starts"
+        recovery = root / "recovery"
+        processes = []
+
+        async def launch():
+            process = subprocess.Popen([sys.executable, "-c", entry, str(marker), str(port), str(recovery)],
+                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            processes.append(process)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.close()
+                    await writer.wait_closed()
+                    return process
+                except OSError:
+                    assert process.poll() is None and time.monotonic() < deadline
+                    await asyncio.sleep(.05)
+
+        async def stop(process):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    await asyncio.to_thread(process.wait, timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    await asyncio.to_thread(process.wait)
+
+        try:
+            first = await launch()
+            batch_id = uuid.uuid4().hex
+            request = {"batch_id": batch_id, "default_key_name": "fixture",
+                       "default_timeout_seconds": 15, "jobs": [{"command": "printf restart"}]}
+            async with streamablehttp_client(url) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    initial = response(await session.call_tool("start_shell_batch", request))
+                    assert initial["submission_counts"]["submitted"] == 1, initial
+                    job_id = initial["items"][0]["job_id"]
+                    deadline = time.monotonic() + 3
+                    while not marker.exists():
+                        status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
+                        assert status["state"] in ("queued", "running"), status
+                        assert time.monotonic() < deadline, status
+                        await asyncio.sleep(.05)
+                    status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
+                    assert status["state"] == "running", status
+            await stop(first)
+            await launch()
+            assert recovery.read_text() == "1", recovery.read_text()
+            async with streamablehttp_client(url) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    replay = response(await session.call_tool("start_shell_batch", request))
+                    assert replay["items"][0]["job_id"] == job_id, replay
+                    deadline = time.monotonic() + 12
+                    while True:
+                        status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
+                        if status["state"] == "completed":
+                            break
+                        assert time.monotonic() < deadline, status
+                        await asyncio.sleep(.1)
+                    assert status["stdout"] == "restart_result\n", status
+                    assert marker.read_text() == "started\n", marker.read_text()
+                    assert status["local_drain"]["local_streams_drained"] is True
+                    assert len(list((root / "jobs").glob("[0-9a-f]" * 32))) == 1
+            print("active_job_service_restart: preserved_active=1 original_job_id=true execution_count=1 complete_drain=true remote_calls=0")
+        finally:
+            for process in reversed(processes):
+                await stop(process)
+
+
 async def main():
     await smoke()
+    await autonomous_workflow_smoke()
     await root_shell_lifecycle()
     await streamable_http_header_deadline()
+    await active_job_service_restart()
 
 
 if __name__ == "__main__":

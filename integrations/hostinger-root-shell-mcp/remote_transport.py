@@ -18,8 +18,11 @@ import time
 import math
 import uuid
 
+from wordpress_scripts import script_body as _wordpress_script
 from providers import registered_target
-from ssh_binding import BINDING_DIRECTORY, summarize_ssh_binding
+from chunk_transport import (resume_transfer_command as _resume_transfer_command,
+                             hash_prefix as _hash_prefix, resume_verified_stream)
+from ssh_binding import (REMOTE_SECONDS, summarize_ssh_binding, ssh_args, call, ssh, ssh_write_input)
 
 # Scope roots MUST correspond to independently enrolled WordPress site profiles.
 SCOPES = {
@@ -52,7 +55,6 @@ PRODUCTION_READ_SCOPES = {
 FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 MAX_BYTES = 5 * 1024 * 1024
-REMOTE_SECONDS = 25
 BACKUP_SECONDS = 300
 BACKUP_MAX_BYTES = 4 * 1024**3
 BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/migration-backups"))
@@ -100,60 +102,50 @@ def scope_for(target_id, scope_id, *, readback=False, managed=False):
     return target, scope
 
 
-def ssh_args(target):
-    directory = BINDING_DIRECTORY / target["id"]
-    pin = directory / "known_hosts_verified"
-    if pin.is_symlink() or not pin.is_file() or (pin.stat().st_mode & 0o077):
-        raise ValueError("host_key_pin_invalid")
-    host_key_id = f'[{target["host"]}]:{target["port"] or 22}'
-    lines = pin.read_text(encoding="ascii").splitlines()
-    if not any(host_key_id in line.split()[0].split(",") for line in lines if line.strip() and not line.startswith("#")):
-        raise ValueError("host_key_pin_mismatch")
-    opts = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
-            "-o", "HostKeyAlgorithms=ssh-ed25519",
-            "-o", "UserKnownHostsFile=" + str(pin),
-            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
-            "-i", str(directory / "id_ed25519")]
-    destination = target["username"] + "@" + target["host"]
-    return opts, destination
-
-
-async def call(argv, *, max_output=8192, timeout_seconds=None):
-    proc = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS if timeout_seconds is None else timeout_seconds)
-    except asyncio.TimeoutError:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
-        raise ValueError("remote_timeout")
-    except asyncio.CancelledError:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
-        raise
-    if proc.returncode != 0:
-        raise ValueError("remote_execution_failed")
-    if len(out) > max_output:
-        raise ValueError("remote_output_limit_exceeded")
-    return out.decode("utf-8", "replace").strip()
-
-
-async def ssh(target, cmd, *, max_output=8192, timeout_seconds=None):
-    opts, destination = ssh_args(target)
-    options = {"max_output": max_output}
-    if timeout_seconds is not None:
-        options["timeout_seconds"] = timeout_seconds
-    return await call(["ssh", "-F", "/dev/null", "-T", "-p",
-                       str(target["port"] or 22), *opts, destination, cmd], **options)
-
-
 def upload_dir(scope):
     return scope["root"] + "/wp-content/uploads/mad4b-central-transport"
+
+
+def _scope_identity_spec(scope):
+    root = scope["root"]
+    origin = scope.get("staging_origin") or scope.get("origin")
+    environment = scope.get("environment") or ("staging" if "staging_origin" in scope else "production")
+    if not origin:
+        raise ValueError("site_identity_not_enrolled")
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    return root, origin, environment, wp
+
+
+def scope_identity_guard(scope):
+    """Internal fixed shell guard for coalesced read-only probes.
+
+    The same enrolled root, origin and environment predicates as assert_scope
+    must pass before the following observation runs. No caller command or path.
+    """
+    root, origin, environment, wp = _scope_identity_spec(scope)
+    return (
+        'set -eu; set -o pipefail; '
+        'test -d ' + shlex.quote(root + "/wp-content/uploads") + ' || exit 31; '
+        'actual=$(realpath -e -- ' + shlex.quote(root + "/wp-content/uploads") + '); '
+        '[[ "$actual" = ' + shlex.quote(root + "/wp-content/uploads") + ' ]] || exit 31; '
+        'home=$(' + wp + ' option get home); '
+        'while [[ "$home" = */ ]]; do home="\u0024{home%/}"; done; '
+        '[[ "$home" = ' + shlex.quote(origin) + ' ]] || exit 31; '
+        'environment=$(' + wp + ' eval ' + shlex.quote("echo wp_get_environment_type();") + '); '
+        '[[ "$environment" = ' + shlex.quote(environment) + ' ]] || exit 31; '
+    )
+
+
+def _resolve_site_resource_scope(target_id, scope_id):
+    target, scope = scope_for(target_id, scope_id, readback=True)
+    return target, scope["root"], scope_identity_guard(scope)
+
+
+async def observe_site_resources(target_id, scope_id):
+    """WordPress adapter for the generic Linux resource observer."""
+    from remote_resources import observe
+    return await observe(target_id, scope_id, resolve=_resolve_site_resource_scope,
+                         namespace="wordpress_site")
 
 
 async def assert_scope(target, scope, *, deadline=None, stop_check=None):
@@ -165,15 +157,11 @@ async def assert_scope(target, scope, *, deadline=None, stop_check=None):
             options["timeout_seconds"] = remaining_readback_budget(deadline)
         return await ssh(target, command, **options)
 
-    root = scope["root"]
-    actual = await check("realpath " + shlex.quote(root + "/wp-content/uploads"))
+    root, expected_origin, expected_environment, wp = _scope_identity_spec(scope)
+    uploads = shlex.quote(root + "/wp-content/uploads")
+    actual = await check("test -d " + uploads + " && realpath -e -- " + uploads)
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
-    expected_origin = scope.get("staging_origin") or scope.get("origin")
-    expected_environment = scope.get("environment") or ("staging" if "staging_origin" in scope else "production")
-    if not expected_origin:
-        raise ValueError("site_identity_not_enrolled")
-    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
     origin = await check(wp + " option get home")
     environment = await check(wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
     if origin.rstrip("/") != expected_origin or environment != expected_environment:
@@ -410,6 +398,39 @@ def _wpcli_readback_command(wp, operation, post_id):
     return spec["handler"](wp, post_id)
 
 
+def readback_semantic_identity(args):
+    """Local, enrolled request identity for in-flight deferral, never result reuse.
+
+    Includes binding generation and the exact scope configuration. No private
+    key material is read. This is not a remote revision or a new authorization.
+    """
+    import json
+    import hashlib
+    import stat
+    import ssh_binding
+    spec = readback_operation_spec(args["operation"])
+    family = spec["family"]
+    if family not in ("simple", "wpcli", "inventory"):
+        return None
+    target, scope = scope_for(args["target_id"], args["scope_id"],
+                              managed=family in ("wpcli", "inventory"),
+                              readback=family == "simple")
+    opts, destination = ssh_args(target)
+    directory = ssh_binding.BINDING_DIRECTORY / target["id"]
+    generations = []
+    for path in (directory / "id_ed25519", directory / "known_hosts_verified"):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or stat.S_IMODE(info.st_mode) & 0o077:
+            return None
+        generations.append([str(path), info.st_dev, info.st_ino, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns])
+    material = {"contract": "registry.inflight-readback.v1", "args": args,
+                "scope": scope, "target": target["id"], "endpoint": destination,
+                "port": target["port"] or 22, "options": opts, "binding_generation": generations,
+                "pin_sha256": hashlib.sha256((directory / "known_hosts_verified").read_bytes()).hexdigest()}
+    return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 async def prepare_durable_readback(target_id, scope_id, operation, filename="", post_id=0):
     """Prepare a fixed readback using its original scope and host-key checks."""
     if operation not in DURABLE_READBACK_OPERATIONS:
@@ -562,122 +583,11 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
 
 # Only the fixed Elementor postmeta operation is implemented. No caller SQL,
 # PHP, shell, target path, table name, or database name is accepted.
-TEMPLATE_READ_PHP = r"""
-global $wpdb;
-$id = (int) getenv('MAD4B_TEMPLATE_ID');
-if ($id < 1 || get_post_type($id) !== 'elementor_library') { echo 'NOT_TEMPLATE'; return; }
-$rows = $wpdb->get_col($wpdb->prepare("SELECT SHA2(meta_value,256) FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_elementor_data' LIMIT 2",$id));
-echo count($rows) === 1 ? $rows[0] : 'META_NOT_UNIQUE';
-"""
-TEMPLATE_WRITE_PHP = r"""
-global $wpdb;
-$p = json_decode(file_get_contents('php://stdin'), true);
-if (!is_array($p) || !isset($p['post_id'],$p['old'],$p['new'],$p['value'],$p['db'],$p['origin'])) { echo 'INVALID_INPUT'; return; }
-$id = (int)$p['post_id'];
-if (wp_get_environment_type() !== $p['environment'] || rtrim((string)get_option('home'),'/') !== $p['origin']
- || !hash_equals($p['db'],hash('sha256',(string)$wpdb->get_var('SELECT DATABASE()')))
- || get_post_type($id) !== 'elementor_library') { echo 'IDENTITY_MISMATCH'; return; }
-if (!is_string($p['value']) || !hash_equals($p['new'],hash('sha256',$p['value']))) { echo 'PAYLOAD_MISMATCH'; return; }
-$rows = $wpdb->get_results($wpdb->prepare("SELECT meta_id,SHA2(meta_value,256) AS digest FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_elementor_data' LIMIT 2",$id),ARRAY_A);
-if (count($rows) !== 1) { echo 'META_NOT_UNIQUE'; return; }
-if (hash_equals($p['new'],$rows[0]['digest'])) { echo 'ALREADY_APPLIED'; return; }
-if (!hash_equals($p['old'],$rows[0]['digest'])) { echo 'PRECONDITION_FAILED'; return; }
-$n = $wpdb->query($wpdb->prepare("UPDATE {$wpdb->postmeta} SET meta_value=%s WHERE meta_id=%d AND post_id=%d AND meta_key='_elementor_data' AND SHA2(meta_value,256)=%s",$p['value'],(int)$rows[0]['meta_id'],$id,$p['old']));
-if ($n !== 1) { echo 'CAS_NOT_APPLIED'; return; }
-wp_cache_delete($id,'post_meta');
-$rows = $wpdb->get_col($wpdb->prepare("SELECT SHA2(meta_value,256) FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_elementor_data' LIMIT 2",$id));
-echo count($rows) === 1 && hash_equals($p['new'],$rows[0]) ? 'APPLIED_VERIFIED' : 'READBACK_UNCERTAIN';
-"""
+TEMPLATE_READ_PHP = _wordpress_script("template_read.php")
+TEMPLATE_WRITE_PHP = _wordpress_script("template_write.php")
 
 
-CONTENT_INVENTORY_PHP = r"""
-global $wpdb;
-$kind = getenv('MAD4B_INVENTORY_KIND');
-$cursor = (int) getenv('MAD4B_INVENTORY_CURSOR');
-$types = array(
-    'queries' => array('table' => $wpdb->prefix . 'jet_post_types', 'status' => 'query'),
-    'listings' => array('post_type' => 'jet-engine'),
-    'filters' => array('post_type' => 'jet-smart-filters'),
-    'elementor' => array('post_type' => 'elementor_library'),
-);
-if (!isset($types[$kind]) || $cursor < 0) { echo 'INVALID_REQUEST'; return; }
-$items = array();
-// Derive the batch size from live inventory cardinality. Aim for roughly
-// twelve pages, with a conservative ceiling for DB and metadata reads.
-if ($kind === 'queries') {
-    $inventory_total = (int) $wpdb->get_var($wpdb->prepare(
-        "SELECT COUNT(*) FROM `{$wpdb->prefix}jet_post_types` WHERE status=%s", 'query'
-    ));
-} else {
-    $inventory_total = (int) $wpdb->get_var($wpdb->prepare(
-        "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type=%s", $types[$kind]['post_type']
-    ));
-}
-$page_size = max(100, (int) ceil($inventory_total / 3));
-$fetch_size = $page_size + 1;
-if ($kind === 'queries') {
-    $table = $types[$kind]['table'];
-    if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) { echo 'INVALID_TABLE'; return; }
-    $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT id, labels, args FROM `{$table}` WHERE status=%s AND id>%d ORDER BY id LIMIT %d",
-        'query', $cursor, $fetch_size
-    ), ARRAY_A);
-    if (!is_array($rows)) { echo 'QUERY_READ_FAILED'; return; }
-    $more = count($rows) > $page_size;
-    $rows = array_slice($rows, 0, $page_size);
-    foreach ($rows as $row) {
-        $args = maybe_unserialize($row['args']);
-        $labels = maybe_unserialize($row['labels']);
-        $items[] = array(
-            'id' => (int) $row['id'],
-            'name' => is_array($labels) ? (string) ($labels['name'] ?? '') : '',
-            'query_type' => is_array($args) ? (string) ($args['query_type'] ?? '') : '',
-            'query_id' => is_array($args) ? (string) ($args['query_id'] ?? '') : '',
-            'args_sha256' => hash('sha256', (string) $row['args']),
-            'arg_keys' => is_array($args) ? array_keys($args) : array(),
-        );
-    }
-} else {
-    $post_type = $types[$kind]['post_type'];
-    $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT ID, post_title, post_status, post_name FROM {$wpdb->posts} WHERE post_type=%s AND ID>%d ORDER BY ID LIMIT %d",
-        $post_type, $cursor, $fetch_size
-    ), ARRAY_A);
-    if (!is_array($rows)) { echo 'POST_READ_FAILED'; return; }
-    $more = count($rows) > $page_size;
-    $rows = array_slice($rows, 0, $page_size);
-    foreach ($rows as $row) {
-        $id = (int) $row['ID'];
-        $meta = $wpdb->get_results($wpdb->prepare(
-            "SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id=%d AND (meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s) ORDER BY meta_id",
-            $id, '\\_elementor\\_%', '\\_jet\\_%', '\\_smart\\_%'
-        ), ARRAY_A);
-        $digests = array();
-        foreach ($meta as $m) {
-            $digests[$m['meta_key']] = hash('sha256', (string) $m['meta_value']);
-        }
-        $items[] = array(
-            'id' => $id, 'name' => $row['post_title'], 'slug' => $row['post_name'],
-            'status' => $row['post_status'], 'meta_sha256' => $digests,
-        );
-    }
-}
-// Transport the complete page in bounded fragments; never discard a large row.
-$payload = wp_json_encode(array(
-    'kind' => $kind, 'inventory_total' => $inventory_total, 'items' => $items,
-    'next_cursor' => $more && $rows ? (int) ($kind === 'queries' ? end($rows)['id'] : end($rows)['ID']) : null,
-), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-if (!is_string($payload)) { echo 'ENCODE_FAILED'; return; }
-$offset = (int) getenv('MAD4B_INVENTORY_OFFSET');
-$length = strlen($payload);
-if ($offset < 0 || $offset >= max(1, $length)) { echo 'INVALID_OFFSET'; return; }
-$fragment = substr($payload, $offset, 49152);
-echo wp_json_encode(array(
-    'offset' => $offset, 'total' => $length, 'sha256' => hash('sha256', $payload),
-    'data' => base64_encode($fragment),
-), JSON_UNESCAPED_UNICODE);
-
-"""
+CONTENT_INVENTORY_PHP = _wordpress_script("content_inventory.php")
 
 
 def validate_inventory_operation(operation, post_id):
@@ -815,23 +725,6 @@ async def database_identity(target, scope, root):
     return wp, actual_hash
 
 
-async def ssh_write_input(target, cmd, payload, max_output=128):
-    opts, destination = ssh_args(target)
-    proc = await asyncio.create_subprocess_exec(
-        "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22), *opts,
-        destination, cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(input=payload), timeout=REMOTE_SECONDS)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.communicate()
-        return "OUTCOME_UNKNOWN"
-    if proc.returncode != 0 or len(out) > max_output:
-        return "OUTCOME_UNKNOWN"
-    return out.decode("ascii", "replace").strip()
-
-
 async def remote_database_write(target_id: str, scope_id: str, post_id: int,
                                 expected_sha256: str, replacement_sha256: str,
                                 value_base64: str) -> dict:
@@ -899,208 +792,7 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
                 "mutation_performed": None if dispatched else False}
 
 
-ROW_RECONCILE_PHP = r"""
-global $wpdb;
-$p = json_decode(file_get_contents('php://stdin'), true);
-mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
-$c = $wpdb->dbh;
-function row_identifier($name) {
-    if (!is_string($name) || !preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $name)) {
-        throw new RuntimeException('INVALID_IDENTIFIER');
-    }
-    return chr(96).$name.chr(96);
-}
-function row_query($c, $sql, $args) {
-    $stmt = $c->prepare($sql);
-    if ($args) {
-        $stmt->bind_param(str_repeat('s', count($args)), ...$args);
-    }
-    $stmt->execute();
-    return $stmt;
-}
-function row_digest($row) {
-    if ($row === null) return 'absent';
-    ksort($row, SORT_STRING);
-    return hash('sha256', serialize(array_map(static function ($v) {
-        return $v === null ? null : (string)$v;
-    }, $row)));
-}
-try {
-    if (wp_get_environment_type() !== $p['environment']
-        || rtrim((string)get_option('home'), '/') !== $p['origin']
-        || hash('sha256', $c->query('SELECT DATABASE()')->fetch_row()[0]) !== $p['db']) {
-        echo 'IDENTITY_MISMATCH'; return;
-    }
-    if ($p['operation'] === 'tables') {
-        $names = row_query($c, "SELECT TABLE_NAME FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'
-            AND BINARY TABLE_NAME > BINARY ? ORDER BY BINARY TABLE_NAME LIMIT 101",
-            [$p['after']])->get_result()->fetch_all(MYSQLI_NUM);
-        $page = array_slice(array_column($names, 0), 0, 100);
-        $tables = [];
-        foreach ($page as $name) {
-            if (in_array(strtolower($name), $p['excluded_tables'] ?? [], true)) continue;
-            if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $name)) continue;
-            $index = row_query($c, "SELECT COLUMN_NAME FROM information_schema.STATISTICS
-                WHERE TABLE_SCHEMA=DATABASE() AND BINARY TABLE_NAME=BINARY ? AND INDEX_NAME='PRIMARY'
-                ORDER BY SEQ_IN_INDEX", [$name])->get_result()->fetch_all(MYSQLI_NUM);
-            $keys = array_column($index, 0);
-            if ($keys && count(array_filter($keys, static function ($k) {
-                return preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', $k);
-            })) === count($keys)) $tables[] = ['table'=>$name, 'primary_key'=>$keys];
-        }
-        echo json_encode(['tables'=>$tables, 'next_table'=>count($names)>100 ? end($page) : null], JSON_THROW_ON_ERROR);
-        return;
-    }
-    $table = row_identifier($p['table']);
-    $key = $p['key'];
-    $columns = array_map('row_identifier', array_keys($key));
-    $where = implode(' AND ', array_map(static function ($col) { return $col.'=?'; }, $columns));
-    $c->begin_transaction();
-    // Acquire a metadata lock before checking the engine and index definition.
-    $c->query("SELECT 1 FROM $table LIMIT 0");
-    $engine = row_query($c, 'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [$p['table']])->get_result()->fetch_row();
-    $pk = $c->query("SHOW INDEX FROM $table WHERE Key_name='PRIMARY'")->fetch_all(MYSQLI_ASSOC);
-    $names = array_column($pk, 'Column_name');
-    $conditions = [];
-    $protectedArgs = [];
-    foreach (($p['excluded'] ?? []) as $field => $blocked) {
-        $col = row_identifier($field);
-        $marks = implode(',', array_fill(0,count($blocked),'?'));
-        $conditions[] = "($col IS NOT NULL AND $col IN ($marks))";
-        $protectedArgs = array_merge($protectedArgs, $blocked);
-    }
-    $protected = implode(' OR ', $conditions);
-    if ($p['operation'] === 'insert_missing') {
-        if (($engine[0] ?? '') !== 'InnoDB' || count($key) !== 1) {
-            $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return;
-        }
-        $indexRows = $c->query("SHOW INDEX FROM $table")->fetch_all(MYSQLI_ASSOC);
-        $unique = [];
-        foreach ($indexRows as $idx) {
-            if (!(int)$idx['Non_unique']) $unique[$idx['Key_name']][] = $idx;
-        }
-        $valid = false;
-        foreach ($unique as $parts) {
-            if (count($parts) === 1 && $parts[0]['Column_name'] === array_key_first($key)
-                && $parts[0]['Sub_part'] === null) $valid = true;
-        }
-        if (!$valid) { $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return; }
-        $present = static function () use ($c, $table, $where, $key) {
-            return (bool)row_query($c, "SELECT 1 FROM $table WHERE $where", array_values($key))->get_result()->fetch_row();
-        };
-        if ($present()) { $c->rollback(); echo 'ALREADY_PRESENT'; return; }
-        $fields = $key + $p['values'];
-        $cols = implode(',', array_map('row_identifier', array_keys($fields)));
-        $marks = implode(',', array_fill(0,count($fields),'?'));
-        try {
-            row_query($c, "INSERT INTO $table ($cols) VALUES ($marks)", array_values($fields));
-        } catch (mysqli_sql_exception $err) {
-            $c->rollback();
-            if ((int)$err->getCode() === 1062 && $present()) { echo 'ALREADY_PRESENT'; return; }
-            throw $err;
-        }
-        if (!$present()) throw new RuntimeException();
-        $c->commit(); echo 'INSERTED'; return;
-    }
-    if ($p['operation'] === 'page') {
-        if (($engine[0] ?? '') !== 'InnoDB' || !$pk) { $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return; }
-        usort($pk, static function ($a,$b) { return (int)$a['Seq_in_index'] <=> (int)$b['Seq_in_index']; });
-        $names = array_column($pk, 'Column_name');
-        $args = [];
-        $cols = implode(',', array_map('row_identifier', $names));
-        $filter = '';
-        if ($key) {
-            if (count($key) !== count($names) || array_diff($names, array_keys($key))) {
-                $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return;
-            }
-            foreach ($names as $name) $args[] = $key[$name];
-            $marks = implode(',', array_fill(0, count($names), '?'));
-            $filter = " WHERE ($cols) > ($marks)";
-        }
-        if ($protected !== '') {
-            $filter .= ($filter === '' ? ' WHERE ' : ' AND ')."NOT ($protected)";
-            $args = array_merge($args, $protectedArgs);
-        }
-        $limit = (int)$p['limit'];
-        $rows = row_query($c, "SELECT * FROM $table$filter ORDER BY $cols LIMIT ".($limit+1), $args)->get_result();
-        $page = []; $last = null; $more = false;
-        while ($row = $rows->fetch_assoc()) {
-            if (count($page) === $limit) { $more = true; break; }
-            $row = array_map(static function ($v) { return $v === null ? null : (string)$v; }, $row);
-            $cursor = array_intersect_key($row, array_flip($names));
-            $item = ['key'=>$cursor, 'digest'=>row_digest($row)];
-            if ($p['include_values']) $item['values'] = array_diff_key($row, $cursor);
-            $page[] = $item;
-            if (strlen(json_encode($page, JSON_THROW_ON_ERROR)) > 900000) {
-                array_pop($page);
-                if (!$page) { $c->rollback(); echo 'ROW_TOO_LARGE'; return; }
-                $more = true; break;
-            }
-            $last = $cursor;
-        }
-        $c->rollback();
-        echo json_encode(['rows'=>$page, 'next_key'=>$more ? $last : null], JSON_THROW_ON_ERROR);
-        return;
-    }
-    $provided = array_keys($key);
-    sort($names, SORT_STRING);
-    sort($provided, SORT_STRING);
-    if (($engine[0] ?? '') !== 'InnoDB' || $names !== $provided) {
-        $c->rollback(); echo 'TABLE_KEY_MISMATCH'; return;
-    }
-    $read = static function () use ($c, $table, $where, $key) {
-        return row_query($c, "SELECT * FROM $table WHERE $where FOR UPDATE", array_values($key))->get_result()->fetch_assoc();
-    };
-    $isProtected = static function () use ($c, $table, $where, $key, $protected, $protectedArgs) {
-        if ($protected === '') return false;
-        return (bool)row_query($c, "SELECT 1 FROM $table WHERE $where AND ($protected) FOR UPDATE",
-            array_merge(array_values($key), $protectedArgs))->get_result()->fetch_row();
-    };
-    $row = $read();
-    if ($row !== null && $isProtected()) { $c->rollback(); echo 'ROW_EXCLUDED'; return; }
-    if ($row !== null) foreach ($key as $name => $wanted) {
-        if ((string)$row[$name] !== $wanted) { $c->rollback(); echo 'PRECONDITION_FAILED'; return; }
-    }
-    $before = row_digest($row);
-    $op = $p['operation'];
-    if ($op === 'inspect') { $c->rollback(); echo $before; return; }
-    if ($before !== $p['expected'] || (($op === 'insert') !== ($row === null))) {
-        $c->rollback(); echo 'PRECONDITION_FAILED'; return;
-    }
-    $values = $p['values'];
-    foreach (array_change_key_case($key + $values, CASE_LOWER) as $field => $value) {
-        $rules = array_change_key_case($p['excluded'] ?? [], CASE_LOWER);
-        if ($value !== null && in_array($value, $rules[$field] ?? [], true)) {
-            $c->rollback(); echo 'ROW_EXCLUDED'; return;
-        }
-    }
-    if ($op === 'delete') {
-        row_query($c, "DELETE FROM $table WHERE $where", array_values($key));
-    } elseif ($op === 'insert') {
-        $values = $key + $values;
-        $cols = implode(',', array_map('row_identifier', array_keys($values)));
-        $marks = implode(',', array_fill(0, count($values), '?'));
-        row_query($c, "INSERT INTO $table ($cols) VALUES ($marks)", array_values($values));
-    } else {
-        $set = implode(',', array_map(static function ($k) { return row_identifier($k).'=?'; }, array_keys($values)));
-        row_query($c, "UPDATE $table SET $set WHERE $where", array_merge(array_values($values), array_values($key)));
-    }
-    $after = $read();
-    if ($after !== null && $isProtected()) { $c->rollback(); echo 'ROW_EXCLUDED'; return; }
-    if (($op === 'delete') !== ($after === null)) throw new RuntimeException();
-    if ($after !== null) foreach ($values as $k => $v) {
-        if (!array_key_exists($k, $after) || ($after[$k] === null ? null : (string)$after[$k]) !== $v) throw new RuntimeException();
-    }
-    $digest = row_digest($after);
-    $c->commit();
-    echo $digest;
-} catch (Throwable $e) {
-    // Disconnect also rolls back any transaction still open.
-    try { $c->rollback(); } catch (Throwable $ignored) {}
-    echo 'OUTCOME_UNKNOWN';
-}
-"""
+ROW_RECONCILE_PHP = _wordpress_script("row_reconcile.php")
 
 
 def row_exclusions(policy, table):
@@ -1256,14 +948,28 @@ async def remote_wordpress_maintenance(target_id: str, scope_id: str,
                 "reason": str(exc)[:120]}
 
 
+async def _stream_remaining_artifact(target, command, stream, timeout):
+    opts, destination = ssh_args(target)
+    proc = await asyncio.create_subprocess_exec(
+        "ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
+        *opts, destination, command, stdin=stream,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        if proc.returncode != 0 or output != b"VERIFIED\n":
+            raise ValueError("streamed_transfer_unconfirmed")
+    except asyncio.TimeoutError:
+        raise ValueError("streamed_transfer_timeout") from None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
 async def transfer_verified_local_artifact(target_id: str, scope_id: str,
                                            local_path: str, filename: str,
                                            expected_sha256: str) -> dict:
-    """Deliver a locally assembled artifact over enrolled SSH/SCP.
-
-    Stream from disk rather than loading the complete artifact into memory.
-    The destination remains the site's isolated transport directory.
-    """
+    """Resume digest-pinned delivery over the existing enrolled SSH channel."""
     contract = "mad4b.registry-streamed-file-transfer.v1"
     dispatched = False
     try:
@@ -1275,56 +981,28 @@ async def transfer_verified_local_artifact(target_id: str, scope_id: str,
         source = Path(local_path)
         if not source.is_file() or source.is_symlink():
             raise ValueError("local_artifact_not_found")
-        digest = hashlib.sha256()
-        with source.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                digest.update(block)
-        if digest.hexdigest() != expected_sha256:
-            raise ValueError("local_artifact_checksum_mismatch")
-        await assert_scope(target, scope)
-        parent = upload_dir(scope)
-        await ssh(target, "mkdir -p " + shlex.quote(parent))
-        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
-            raise ValueError("destination_scope_mismatch")
-        destination = parent + "/" + filename
-        present = await ssh(target, "test -f " + shlex.quote(destination) + " && echo exists || echo absent")
-        if present == "exists":
-            actual = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
-            if actual != expected_sha256:
-                raise ValueError("conflicting_artifact_exists")
-            return {"contract": contract, "state": "READBACK_VERIFIED",
-                    "idempotent": True, "sha256": actual, "remote_path": destination}
-        temp_remote = destination + ".upload-" + uuid.uuid4().hex
-        opts, dest = ssh_args(target)
-        dispatched = True
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "scp", "-B", "-P", str(target["port"] or 22),
-                *opts, str(source), dest + ":" + temp_remote,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=BACKUP_SECONDS)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                raise ValueError("streamed_transfer_timeout")
-            if proc.returncode != 0:
-                raise ValueError("streamed_transfer_failed")
-            actual = (await ssh(target, "sha256sum " + shlex.quote(temp_remote))).split()[0]
-            if actual != expected_sha256:
-                raise ValueError("remote_artifact_checksum_mismatch")
-            await ssh(target, "mv " + shlex.quote(temp_remote) + " " + shlex.quote(destination))
-            final = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
-            if final != expected_sha256:
-                raise ValueError("remote_readback_mismatch")
-            return {"contract": contract, "state": "READBACK_VERIFIED",
-                    "idempotent": False, "sha256": final, "remote_path": destination}
-        finally:
-            # A failed cleanup must not conceal the original transport result.
-            try:
-                await ssh(target, "rm -f " + shlex.quote(temp_remote))
-            except (OSError, ValueError):
-                pass
+        with source.open("rb", buffering=0) as stream:
+            total = os.fstat(stream.fileno()).st_size
+            if _hash_prefix(stream, total) != expected_sha256:
+                raise ValueError("local_artifact_checksum_mismatch")
+            await assert_scope(target, scope)
+            parent = upload_dir(scope)
+            await ssh(target, "mkdir -p " + shlex.quote(parent))
+            if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+                raise ValueError("destination_scope_mismatch")
+            destination = parent + "/" + filename
+            deadline = time.monotonic() + BACKUP_SECONDS
+            dispatched = True
+            async def readback(command, *, timeout_seconds):
+                return await ssh(target, command, timeout_seconds=timeout_seconds)
+
+            async def send(command, handle, timeout):
+                await _stream_remaining_artifact(target, command, handle, timeout)
+
+            result = await resume_verified_stream(
+                stream, total, expected_sha256, destination, readback=readback, send=send,
+                remaining_budget=lambda: remaining_readback_budget(deadline))
+            return {"contract": contract, **result}
     except (OSError, ValueError, KeyError) as exc:
         return {"contract": contract, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
-                "reason": str(exc)[:120]}
+                "reason": str(exc)[:120], "automatic_retry": False}

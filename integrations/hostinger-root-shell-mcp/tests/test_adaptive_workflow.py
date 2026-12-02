@@ -1,0 +1,1038 @@
+"""Offline orchestration tests; all submission goes through synthetic existing batch receipts."""
+import hashlib
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import adaptive_workflow as w
+import shell_jobs as jobs
+
+
+CATALOG = {"core_version": {"family": "wpcli", "parameters": []}}
+READ = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"}
+DIGEST = hashlib.sha256(b"ok\n").hexdigest()
+
+
+def read(name, deps=()):
+    return {"id": name, "kind": "readback", "args": READ, "depends_on": list(deps)}
+
+
+def write(name):
+    return {"id": name, "kind": "shell", "args": {"command": "fixture", "key_name": "fixture"},
+            "verification": {"args": READ, "expected_stdout_sha256": DIGEST}}
+
+
+class WorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.p = patch.object(jobs, "ROOT", self.root)
+        self.p.start()
+        self.addCleanup(self.p.stop)
+        self.cap = patch.object(w, "_capacity", return_value=(4, {"local_concurrency_target": 4, "disk_dispatch_slots": 4}))
+        self.cap.start()
+        self.addCleanup(self.cap.stop)
+        self.records = {}
+        self.calls = []
+        self.replay = patch.object(jobs, "replay_batch", side_effect=lambda bid, identity, **kw: self.records.get(bid))
+        self.replay.start()
+        self.addCleanup(self.replay.stop)
+        self.id = "a" * 32
+
+    def create(self, tasks, retries=1, plan_id=None):
+        return w.create(plan_id or self.id, tasks, None, retries, CATALOG)
+
+    async def submit(self, bid, args):
+        self.calls.append(bid)
+        self.records[bid] = self.report(bid, "RUNNING_REPORTED", "PENDING")
+
+    def report(self, bid, state, receipt="AVAILABLE"):
+        return {"items": [{"job_id": bid, "admission": {"state": "submitted"},
+                            "execution_evidence": {"execution_state": state, "receipt_state": receipt,
+                                                   "local_streams_drained": True}}]}
+
+    def finish(self, bid, state="COMPLETED", raw=b"ok\n"):
+        self.records[bid] = self.report(bid, state)
+        path = self.root / bid
+        path.mkdir(exist_ok=True)
+        (path / "stdout.log").write_bytes(raw)
+
+    async def advance(self, plan_id=None):
+        return await w.advance(plan_id or self.id, self.submit, self.submit)
+
+    async def test_retention_preserves_checkpoint_and_active_fence(self):
+        self.create([read("a"), read("b", ("a",))])
+        await self.advance()
+        a = self.calls[0]
+        self.finish(a)
+        await self.advance()
+        b = self.calls[1]
+        directory = w._directory(self.id)
+        terminal = directory / ("dispatch-" + a + ".lock")
+        active = directory / ("dispatch-" + b + ".lock")
+        before = (directory / "checkpoint.json").read_bytes()
+        self.assertEqual(w.maintain_retention(0)["counts"]["eligible"], 1)
+        self.assertTrue(terminal.exists())
+        with w._dispatch_fence(directory, {"batch_id": a}):
+            report = w.maintain_retention(0, True)
+            self.assertEqual(report["counts"]["locked"], 1)
+            self.assertTrue(terminal.exists())
+        report = w.maintain_retention(0, True)
+        self.assertEqual(report["counts"]["removed"], 1)
+        self.assertEqual(report["counts"]["retained_unsettled"], 1)
+        self.assertFalse(terminal.exists())
+        self.assertTrue(active.exists())
+        self.assertEqual((directory / "checkpoint.json").read_bytes(), before)
+        self.assertEqual(w.maintain_retention(0, True)["counts"]["removed"], 0)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_retention_rejects_invalid_policy_and_keeps_corrupt_plan(self):
+        self.create([read("a")])
+        await self.advance()
+        directory = w._directory(self.id)
+        fence = directory / ("dispatch-" + self.calls[0] + ".lock")
+        (directory / "checkpoint.json").write_text("{")
+        self.assertEqual(w.maintain_retention(0, True)["counts"]["invalid_plans"], 1)
+        self.assertTrue(fence.exists())
+        for age, apply in ((-1, True), (True, False), (0, 1)):
+            with self.assertRaisesRegex(ValueError, "invalid_workflow_retention_policy"):
+                w.maintain_retention(age, apply)
+
+    async def test_telemetry_counts_dispatch_without_request_data(self):
+        from collections import Counter
+        import json
+        with patch.object(w, "_metrics", Counter()):
+            self.create([read("private-task-name")])
+            await self.advance()
+            await self.advance()
+            report = w.telemetry()
+            self.assertEqual(report["counts"]["advance_manual"], 2)
+            self.assertEqual(report["counts"]["dispatch_attempt"], 1)
+            self.assertFalse(report["persistent"])
+            self.assertNotIn("private-task-name", json.dumps(report))
+            self.assertNotIn(self.id, json.dumps(report))
+            w._count("secret-unregistered-label")
+            self.assertNotIn("secret-unregistered-label", json.dumps(w.telemetry()))
+
+    async def test_telemetry_local_snapshot_and_wave_metrics_without_request_content(self):
+        from collections import Counter
+        import json
+        self.create([read("private-task"), read("dependent", ["private-task"])])
+        with patch.object(w, "_wave_metrics", {"manual": Counter(), "scheduler": Counter()}):
+            before = w.telemetry()
+            self.assertEqual(before["checkpoint_snapshot"]["ready_tasks"], 1)
+            self.assertEqual(before["checkpoint_snapshot"]["task_states"], {"pending": 2})
+            await self.advance()
+            self.finish(self.calls[0])
+            await self.advance()
+            report = w.telemetry()
+        snapshot = report["checkpoint_snapshot"]
+        self.assertEqual(snapshot["readable_plans"], 1)
+        self.assertEqual(snapshot["task_states"], {"completed": 1, "running": 1})
+        self.assertEqual(snapshot["attempts"], 2)
+        manual = report["wave_metrics"]["by_entry_point"]["manual"]
+        self.assertEqual(manual["waves"], 2)
+        self.assertEqual(manual["submitted"], 2)
+        self.assertEqual(sum(v for k,v in manual.items() if k.startswith("duration:")), 2)
+        self.assertNotIn("private-task", json.dumps(report))
+        self.assertNotIn(self.id, json.dumps(report))
+        self.assertFalse(report["execution_dispatched"])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_telemetry_counts_invalid_checkpoints_without_repair(self):
+        self.create([read("a")])
+        other = w._directory("b"*32)
+        other.mkdir()
+        (other / "checkpoint.json").write_text("malformed")
+        result = w.telemetry()["checkpoint_snapshot"]
+        self.assertEqual(result["readable_plans"], 1)
+        self.assertEqual(result["invalid_plans"], 1)
+        self.assertFalse(result["complete"])
+        self.assertEqual((other / "checkpoint.json").read_text(), "malformed")
+        self.assertEqual(self.calls, [])
+
+    async def test_wave_metrics_use_bounded_labels_and_do_not_change_dispatch(self):
+        from collections import Counter
+        with patch.object(w, "_wave_metrics", {"manual": Counter(), "scheduler": Counter()}):
+            w._record_wave("manual", 0.2, {"dispatch": {"deferred": {
+                "a": "provider_rate_limited", "b": "secret raw provider text"}}}, "returned")
+            counts = w.telemetry()["wave_metrics"]["by_entry_point"]["manual"]
+            self.assertEqual(counts["deferred:provider_rate_limited"], 1)
+            self.assertEqual(counts["deferred:other"], 1)
+            self.assertNotIn("deferred:secret raw provider text", counts)
+        self.create([read("a")])
+        with patch.object(w, "_record_wave", side_effect=OSError("fixture")):
+            result = await self.advance()
+        self.assertEqual(result["dispatch"]["submitted_intents"], ["a"])
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_workflow_creation_publishes_complete_checkpoint_atomically(self):
+        original = w._save
+        final = w._directory(self.id)
+
+        def observe(directory, record):
+            self.assertFalse(final.exists())
+            original(directory, record)
+            self.assertFalse(final.exists())
+
+        with patch.object(w, "_save", side_effect=observe):
+            report = self.create([read("one")])
+        self.assertEqual(w.inspect(self.id), report)
+        self.assertTrue((final / "checkpoint.json").is_file())
+
+    async def test_failed_checkpoint_publication_does_not_leave_visible_claim(self):
+        with patch.object(w, "_save", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                self.create([read("one")])
+        self.assertFalse(w._directory(self.id).exists())
+        self.assertEqual(list((self.root / "_workflows").iterdir()), [])
+        self.assertEqual(self.create([read("one")])["closure"], "OPEN")
+
+    async def test_legacy_incomplete_checkpoint_is_not_silently_replaced(self):
+        directory = w._directory(self.id)
+        directory.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "workflow_checkpoint_missing"):
+            self.create([read("one")])
+        self.assertFalse((directory / "checkpoint.json").exists())
+        self.assertEqual(self.calls, [])
+
+    async def test_corrupt_checkpoint_never_recreated_or_dispatches(self):
+        import json
+        self.create([read("one")])
+        checkpoint = w._directory(self.id) / "checkpoint.json"
+        valid = json.loads(checkpoint.read_text())
+        for raw in ("{private malformed text", "[]",
+                    json.dumps({**valid, "nodes": {}}),
+                    json.dumps({**valid, "revision": -1}),
+                    json.dumps({**valid, "nodes": {"one": {
+                        "state": "dispatching", "phase": "execute", "attempts": []}}})):
+            checkpoint.write_text(raw)
+            with self.assertRaisesRegex(ValueError, "^workflow_checkpoint_invalid$"):
+                self.create([read("one")])
+            with self.assertRaisesRegex(ValueError, "^workflow_checkpoint_invalid$"):
+                await self.advance()
+            self.assertEqual(checkpoint.read_text(), raw)
+        self.assertEqual(self.calls, [])
+
+    async def test_corrupt_attempt_identity_does_not_release_claim(self):
+        import json
+        self.create([read("one")])
+        await self.advance()
+        checkpoint = w._directory(self.id) / "checkpoint.json"
+        record = json.loads(checkpoint.read_text())
+        record["nodes"]["one"]["attempts"][0]["batch_id"] = "b"*32
+        checkpoint.write_text(json.dumps(record))
+        other = "c"*32
+        self.create([read("other")], plan_id=other)
+        with self.assertRaisesRegex(ValueError, "^workflow_checkpoint_invalid$"):
+            await self.advance(other)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_rename_failure_leaves_no_published_workflow(self):
+        with patch.object(w.os, "rename", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                self.create([read("one")])
+        self.assertFalse(w._directory(self.id).exists())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.create([read("one")])["closure"], "OPEN")
+
+    async def test_lock_scoped_snapshot_reuses_records_for_claims_and_accounting(self):
+        self.create([read("one")])
+        await self.advance()
+        with w._lock():
+            records = list(w._workflow_records())
+            expected_claims = w._active_claims()
+            expected_counts = w._active_target_counts(lambda target: target, [])
+            with patch.object(w, "_workflow_records", side_effect=AssertionError("redundant scan")):
+                self.assertEqual(w._active_claims(records), expected_claims)
+                self.assertEqual(w._active_target_counts(lambda target: target, [], records), expected_counts)
+                w._external_activity(records)
+
+    async def test_scheduler_idle_backoff_and_active_reset(self):
+        self.assertEqual(w._next_poll_delay(2, 2, []), 4)
+        self.assertEqual(w._next_poll_delay(2, 16, []), 30)
+        self.assertEqual(w._next_poll_delay(2, 30, [{}]), 2)
+        self.assertEqual(w._next_poll_delay(2, 30, None), 2)
+        self.assertEqual(w._next_poll_delay(60, 60, []), 60)
+
+    async def test_scheduler_wakeup_on_autorun_and_cancellation_cleanup(self):
+        import asyncio
+        self.create([read("one")])
+        entered = asyncio.Event()
+        dispatched = asyncio.Event()
+        original = w.autonomous_tick
+
+        async def tick(*args, **kwargs):
+            report = await original(*args, **kwargs)
+            entered.set()
+            if self.calls:
+                dispatched.set()
+            return report
+
+        with patch.object(w, "autonomous_tick", side_effect=tick):
+            task = asyncio.create_task(w.autonomous_loop(self.submit, self.submit, 30))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                w.set_autorun(self.id, True)
+                await asyncio.wait_for(dispatched.wait(), timeout=2)
+                self.assertEqual(len(self.calls), 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(w._scheduler_events)
+
+    async def test_scheduler_does_not_treat_scan_failure_as_idle(self):
+        self.create([read("one")])
+        w.set_autorun(self.id, True)
+        with patch.object(w, "advance", side_effect=ValueError("fixture")):
+            reports = await w.autonomous_tick(self.submit, self.submit, report_scan_errors=True)
+        self.assertEqual(reports, [{"scan_deferred": True}])
+        self.assertEqual(w._next_poll_delay(2, 30, reports), 2)
+
+    async def test_dag_and_checkpoint_replay(self):
+        self.create([read("one"), read("two", ["one"])])
+        first = await self.advance()
+        self.assertEqual(first["dispatch"]["submitted_intents"], ["one"])
+        self.assertEqual((await self.advance())["dispatch"]["submitted_intents"], [])
+        self.finish(self.calls[0])
+        second = await self.advance()
+        self.assertEqual(second["dispatch"]["submitted_intents"], ["two"])
+        self.finish(self.calls[1])
+        self.assertEqual((await self.advance())["closure"], "CLOSED")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.create([read("one"), read("two", ["one"])])["closure"], "CLOSED")
+        with self.assertRaisesRegex(ValueError, "workflow_id_conflict"):
+            self.create([read("different")])
+
+    async def test_extension_preserves_completed_attempt_and_is_idempotent(self):
+        original = [read("first")]
+        self.create(original)
+        await self.advance()
+        self.finish(self.calls[0])
+        closed = await self.advance()
+        extension = "b"*32
+        additions = [read("second", ["first"])]
+        report = w.extend(self.id, extension, closed["revision"], additions, CATALOG)
+        self.assertEqual(report["closure"], "OPEN")
+        self.assertEqual(report["nodes"]["first"], closed["nodes"]["first"])
+        self.assertEqual(report["nodes"]["second"]["state"], "pending")
+        self.assertFalse(report["autorun"]["enabled"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.create(original)["extension_count"], 1)
+        repeated = w.extend(self.id, extension, closed["revision"], additions, CATALOG)
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(repeated["revision"], report["revision"])
+        with self.assertRaisesRegex(ValueError, "workflow_extension_id_conflict"):
+            w.extend(self.id, extension, closed["revision"], [read("different")], CATALOG)
+        self.assertEqual((await self.advance())["dispatch"]["submitted_intents"], ["second"])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_extension_checks_revision_graph_and_pauses_autorun(self):
+        self.create([read("first")])
+        enabled = w.set_autorun(self.id, True)
+        with self.assertRaisesRegex(ValueError, "workflow_revision_conflict"):
+            w.extend(self.id, "b"*32, 0, [read("next")], CATALOG)
+        for tasks, reason in (([read("first")], "invalid_or_duplicate_task_id"),
+                              ([read("next", ["missing"])], "unknown_dependency"),
+                              ([read("next", ["last"]), read("last", ["next"])], "dependency_cycle")):
+            with self.assertRaisesRegex(ValueError, reason):
+                w.extend(self.id, "b"*32, enabled["revision"], tasks, CATALOG)
+        self.assertEqual(w.inspect(self.id), enabled)
+        extended = w.extend(self.id, "b"*32, enabled["revision"], [read("next", ["first"])], CATALOG)
+        self.assertFalse(extended["autorun"]["enabled"])
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+        self.assertEqual(self.calls, [])
+
+    async def test_extension_discovery_does_not_rewrite_existing_dependencies(self):
+        catalog = self.discovery_catalog()
+        consumer = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "file_sha256", "filename": "a.zip"}}
+        producer = self.artifact_task("delivery", "a.zip", "1"*64)
+        initial = w.create(self.id, [consumer], None, 1, catalog)
+        with self.assertRaisesRegex(ValueError, "workflow_extension_changes_existing_dependencies"):
+            w.extend(self.id, "b"*32, initial["revision"], [producer], catalog, infer_dependencies=True)
+        other = "c"*32
+        initial = w.create(other, [producer], None, 1, catalog)
+        result = w.extend(other, "d"*32, initial["revision"], [consumer], catalog, infer_dependencies=True)
+        self.assertEqual(result["extension"]["inferred_edges"], [
+            {"producer": "delivery", "consumer": "check", "operation": "file_sha256"}])
+        report = await w.advance(other, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["delivery"])
+
+    async def test_cycle_and_missing_verifier_rejected(self):
+        with self.assertRaisesRegex(ValueError, "dependency_cycle"):
+            self.create([read("a", ["b"]), read("b", ["a"])])
+        task = write("a")
+        del task["verification"]
+        with self.assertRaisesRegex(ValueError, "shell_requires_independent_readback"):
+            self.create([task])
+
+    async def test_independent_verifier_and_global_conflict(self):
+        self.create([write("write"), read("after", ["write"])])
+        other = "b" * 32
+        self.create([write("other")], plan_id=other)
+        await self.advance()
+        self.assertEqual((await self.advance(other))["dispatch"]["submitted_intents"], [])
+        self.finish(self.calls[0])
+        state = await self.advance()
+        self.assertEqual(state["nodes"]["write"]["phase"], "verify")
+        self.assertEqual(state["dispatch"]["submitted_intents"], ["write"])
+        self.finish(self.calls[1])
+        state = await self.advance()
+        self.assertEqual(state["nodes"]["write"]["state"], "verified")
+        self.assertEqual(state["dispatch"]["submitted_intents"], ["after"])
+        self.finish(self.calls[2])
+        await self.advance()
+        self.assertEqual((await self.advance(other))["dispatch"]["submitted_intents"], ["other"])
+
+    async def test_verifier_accepts_complete_digest_without_retained_logs(self):
+        self.create([write("write")])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        bid = self.calls[1]
+        report = self.report(bid, "COMPLETED")
+        report["items"][0]["execution_evidence"]["complete_streams"] = {
+            "stdout": {"sha256": DIGEST, "bytes": 3},
+            "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}}
+        self.records[bid] = report
+        self.assertFalse((self.root / bid).exists())
+        self.assertEqual((await self.advance())["closure"], "CLOSED")
+
+    async def test_invalid_stream_evidence_does_not_fall_back_to_tail(self):
+        self.create([write("write")])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        bid = self.calls[1]
+        self.finish(bid)
+        self.records[bid]["items"][0]["execution_evidence"]["complete_streams"] = {
+            "stdout": {"sha256": DIGEST, "bytes": -1}}
+        report = await self.advance()
+        self.assertNotEqual(report["closure"], "CLOSED")
+        self.assertNotEqual(report["nodes"]["write"]["state"], "verified")
+
+    async def test_readback_retry_only_after_reported_failure(self):
+        self.create([read("a")])
+        await self.advance()
+        self.finish(self.calls[0], "FAILED_REPORTED")
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(*self.calls)
+        self.finish(self.calls[1])
+        self.assertEqual((await self.advance())["closure"], "CLOSED")
+
+    async def test_lost_admission_never_replays(self):
+        self.create([write("a")])
+        async def lose(bid, args):
+            self.calls.append(bid)
+            raise OSError("response lost")
+        report = await w.advance(self.id, lose, self.submit)
+        self.assertEqual(report["nodes"]["a"]["state"], "unknown")
+        await self.advance()
+        self.assertEqual(len(self.calls), 1)
+        self.finish(self.calls[0])
+        report = await self.advance()
+        self.assertEqual(report["nodes"]["a"]["phase"], "verify")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_mismatch_does_not_release_dependency_or_retry_mutation(self):
+        self.create([write("a"), read("b", ["a"])])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        self.finish(self.calls[1], raw=b"wrong")
+        report = await self.advance()
+        self.assertEqual(report["nodes"]["a"]["state"], "verification_failed")
+        self.assertEqual(report["nodes"]["b"]["state"], "blocked_dependency")
+        self.assertEqual(report["closure"], "ATTENTION_REQUIRED")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_resource_pressure_defers(self):
+        self.create([read("a")])
+        with patch.object(w, "_capacity", return_value=(0, {"local_concurrency_target": 1, "disk_dispatch_slots": 0})):
+            self.assertEqual((await self.advance())["dispatch"]["submitted_intents"], [])
+        self.assertFalse(self.calls)
+
+
+    async def test_autorun_requires_opt_in_and_survives_new_tick(self):
+        self.create([read("a"), read("b", ["a"])])
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+        self.assertFalse(self.calls)
+        w.set_autorun(self.id, True)
+        await w.autonomous_tick(self.submit, self.submit)
+        self.finish(self.calls[0])
+        await w.autonomous_tick(self.submit, self.submit)
+        self.assertEqual(len(self.calls), 2)
+        self.finish(self.calls[1])
+        await w.autonomous_tick(self.submit, self.submit)
+        report = w.inspect(self.id)
+        self.assertEqual(report["closure"], "CLOSED")
+        self.assertEqual(report["autorun"], {"enabled": False, "state": "closed"})
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+
+    async def test_pause_does_not_cancel_or_dispatch_followup(self):
+        self.create([read("a"), read("b", ["a"])])
+        w.set_autorun(self.id, True)
+        await w.autonomous_tick(self.submit, self.submit)
+        w.set_autorun(self.id, False)
+        self.finish(self.calls[0])
+        await w.autonomous_tick(self.submit, self.submit)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(w.inspect(self.id)["autorun"]["state"], "paused")
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_autorun_unknown_mutation_stops_without_redispatch(self):
+        self.create([write("a")])
+        w.set_autorun(self.id, True)
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("unknown")
+        await w.autonomous_tick(lost, self.submit)
+        report = w.inspect(self.id)
+        self.assertEqual(report["closure"], "ATTENTION_REQUIRED")
+        self.assertEqual(report["autorun"], {"enabled": False, "state": "attention_required"})
+        await w.autonomous_tick(lost, self.submit)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_per_plan_limit_and_unchanged_checkpoint(self):
+        w.create(self.id, [read("a"), read("b")], 1, 1, CATALOG)
+        first = await self.advance()
+        self.assertEqual(first["dispatch"]["submitted_intents"], ["a"])
+        revision = first["revision"]
+        again = await self.advance()
+        self.assertEqual(again["revision"], revision)
+        self.assertEqual(again["dispatch"]["submitted_intents"], [])
+        other = "b" * 32
+        self.create([read("other")], plan_id=other)
+        self.assertEqual((await self.advance(other))["dispatch"]["submitted_intents"], ["other"])
+
+
+    async def test_external_durable_shell_defers_workflow(self):
+        self.create([read("a")])
+        with patch.object(w, "_external_activity", return_value=([{"job_id": "e" * 32, "kind": "shell"}], 2)):
+            report = await self.advance()
+        self.assertFalse(self.calls)
+        self.assertEqual(report["dispatch"]["deferred"]["a"], "external_durable_execution_conflict")
+        self.assertEqual(report["dispatch"]["external_unresolved_observed"], 2)
+
+    async def test_shared_admission_guard_matches_exact_workflow_intent(self):
+        self.create([write("a")])
+        observed = []
+        async def submit(bid, args):
+            digest = jobs._batch_request_digest(w._batch_identity("shell", args[0]))
+            observed.extend([w.admission_conflict(bid, False, digest),
+                             w.admission_conflict(bid, False, "wrong"),
+                             w.admission_conflict(None, False),
+                             w.admission_conflict(None, True)])
+            await self.submit(bid, args)
+        await w.advance(self.id, submit, self.submit)
+        self.assertEqual(observed, [False, True, True, True])
+        # Real standalone admission is rejected before Popen.
+        with patch.object(jobs.subprocess, "Popen") as launch:
+            result = jobs.start(["fixture", "command"], 30, "fixture")
+        self.assertEqual(result, {"state": "rejected", "error": "workflow_execution_conflict"})
+        launch.assert_not_called()
+        self.finish(self.calls[0])
+        await self.advance()
+        self.assertTrue(w.admission_conflict(None, False))
+        self.assertFalse(w.admission_conflict(None, True))
+
+    async def test_recheck_only_reopens_verifier_without_mutation_replay(self):
+        self.create([write("a"), read("b", ["a"])])
+        await self.advance()
+        self.finish(self.calls[0])
+        await self.advance()
+        self.finish(self.calls[1], raw=b"wrong")
+        await self.advance()
+        before = w.inspect(self.id)
+        self.assertEqual(before["closure"], "ATTENTION_REQUIRED")
+        reopened = w.recheck(self.id, "a")
+        self.assertEqual(reopened["nodes"]["a"]["state"], "pending")
+        self.assertEqual(reopened["nodes"]["b"]["state"], "pending")
+        self.assertFalse(reopened["autorun"]["enabled"])
+        await self.advance()
+        self.assertEqual(len(self.calls), 3)
+        self.finish(self.calls[2])
+        await self.advance()
+        self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "verified")
+        self.assertEqual(len([a for a in w.inspect(self.id)["nodes"]["a"]["attempts"]
+                              if a["phase"] == "execute"]), 1)
+
+    async def test_receipt_only_reconciliation_recovers_write_without_dispatching_verifier(self):
+        self.create([write("a"), read("after", ["a"])])
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("response lost")
+        original = await w.advance(self.id, lost, self.submit)
+        batch = self.calls[0]
+        self.assertEqual(original["nodes"]["a"]["state"], "unknown")
+        unchanged = w.reconcile_claim(self.id, "a", original["revision"], batch)
+        self.assertEqual(unchanged["nodes"]["a"]["state"], "unknown")
+        self.assertFalse(unchanged["reconciliation"]["execution_dispatched"])
+        self.assertEqual(len(self.calls), 1)
+        self.finish(batch)
+        reconciled = w.reconcile_claim(self.id, "a", unchanged["revision"], batch)
+        self.assertEqual(reconciled["nodes"]["a"]["phase"], "verify")
+        self.assertEqual(reconciled["nodes"]["a"]["state"], "pending")
+        self.assertEqual(reconciled["nodes"]["after"]["state"], "pending")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(reconciled["nodes"]["a"]["attempts"][0]["batch_id"], batch)
+        with self.assertRaisesRegex(ValueError, "workflow_revision_conflict"):
+            w.reconcile_claim(self.id, "a", unchanged["revision"], batch)
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(self.calls[0], self.calls[1])
+
+    async def test_reconciliation_refuses_changed_member_and_wrong_attempt(self):
+        self.create([read("a")])
+        first = await self.advance()
+        batch = self.calls[0]
+        with self.assertRaisesRegex(ValueError, "workflow_attempt_conflict"):
+            w.reconcile_claim(self.id, "a", first["revision"], "f"*32)
+        self.records[batch] = self.report("b"*32, "COMPLETED")
+        result = w.reconcile_claim(self.id, "a", first["revision"], batch)
+        self.assertEqual(result["nodes"]["a"]["state"], "unknown")
+        self.assertEqual(result["nodes"]["a"]["reason"], "dispatch_member_identity_conflict")
+        self.assertEqual(result["nodes"]["a"]["attempts"][0]["job_id"], batch)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_reconciliation_refuses_live_fence_and_preserves_failed_write_claim(self):
+        import asyncio
+        self.create([write("a")])
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def slow(bid, args):
+            self.calls.append(bid)
+            entered.set()
+            await release.wait()
+            self.records[bid] = self.report(bid, "FAILED_REPORTED")
+        pending = asyncio.create_task(w.advance(self.id, slow, self.submit))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            current = w.inspect(self.id)
+            with self.assertRaisesRegex(ValueError, "workflow_dispatch_inflight"):
+                w.reconcile_claim(self.id, "a", current["revision"], self.calls[0])
+        finally:
+            release.set()
+            failed = await asyncio.wait_for(pending, 2)
+        self.assertEqual(failed["nodes"]["a"]["state"], "failed")
+        self.assertTrue(w.admission_conflict(None, False))
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_recheck_refuses_unknown_mutation(self):
+        self.create([write("a")])
+        async def lose(bid, args):
+            raise OSError("lost")
+        await w.advance(self.id, lose, self.submit)
+        with self.assertRaisesRegex(ValueError, "workflow_verifier_not_recheckable"):
+            w.recheck(self.id, "a")
+
+    async def test_external_activity_uses_receipts_not_command_text(self):
+        active = self.root / ("e" * 32)
+        active.mkdir()
+        (active / "status.json").write_text('{"job_id":"' + active.name + '","state":"queued"}')
+        unresolved = self.root / ("f" * 32)
+        unresolved.mkdir()
+        (unresolved / "status.json").write_text('{"job_id":"' + unresolved.name + '","state":"interrupted"}')
+        found, count = w._external_activity()
+        self.assertEqual(found, [{"job_id": active.name, "kind": "shell"}])
+        self.assertEqual(count, 1)
+
+
+    async def test_native_workflow_verifies_receipt_not_exit_code(self):
+        from native_operations import CONTRACT
+        args = {"operation": "artifact_delivery", "target_id": "fixture", "scope_id": "fixture:site",
+                "artifact_sha256": DIGEST, "chunk_count": 1, "filename": "fixture.zip"}
+        self.create([{"id": "delivery", "kind": "native", "args": args}, read("after", ["delivery"])])
+        self.assertEqual((await self.advance())["dispatch"]["deferred"]["delivery"], "native_adapter_unavailable")
+        await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.finish(self.calls[0])
+        evidence = self.records[self.calls[0]]["items"][0]["execution_evidence"]
+        evidence.update(application_effect_state="VERIFIED", native_receipt={
+            "contract": CONTRACT, "state": "VERIFIED", "operation": args["operation"],
+            "target_id": args["target_id"], "scope_id": args["scope_id"], "filename": args["filename"],
+            "expected_sha256": DIGEST, "observed_sha256": DIGEST})
+        state = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(state["nodes"]["delivery"]["state"], "verified")
+        self.assertEqual(state["dispatch"]["submitted_intents"], ["after"])
+        self.assertEqual(len(self.calls), 2)
+
+
+    async def test_cross_plan_equivalent_readback_defers_until_prior_attempt_settles(self):
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        identify = lambda args: hashlib.sha256(repr(sorted(args.items())).encode()).hexdigest()
+        await w.advance(self.id, self.submit, self.submit, identify_readback=identify)
+        first = await w.advance(other, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(first["dispatch"]["deferred"]["other"], "equivalent_readback_inflight")
+        self.assertEqual(first["nodes"]["other"]["attempts"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.finish(self.calls[0])
+        next_report = await w.advance(other, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(next_report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(*self.calls)
+
+    async def test_same_plan_equivalent_readbacks_defer_without_reusing_results(self):
+        self.create([read("a"), read("b")])
+        identify = lambda _: "1"*64
+        first = await w.advance(self.id, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(first["dispatch"]["submitted_intents"], ["a"])
+        self.assertEqual(first["dispatch"]["deferred"]["b"], "equivalent_readback_inflight")
+        self.assertEqual(first["nodes"]["b"]["attempts"], [])
+        self.finish(self.calls[0])
+        second = await w.advance(self.id, self.submit, self.submit, identify_readback=identify)
+        self.assertEqual(second["dispatch"]["submitted_intents"], ["b"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(*self.calls)
+
+    async def test_changed_binding_identity_does_not_suppress_fresh_read(self):
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        await w.advance(self.id, self.submit, self.submit, identify_readback=lambda _: "1"*64)
+        report = await w.advance(other, self.submit, self.submit, identify_readback=lambda _: "2"*64)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_inflight_deduplication_never_reuses_unknown_or_unidentified_read(self):
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("lost")
+        await w.advance(self.id, self.submit, lost, identify_readback=lambda _: "1"*64)
+        report = await w.advance(other, self.submit, self.submit, identify_readback=lambda _: "1"*64)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "unknown")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_slow_submission_keeps_claim_without_blocking_independent_plan(self):
+        import asyncio
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(bid, args):
+            entered.set()
+            await release.wait()
+            await self.submit(bid, args)
+
+        pending = asyncio.create_task(w.advance(self.id, slow, slow))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "dispatching")
+            report = await self.advance(other)
+            self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+            self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "dispatching")
+            again = await self.advance()
+            self.assertEqual(again["dispatch"]["submitted_intents"], [])
+            self.assertEqual(len(self.calls), 1)
+        finally:
+            release.set()
+            first = await asyncio.wait_for(pending, 2)
+        self.assertEqual(first["nodes"]["a"]["state"], "running")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_submission_receipt_merges_into_concurrent_extension_and_pause(self):
+        import asyncio
+        self.create([read("a"), read("b")])
+        w.set_autorun(self.id, True)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(bid, args):
+            entered.set()
+            await release.wait()
+            await self.submit(bid, args)
+
+        pending = asyncio.create_task(w.advance(self.id, slow, slow, autonomous=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            paused = w.set_autorun(self.id, False)
+            extended = w.extend(self.id, "b"*32, paused["revision"], [read("c")], CATALOG)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result["autorun"]["state"], "paused")
+        self.assertGreater(result["revision"], extended["revision"])
+        self.assertEqual(result["nodes"]["a"]["state"], "running")
+        self.assertEqual(result["nodes"]["b"]["state"], "pending")
+        self.assertEqual(result["nodes"]["c"]["state"], "pending")
+        self.assertEqual(result["dispatch"]["deferred"]["workflow"], "revision_changed_during_submission")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_cancelled_submission_retains_claim_and_never_replays(self):
+        import asyncio
+        self.create([write("a")])
+        entered = asyncio.Event()
+
+        async def lost(bid, args):
+            self.calls.append(bid)
+            entered.set()
+            await asyncio.Event().wait()
+
+        pending = asyncio.create_task(w.advance(self.id, lost, self.submit))
+        await asyncio.wait_for(entered.wait(), 2)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "dispatching")
+        result = await self.advance()
+        self.assertEqual(result["nodes"]["a"]["state"], "unknown")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_slow_resource_observation_does_not_lock_independent_workflow(self):
+        import asyncio
+        other = "b"*32
+        self.create([read("a")])
+        self.create([read("other")], plan_id=other)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def probe(target, scope):
+            entered.set()
+            await release.wait()
+            return {"state": "UNAVAILABLE"}
+
+        pending = asyncio.create_task(w.advance(self.id, self.submit, self.submit, observe_remote=probe))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await self.advance(other)
+            self.assertEqual(result["dispatch"]["submitted_intents"], ["other"])
+            self.assertEqual(len(self.calls), 1)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        # Both reads share a target: the newly observed active job consumes
+        # the single conservative remote slot, preventing over-admission.
+        self.assertEqual(result["dispatch"]["submitted_intents"], [])
+        self.assertEqual(result["dispatch"]["deferred"]["a"], "remote_capacity_unverified")
+
+    async def test_revision_change_during_observation_prevents_stale_dispatch(self):
+        import asyncio
+        initial = self.create([read("a")])
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def probe(target, scope):
+            entered.set()
+            await release.wait()
+            return {"state": "UNAVAILABLE"}
+
+        pending = asyncio.create_task(w.advance(self.id, self.submit, self.submit, observe_remote=probe))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            extended = w.extend(self.id, "b"*32, initial["revision"], [read("b")], CATALOG)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result["revision"], extended["revision"])
+        self.assertEqual(result["dispatch"]["deferred"]["workflow"], "revision_changed_during_observation")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(set(result["nodes"]), {"a", "b"})
+
+    async def test_autorun_pause_during_observation_prevents_admission(self):
+        import asyncio
+        self.create([read("a")])
+        w.set_autorun(self.id, True)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def probe(target, scope):
+            entered.set()
+            await release.wait()
+            return {"state": "UNAVAILABLE"}
+
+        pending = asyncio.create_task(w.advance(self.id, self.submit, self.submit,
+                                                autonomous=True, observe_remote=probe))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            w.set_autorun(self.id, False)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result["autorun"]["state"], "paused")
+        self.assertEqual(self.calls, [])
+
+    async def test_remote_pressure_isolated_by_target(self):
+        from unittest.mock import AsyncMock
+        other = {"id": "other", "kind": "readback", "args": {**READ, "target_id": "other", "scope_id": "other:site"}}
+        self.create([read("busy"), other])
+        def observation(target, scope):
+            return {"state": "OBSERVED", "target_id": target, "scope_id": scope,
+                    "resources": {"cpu_visible": 4, "load_1m": 4 if target == "fixture" else 0,
+                                  "memory_available_bytes": 1024 ** 3,
+                                  "scope_filesystem_available_bytes": 1024 ** 3,
+                                  "scope_filesystem_available_inodes": 100}}
+        report = await w.advance(self.id, self.submit, self.submit, observe_remote=AsyncMock(side_effect=observation))
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(report["dispatch"]["deferred"]["busy"], "remote_resource_pressure")
+
+    async def test_remote_unavailable_does_not_imply_unlimited_slots(self):
+        from unittest.mock import AsyncMock
+        self.create([read("a"), read("b")])
+        probe = AsyncMock(return_value={"state": "UNAVAILABLE"})
+        result = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+        self.assertEqual(result["dispatch"]["submitted_intents"], ["a"])
+        self.assertEqual(result["dispatch"]["deferred"]["b"], "remote_capacity_unverified")
+        probe.assert_awaited_once()
+        self.finish(self.calls[0])
+        self.assertEqual((await w.advance(self.id, self.submit, self.submit, observe_remote=probe))["dispatch"]["submitted_intents"], ["b"])
+
+
+    async def test_remote_shared_host_budget_survives_checkpoint(self):
+        from unittest.mock import AsyncMock
+        other = {"id": "alias", "kind": "readback", "args": {**READ, "target_id": "alias", "scope_id": "alias:site"}}
+        self.create([read("a"), other])
+        observed = {"state": "OBSERVED", "resources": {"cpu_visible": 1, "load_1m": 0,
+                    "memory_available_bytes": 1024 ** 3, "scope_filesystem_available_bytes": 1024 ** 3,
+                    "scope_filesystem_available_inodes": 100}}
+        probe = AsyncMock(return_value=observed)
+        with patch("remote_resources.resource_identity", return_value="host:fixture"):
+            first = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+            self.assertEqual(first["dispatch"]["submitted_intents"], ["a"])
+            self.assertEqual(first["dispatch"]["deferred"]["alias"], "remote_resource_pressure")
+            self.assertEqual(w.inspect(self.id)["nodes"]["a"]["attempts"][0]["resource_group"], "host:fixture")
+            second = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+            self.assertEqual(second["dispatch"]["submitted_intents"], [])
+            self.finish(self.calls[0])
+            third = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+            self.assertEqual(third["dispatch"]["submitted_intents"], ["alias"])
+
+    async def test_known_external_readback_consumes_shared_host_budget(self):
+        from unittest.mock import AsyncMock
+        self.create([read("a")])
+        external = [{"job_id": "e" * 32, "kind": "readback", "target_id": "alias"}]
+        with patch("remote_resources.resource_identity", return_value="host:fixture"), patch.object(
+                w, "_external_activity", return_value=(external, 0)):
+            result = await w.advance(self.id, self.submit, self.submit,
+                                     observe_remote=AsyncMock(return_value={"state": "UNAVAILABLE"}))
+        self.assertEqual(result["dispatch"]["submitted_intents"], [])
+        self.assertEqual(result["dispatch"]["deferred"]["a"], "remote_capacity_unverified")
+
+
+    async def test_provider_backpressure_defers_before_native_admission(self):
+        import coolify_provider as cp
+        args = {"operation": "coolify_deployment_readback", "target_id": "coolify", "scope_id": "application",
+                "deployment_uuid": "deployment", "expected_commit": "a"*40}
+        self.create([{"id": "deployment", "kind": "native", "args": args}])
+        with patch.object(cp, "binding", return_value=("https://fixture.invalid/mcp", "fixture")), \
+                patch.object(cp, "admission_block", return_value="provider_rate_limited"):
+            report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["deferred"]["deployment"], "provider_rate_limited")
+        self.assertEqual(report["nodes"]["deployment"]["attempts"], [])
+        self.assertEqual(self.calls, [])
+
+    async def test_provider_readback_defers_without_binding_and_releases_dependency(self):
+        import coolify_provider as cp
+        from unittest.mock import AsyncMock
+        args = {"operation": "coolify_deployment_readback", "target_id": "coolify", "scope_id": "application",
+                "deployment_uuid": "deployment", "expected_commit": "a" * 40}
+        self.create([{"id": "deployment", "kind": "native", "args": args}, read("after", ["deployment"])])
+        probe = AsyncMock(return_value={"state": "UNAVAILABLE"})
+        with patch.object(cp, "binding", return_value=None):
+            report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
+        self.assertEqual(report["dispatch"]["deferred"]["deployment"], "native_adapter_unavailable")
+        self.assertFalse(self.calls)
+        with patch.object(cp, "binding", return_value=("https://fixture.invalid/mcp", "fixture")):
+            await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
+        probe.assert_not_awaited()
+        self.finish(self.calls[0])
+        self.records[self.calls[0]]["items"][0]["execution_evidence"].update(
+            application_effect_state="VERIFIED", native_receipt={
+                "contract": cp.CONTRACT, "state": "VERIFIED", "intent_sha256": cp._digest(args),
+                "deployment_uuid": "deployment", "application_uuid": "application", "commit": "a" * 40,
+                "status": "finished", "mutation_performed": False, "automatic_retry": False})
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit, observe_remote=probe)
+        self.assertEqual(report["nodes"]["deployment"]["state"], "verified")
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["after"])
+
+
+    def artifact_task(self, name, filename, digest, target="fixture"):
+        return {"id": name, "kind": "native", "args": {"operation": "artifact_delivery",
+                "target_id": target, "scope_id": target + ":site", "filename": filename,
+                "artifact_sha256": digest, "chunk_count": 1}}
+
+    async def test_disjoint_artifacts_run_in_parallel_through_shared_admission(self):
+        self.create([self.artifact_task("one", "a.zip", "1" * 64),
+                     self.artifact_task("two", "b.zip", "2" * 64),
+                     self.artifact_task("same_name", "A.zip", "3" * 64),
+                     self.artifact_task("same_assembly", "c.zip", "1" * 64, target="alias")])
+        async def submit(bid, args):
+            digest = jobs._batch_request_digest(w._batch_identity("native", args[0]))
+            self.assertFalse(w.admission_conflict(bid, False, digest))
+            self.assertTrue(w.admission_conflict(bid, False, "wrong"))
+            self.assertTrue(w.admission_conflict(None, False))
+            await self.submit(bid, args)
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["one", "two"])
+        self.assertEqual(report["dispatch"]["deferred"]["same_name"], "coordinated_execution_conflict")
+        self.assertEqual(report["dispatch"]["deferred"]["same_assembly"], "coordinated_execution_conflict")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_opaque_sql_cannot_overlap_artifact(self):
+        sql = {"id": "sql", "kind": "native", "args": {"operation": "sql_execute",
+               "target_id": "fixture", "scope_id": "fixture:site", "filename": "fixture.sql",
+               "expected_sha256": DIGEST,
+               "acceptance": [{"table": "wp_posts", "key": {"ID": "7"}, "row_digest": DIGEST}]}}
+        self.create([self.artifact_task("one", "a.zip", "1" * 64), sql, write("shell"), read("read")])
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["one"])
+        self.assertEqual(report["dispatch"]["deferred"]["sql"], "coordinated_execution_conflict")
+        self.assertEqual(report["dispatch"]["deferred"]["shell"], "coordinated_execution_conflict")
+        self.assertEqual(report["dispatch"]["deferred"]["read"], "opaque_write_claim")
+
+    async def test_failed_artifact_retains_conservative_claim(self):
+        self.create([self.artifact_task("one", "a.zip", "1" * 64),
+                     self.artifact_task("two", "b.zip", "2" * 64)])
+        await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.finish(self.calls[0], state="FAILED_REPORTED")
+        self.finish(self.calls[1], state="FAILED_REPORTED")
+        await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        other = "b" * 32
+        self.create([self.artifact_task("three", "c.zip", "3" * 64)], plan_id=other)
+        report = await w.advance(other, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], [])
+        self.assertEqual(report["dispatch"]["deferred"]["three"], "coordinated_execution_conflict")
+
+
+    def discovery_catalog(self):
+        return {**CATALOG, "file_sha256": {"family": "simple", "parameters": ["filename"]},
+                "template_meta_sha256": {"family": "wpcli", "parameters": ["post_id"]}}
+
+    async def test_discovered_artifact_edge_is_executed_by_existing_dag(self):
+        producer = self.artifact_task("delivery", "a.zip", "1" * 64)
+        consumer = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "file_sha256", "filename": "a.zip"}}
+        tasks = [consumer, producer]
+        planned, edges = w.discover_dependencies(tasks, None, 1, self.discovery_catalog())
+        self.assertEqual(edges, [{"producer": "delivery", "consumer": "check", "operation": "file_sha256"}])
+        self.assertNotIn("depends_on", consumer)
+        w.create(self.id, planned, None, 1, self.discovery_catalog())
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["delivery"])
+        self.assertEqual(w.create(self.id, planned, None, 1, self.discovery_catalog())["revision"],
+                         report["revision"])
+
+    async def test_discovery_template_and_exact_scope_only(self):
+        producer = {"id": "template", "kind": "native", "args": {"operation": "template_cas",
+            "target_id": "fixture", "scope_id": "fixture:site", "post_id": 7,
+            "expected_sha256": "1" * 64, "replacement_sha256": "2" * 64, "value_base64": "W10="}}
+        check = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "template_meta_sha256", "post_id": 7}}
+        other = {"id": "other", "kind": "readback", "args": {**check["args"], "scope_id": "fixture:other"}}
+        _, edges = w.discover_dependencies([producer, check, other], None, 1, self.discovery_catalog())
+        self.assertEqual(edges, [{"producer": "template", "consumer": "check", "operation": "template_meta_sha256"}])
+
+    async def test_discovery_rejects_ambiguous_producer_and_cycle(self):
+        producer = self.artifact_task("first", "a.zip", "1" * 64)
+        consumer = {"id": "check", "kind": "readback", "args": {
+            **READ, "operation": "file_sha256", "filename": "a.zip"}}
+        second = self.artifact_task("second", "a.zip", "2" * 64)
+        with self.assertRaisesRegex(ValueError, "ambiguous_readback_producer"):
+            w.discover_dependencies([producer, second, consumer], None, 1, self.discovery_catalog())
+        with self.assertRaisesRegex(ValueError, "dependency_cycle"):
+            w.discover_dependencies([{**producer, "depends_on": ["check"]}, consumer], None, 1, self.discovery_catalog())

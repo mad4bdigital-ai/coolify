@@ -1,0 +1,242 @@
+"""Bounded observations of enrolled SSH targets, not guaranteed host quotas."""
+import asyncio
+import hashlib
+import ipaddress
+import math
+import os
+import shlex
+import re
+import time
+
+from ssh_binding import ssh
+from providers import registered_target
+
+CONTRACT = "registry.remote-resource-observation.v1"
+_CACHE = {}
+_LOCKS = {}
+
+
+def _setting(name, default):
+    value = float(os.environ.get(name, default))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("invalid_remote_resource_setting")
+    return value
+
+
+def _host_group(host):
+    # Exact enrolled host identifiers only, not physical-host proof.
+    host = host.rstrip(".").lower()
+    try:
+        host = ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+    if not host:
+        raise ValueError("invalid_resource_host")
+    return "host:" + hashlib.sha256(host.encode("utf-8")).hexdigest()
+
+
+def resource_identity(target_id):
+    """Conservative scheduling identity, never authorization."""
+    try:
+        target = registered_target(target_id)
+        if target.get("kind") != "ssh":
+            raise ValueError("not_ssh_target")
+        return _host_group(target["host"])
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        return "target:" + target_id
+
+
+def parse_observation(raw):
+    fields = raw.split()
+    if len(fields) != 5:
+        raise ValueError("invalid_resource_observation")
+    cpu, load, memory_kb, disk_kb, inodes = (int(fields[0]), float(fields[1]), *map(int, fields[2:]))
+    if cpu < 1 or not math.isfinite(load) or load < 0 or min(memory_kb, disk_kb, inodes) < 0:
+        raise ValueError("invalid_resource_observation")
+    return {"cpu_visible": cpu, "load_1m": load, "memory_available_bytes": memory_kb * 1024,
+            "scope_filesystem_available_bytes": disk_kb * 1024, "scope_filesystem_available_inodes": inodes}
+
+
+def dispatch_limit(observation, *, mutation=False):
+    """A scheduling estimate, not proof of a remote quota or reservation."""
+    if observation.get("state") != "OBSERVED":
+        return 1
+    data = observation["resources"]
+    worker_estimate = _setting("REGISTRY_REMOTE_WORKER_MEMORY_BYTES", 64 * 1024 * 1024)
+    cpu_slots = max(0, int(data["cpu_visible"] - data["load_1m"]))
+    memory_slots = int(data["memory_available_bytes"] // worker_estimate)
+    if mutation and (not data["scope_filesystem_available_bytes"] or not data["scope_filesystem_available_inodes"]):
+        return 0
+    return min(cpu_slots, memory_slots)
+
+
+async def observe(target_id, scope_id, *, resolve, namespace):
+    """Observe Linux resources through an internal, trusted scope resolver.
+
+    The resolver supplies the enrolled SSH target, filesystem root and
+    fixed identity guard. Neither the resolver nor guard is an MCP argument.
+    """
+    # Resolve authority each time even on a cache hit. Never use caller paths.
+    # Cache identity includes enrolled endpoint and scope configuration.
+    ttl = _setting("REGISTRY_REMOTE_RESOURCE_TTL_SECONDS", 30)
+    timeout = _setting("REGISTRY_REMOTE_RESOURCE_TIMEOUT_SECONDS", 20)
+    base = {"contract": CONTRACT, "target_id": target_id, "scope_id": scope_id,
+            "scope": "remote_visible_linux_resources", "quota_verified": False,
+            "mutation_performed": False}
+    try:
+        target, root, guard = resolve(target_id, scope_id)
+        if (not isinstance(root, str) or not root.startswith("/") or "\x00" in root
+                or not isinstance(guard, str) or not guard.strip()):
+            raise ValueError("invalid_resource_scope")
+        group = _host_group(target["host"])
+        key = (namespace, target_id, scope_id, target["host"], target.get("port"),
+               target["username"], root, guard)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        return {**base, "state": "UNAVAILABLE", "reason": "scope_or_identity_unavailable"}
+    base["resource_group"] = group
+    base["resource_identity_basis"] = "exact_enrolled_host_identifier"
+    lock = _LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        old = _CACHE.get(key)
+        if old and now - old[0] < ttl:
+            return {**old[1], "age_seconds": max(0, now - old[0]), "cached": True}
+        try:
+            async with asyncio.timeout(timeout):
+                # One fixed SSH readback, with identity predicates evaluated
+                # before any resource commands. Keep scope-specific caching.
+                quoted = shlex.quote(root)
+                command = (guard + "LC_ALL=C; export LC_ALL; "
+                           "getconf _NPROCESSORS_ONLN && "
+                           "awk '{print $1}' /proc/loadavg && "
+                           "awk '/^MemAvailable:/ {print $2; found=1} END {if (!found) exit 1}' /proc/meminfo && "
+                           "df -Pk -- " + quoted + " | awk 'END {print $4}' && "
+                           "df -Pi -- " + quoted + " | awk 'END {print $4}'")
+                raw = await ssh(target, "bash -c " + shlex.quote(command),
+                                max_output=1024, timeout_seconds=timeout)
+                data = parse_observation(raw)
+            result = {**base, "state": "OBSERVED", "resources": data}
+        except (ValueError, OSError, TimeoutError, KeyError):
+            result = {**base, "state": "UNAVAILABLE", "reason": "resource_probe_unavailable"}
+        # Unavailable observations are cached as well to avoid a retry storm.
+        now = time.monotonic()
+        _CACHE[key] = (now, result)
+        for stale in list(_CACHE):
+            if stale != key and now - _CACHE[stale][0] >= ttl:
+                _CACHE.pop(stale, None)
+                if not _LOCKS[stale].locked():
+                    _LOCKS.pop(stale, None)
+        return {**result, "age_seconds": 0, "cached": False}
+
+
+# Fixed read-only observation; no paths, service names or commands are
+# supplied by the caller. Presence is not permission to create containment.
+_CONTAINMENT_COMMAND = (
+    "LC_ALL=C; export LC_ALL; "
+    'flag() { if "$@" >/dev/null 2>&1; then printf "1 "; else printf "0 "; fi; }; '
+    'printf "MAD4B_CONTAINMENT_V1 "; '
+    'flag test -r /sys/fs/cgroup/cgroup.controllers; '
+    "flag grep -q '^0::' /proc/self/cgroup; "
+    'flag test -w /sys/fs/cgroup; '
+    'flag command -v systemd-run; '
+    'flag command -v systemctl; '
+    'flag systemctl show --property=Version --value; '
+    'printf "\\n"'
+)
+_CONTAINMENT_FIELDS = ("cgroup_v2_visible", "unified_membership_visible",
+                       "cgroup_mount_root_writable", "systemd_run_available",
+                       "systemctl_available", "systemd_manager_query_succeeded")
+
+
+def parse_containment_observation(raw):
+    if not isinstance(raw, str):
+        raise ValueError("invalid_containment_observation")
+    fields = raw.split()
+    if (len(fields) != len(_CONTAINMENT_FIELDS) + 1
+            or fields[0] != "MAD4B_CONTAINMENT_V1"
+            or any(v not in ("0", "1") for v in fields[1:])):
+        raise ValueError("invalid_containment_observation")
+    return dict(zip(_CONTAINMENT_FIELDS, (v == "1" for v in fields[1:])))
+
+
+async def observe_root_containment(execute, key_name="", request_id=""):
+    """Use the existing root-shell authority and durable request lifecycle."""
+    result = await execute(_CONTAINMENT_COMMAND, key_name, 20, request_id)
+    base = {"contract": "registry.containment-capabilities.v1",
+            "state": "UNAVAILABLE", "containment_verified": False,
+            "delegation_verified": False, "remote_application_mutation_performed": False,
+            "automatic_retry": False}
+    for field in ("request_id", "job_id", "selection_required", "choices"):
+        if field in result:
+            base[field] = result[field]
+    if (result.get("state") != "completed" or type(result.get("exit_code")) is not int
+            or result["exit_code"] != 0 or result.get("output_state") != "available"
+            or result.get("stdout_truncated") is not False
+            or result.get("execution_evidence", {}).get("execution_state") != "COMPLETED"):
+        return {**base, "reason": "probe_execution_unconfirmed"}
+    try:
+        observed = parse_containment_observation(result.get("stdout"))
+    except ValueError:
+        return {**base, "reason": "invalid_probe_output"}
+    return {**base, "state": "OBSERVED", "capabilities": observed,
+            "candidate_backends": [name for name, available in (
+                ("cgroup_v2", observed["cgroup_v2_visible"] and observed["unified_membership_visible"]),
+                ("systemd", observed["systemd_run_available"] and observed["systemctl_available"]
+                 and observed["systemd_manager_query_succeeded"])) if available],
+            "active_backend": "legacy_process_group"}
+
+
+def systemd_readiness_command(request_id):
+    """Fixed transient unit; stable name is bound to the durable request."""
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        raise ValueError("invalid_request_id")
+    unit = "mad4b-probe-" + request_id + ".service"
+    # The inner process must actually see its own cgroup v2 unit membership.
+    # No user commands, arbitrary unit names, or filesystem writes are accepted.
+    script = (
+        'while IFS= read -r line; do '
+        'case "$line" in 0::*/' + unit + ') '
+        'printf "%s\\n" ' + shlex.quote("MAD4B_SYSTEMD_READY_V1 " + request_id) + '; exit 0;; '
+        'esac; done < /proc/self/cgroup; exit 1'
+    )
+    return (
+        "systemd-run --quiet --wait --pipe --collect "
+        "--unit=" + unit + " --property=Type=exec "
+        "--property=RuntimeMaxSec=10s --property=TimeoutStopSec=3s "
+        "--property=KillMode=control-group -- /bin/sh -c " + shlex.quote(script)
+    )
+
+
+async def prove_root_systemd_readiness(execute, key_name, request_id):
+    """Explicit bounded infrastructure probe, not an application operation."""
+    base = {"contract": "registry.systemd-readiness-proof.v1", "backend": "systemd",
+            "state": "UNCONFIRMED", "request_id": request_id,
+            "unit_membership_verified": False, "backend_activated": False,
+            "remote_process_tree_verified": False,
+            "automatic_retry": False}
+    try:
+        command = systemd_readiness_command(request_id)
+    except ValueError:
+        return {**base, "error": "invalid_request_id", "probe_submission_attempted": False}
+    try:
+        result = await execute(command, key_name, 25, request_id)
+    except (OSError, ValueError, TimeoutError):
+        return {**base, "reason": "probe_outcome_unconfirmed", "probe_submission_attempted": True}
+    base["probe_submission_attempted"] = True
+    for field in ("job_id", "selection_required", "choices"):
+        if field in result:
+            base[field] = result[field]
+    evidence = result.get("execution_evidence") or {}
+    if (result.get("request_id") != request_id
+            or result.get("state") != "completed"
+            or type(result.get("exit_code")) is not int or result["exit_code"] != 0
+            or result.get("output_state") != "available"
+            or result.get("stdout_truncated") is not False
+            or evidence.get("execution_state") != "COMPLETED"
+            or evidence.get("receipt_state") != "AVAILABLE"):
+        return {**base, "reason": "probe_outcome_unconfirmed"}
+    expected = "MAD4B_SYSTEMD_READY_V1 " + request_id + "\n"
+    if result.get("stdout") != expected:
+        return {**base, "reason": "unit_membership_unconfirmed"}
+    return {**base, "state": "PROBE_VERIFIED", "unit_membership_verified": True,
+            "runtime_limit_requested_seconds": 10, "kill_mode_requested": "control-group"}
