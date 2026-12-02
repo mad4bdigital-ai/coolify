@@ -108,9 +108,9 @@ def _path(job_id):
         raise ValueError("invalid_job_id")
     return ROOT / job_id
 
-def _write(path, data):
-    # Unique temporary files prevent concurrent status writers sharing an inode.
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+def _prepare_json_record(directory, data):
+    """Prepare a complete private JSON record before atomic publication."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
         temp = Path(handle.name)
         try:
             json.dump(data, handle)
@@ -119,6 +119,12 @@ def _write(path, data):
         except BaseException:
             temp.unlink(missing_ok=True)
             raise
+    return temp
+
+
+def _write(path, data):
+    # Unique temporary files prevent concurrent status writers sharing an inode.
+    temp = _prepare_json_record(path.parent, data)
     try:
         os.replace(temp, path)
     finally:
@@ -131,15 +137,7 @@ def _publish_result(directory, data):
         return False
     record = dict(data)
     record.setdefault("finished_at", datetime.now(timezone.utc).isoformat())
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
-        temp = Path(handle.name)
-        try:
-            json.dump(record, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            temp.unlink(missing_ok=True)
-            raise
+    temp = _prepare_json_record(directory, record)
     try:
         # A hard link is atomic and fails if another writer won the race.
         os.link(temp, result)
