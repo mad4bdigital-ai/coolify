@@ -128,3 +128,86 @@ async def discover_row_gaps(target_id, scope_id, desired_rows):
               "counts": counts, "rows": results, "task_count": len(tasks),
               "remote_mutation_performed": False, "desired_state_source": "caller_supplied_target_canonical_digest"}
     return report, tasks
+
+
+async def discover_cross_site_row_gaps(source_target_id, source_scope_id, source_table,
+                                       target_id, scope_id, target_table,
+                                       after, limit, identity_contract, mode="ensure"):
+    """Preview a bounded source inventory page using the existing CAS planner.
+
+    An explicit shared-key/row-schema contract is required. Local identifiers
+    and references are not automatically portable between WordPress sites.
+    This preview never persists or dispatches candidate mutation tasks.
+    """
+    import hashlib
+    import json
+    import re
+    from remote_transport import read_row_page
+
+    identifier = lambda value: isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value)
+    if identity_contract != "shared_primary_key_and_row_schema":
+        raise ValueError("cross_site_identity_contract_required")
+    if not identifier(source_table) or not identifier(target_table):
+        raise ValueError("invalid_cross_site_table")
+    if mode not in ("ensure", "insert_missing", "update_only"):
+        raise ValueError("invalid_cross_site_mode")
+    if (type(limit) is not int or not 1 <= limit <= 100 or not isinstance(after, dict)
+            or len(after) > 16 or not all(identifier(k) and isinstance(v, str) for k, v in after.items())):
+        raise ValueError("invalid_cross_site_page_request")
+    if (source_target_id, source_scope_id, source_table.lower()) == (target_id, scope_id, target_table.lower()):
+        raise ValueError("identical_cross_site_scope")
+
+    def unresolved(reason):
+        return {"contract": "registry.cross-site-row-gap-preview.v1",
+                "state": "UNRESOLVED", "reason": reason, "source_page_complete": False,
+                "next_key": None, "remote_mutation_performed": False, "workflow_saved": False}
+
+    try:
+        page = await read_row_page(source_target_id, source_scope_id, source_table, after, limit, True)
+    except Exception:
+        return unresolved("source_page_unconfirmed")
+    if (not isinstance(page, dict) or page.get("state") != "VERIFIED"
+            or page.get("table") != source_table or not isinstance(page.get("rows"), list)
+            or "next_key" not in page or len(page["rows"]) > limit):
+        return unresolved("source_page_unconfirmed")
+    rows, next_key = page["rows"], page["next_key"]
+    desired, seen = [], set()
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"key", "digest", "values"}
+                or not isinstance(row["key"], dict) or not row["key"]
+                or not all(identifier(k) and isinstance(v, str) for k, v in row["key"].items())
+                or not isinstance(row["digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", row["digest"])
+                or not isinstance(row["values"], dict)):
+            return unresolved("invalid_source_row")
+        if (after and set(row["key"]) != set(after)) or (desired and set(row["key"]) != set(desired[0]["key"])):
+            return unresolved("inconsistent_source_primary_key")
+        canonical = json.dumps(row["key"], sort_keys=True, separators=(",", ":"))
+        if canonical in seen or row["key"] == after:
+            return unresolved("source_cursor_not_advancing")
+        seen.add(canonical)
+        name = "row-" + hashlib.sha256(canonical.encode()).hexdigest()
+        desired.append({"id": name, "table": target_table, "key": row["key"],
+                        "values": row["values"], "expected_row_digest": row["digest"], "mode": mode})
+    if next_key is not None and (not rows or next_key != rows[-1]["key"] or next_key == after):
+        return unresolved("invalid_source_next_key")
+    if desired:
+        try:
+            report, tasks = await discover_row_gaps(target_id, scope_id, desired)
+        except (ValueError, TypeError, KeyError):
+            return unresolved("source_row_not_compatible_with_target_planner")
+    else:
+        report = {"state": "ALREADY_MATCHED", "counts": {"matched": 0, "insert": 0, "update": 0, "unresolved": 0},
+                  "rows": [], "task_count": 0}
+        tasks = []
+    report.update({"contract": "registry.cross-site-row-gap-preview.v1",
+                   "desired_state_source": "registered_source_row_page",
+                   "source_table": source_table, "target_table": target_table,
+                   "source_page_complete": next_key is None,
+                   "next_key": next_key, "candidate_task_count": len(tasks),
+                   "identity_contract": identity_contract,
+                   "identity_contract_verified": False,
+                   "remote_mutation_performed": False, "workflow_saved": False})
+    # A page-level result must not imply whole-table reconciliation.
+    if report["state"] == "ALREADY_MATCHED" and next_key is not None:
+        report["state"] = "PAGE_MATCHED"
+    return report

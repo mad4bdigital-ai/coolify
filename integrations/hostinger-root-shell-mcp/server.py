@@ -164,6 +164,29 @@ async def discover_row_reconciliation_workflow(target_id: str, scope_id: str,
 
 
 @server.tool()
+async def discover_cross_site_row_reconciliation(source_target_id: str, source_scope_id: str,
+                                                  source_table: str, target_id: str, scope_id: str,
+                                                  target_table: str, identity_contract: str,
+                                                  after: dict[str, str] | None = None,
+                                                  limit: int = 25, mode: str = "ensure") -> dict:
+    """Preview cross-site row gaps from one registered source inventory page.
+
+    Requires shared_primary_key_and_row_schema explicitly; no WPML or local-ID
+    mapping is inferred. No plan is saved and no mutation is dispatched.
+    Pass next_key as after for the next page. Row values are not returned.
+    """
+    from batch_reconciliation import discover_cross_site_row_gaps
+    try:
+        return await discover_cross_site_row_gaps(
+            source_target_id, source_scope_id, source_table, target_id, scope_id,
+            target_table, {} if after is None else after, limit, identity_contract, mode)
+    except ValueError as exc:
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-zA-Z0-9_:.\\-]{1,160}", code) else "cross_site_validation_failed",
+                "remote_mutation_performed": False, "workflow_saved": False}
+
+
+@server.tool()
 async def remote_wordpress_operation(target_id: str, scope_id: str,
                                      operation: str) -> dict:
     """Execute native maintenance operations via the site's enrolled SSH identity."""

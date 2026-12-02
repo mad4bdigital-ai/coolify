@@ -47,6 +47,12 @@ async def smoke():
                 discovery = response(await session.call_tool("get_coolify_provider_capabilities", {}))
                 assert discovery["state"] == "UNAVAILABLE" and discovery["capabilities"] == []
                 assert "registered_readback" in adapters["acceptance"]
+                cross = response(await session.call_tool("discover_cross_site_row_reconciliation", {
+                    "source_target_id": "source", "source_scope_id": "source:site", "source_table": "src_items",
+                    "target_id": "fixture", "scope_id": "fixture:site", "target_table": "dst_items",
+                    "identity_contract": "local_ids"}))
+                assert cross["error"] == "cross_site_identity_contract_required"
+                assert cross["remote_mutation_performed"] is False
                 gaps = response(await session.call_tool("discover_row_reconciliation_workflow", {"target_id": "fixture", "scope_id": "fixture:site", "desired_rows": []}))
                 assert gaps["error"] == "empty_or_invalid_desired_rows" and gaps["remote_mutation_performed"] is False
                 assert adapters["native_adapters"][0]["effect_model"] == "registered"

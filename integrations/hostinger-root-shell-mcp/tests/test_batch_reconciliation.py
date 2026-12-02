@@ -117,5 +117,71 @@ class GapDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tasks[0]["args"]["action"], "insert_missing")
 
 
+class CrossSiteGapTests(unittest.IsolatedAsyncioTestCase):
+    async def preview(self, **overrides):
+        from batch_reconciliation import discover_cross_site_row_gaps
+        args = dict(source_target_id="source", source_scope_id="source:site", source_table="src_items",
+                    target_id="fixture", scope_id="fixture:site", target_table="dst_items",
+                    after={}, limit=2, identity_contract="shared_primary_key_and_row_schema")
+        return await discover_cross_site_row_gaps(**{**args, **overrides})
+
+    def row(self, key):
+        return {"key": {"ID": key}, "digest": "a" * 64, "values": {"title": "private-value"}}
+
+    def observed(self, digest):
+        return {"state": "VERIFIED", "target": "fixture", "scope": "fixture:site",
+                "table": "dst_items", "operation": "inspect", "row_digest": digest}
+
+    async def test_source_page_drives_existing_gap_planner(self):
+        from unittest.mock import AsyncMock
+        page = {"state": "VERIFIED", "table": "src_items",
+                "rows": [self.row("1"), self.row("2")], "next_key": {"ID": "2"}}
+        with patch("remote_transport.read_row_page", new=AsyncMock(return_value=page)) as source, \
+                patch("batch_reconciliation.reconcile_row", new=AsyncMock(side_effect=[
+                    self.observed("absent"), self.observed("a" * 64)])) as destination:
+            report = await self.preview()
+        source.assert_awaited_once_with("source", "source:site", "src_items", {}, 2, True)
+        self.assertEqual(destination.await_count, 2)
+        self.assertTrue(all(call.args[-3:] == ("inspect", "", {}) for call in destination.await_args_list))
+        self.assertEqual(report["candidate_task_count"], 1)
+        self.assertEqual(report["counts"]["matched"], 1)
+        self.assertEqual(report["next_key"], {"ID": "2"})
+        self.assertFalse(report["source_page_complete"])
+        self.assertFalse(report["workflow_saved"])
+        self.assertFalse(report["identity_contract_verified"])
+        self.assertNotIn("private-value", str(report))
+
+    async def test_identity_contract_required_before_reads(self):
+        from unittest.mock import AsyncMock
+        with patch("remote_transport.read_row_page", new=AsyncMock()) as source:
+            with self.assertRaisesRegex(ValueError, "cross_site_identity_contract_required"):
+                await self.preview(identity_contract="local_ids")
+        source.assert_not_awaited()
+
+    async def test_invalid_source_never_reads_destination(self):
+        from unittest.mock import AsyncMock
+        pages = [{"state": "DENIED"}, {"state": "VERIFIED", "table": "src_items",
+                 "rows": [self.row("1"), self.row("1")], "next_key": None},
+                 {"state": "VERIFIED", "table": "src_items", "rows": [self.row("1")],
+                  "next_key": {"ID": "2"}}]
+        for page in pages:
+            with patch("remote_transport.read_row_page", new=AsyncMock(return_value=page)), \
+                    patch("batch_reconciliation.reconcile_row", new=AsyncMock()) as destination:
+                report = await self.preview()
+            self.assertEqual(report["state"], "UNRESOLVED")
+            destination.assert_not_awaited()
+
+    async def test_matching_page_is_not_global_closure(self):
+        from unittest.mock import AsyncMock
+        page = {"state": "VERIFIED", "table": "src_items",
+                "rows": [self.row("1")], "next_key": {"ID": "1"}}
+        with patch("remote_transport.read_row_page", new=AsyncMock(return_value=page)), \
+                patch("batch_reconciliation.reconcile_row", new=AsyncMock(return_value=self.observed("a" * 64))):
+            report = await self.preview()
+        self.assertEqual(report["state"], "PAGE_MATCHED")
+        self.assertFalse(report["source_page_complete"])
+        self.assertEqual(report["candidate_task_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
