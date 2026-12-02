@@ -517,6 +517,16 @@ def get_shell_request(request_id: str, include_output: bool = False) -> dict:
 
 
 @server.tool()
+async def get_shell_remote_receipt(job_id: str) -> dict:
+    """Read a recorded remote normal command exit; never replay the command."""
+    from shell_jobs import recover_remote_receipt
+    try:
+        return await asyncio.to_thread(recover_remote_receipt, job_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "remote_receipt_unavailable", "job_id": job_id, "automatic_retry": False}
+
+
+@server.tool()
 async def observe_shell_remote_state(job_id: str) -> dict:
     """Read systemd job state over its existing persisted SSH connection.
 

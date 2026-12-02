@@ -203,6 +203,56 @@ class DurableJobTests(unittest.TestCase):
                     base.replace(b"control-group", b"process"), b"banner\n", b"\xff"):
             self.assertEqual(shell_jobs._parse_systemd_state(raw, rid)["state"], "UNCONFIRMED")
 
+    def test_remote_receipt_script_records_normal_exit_without_overwriting(self):
+        import hashlib
+        import subprocess
+        job_id = "a"*32
+        for code in (0, 9):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                script = root / "run.sh"
+                command = "printf fixture; exit " + str(code)
+                script.write_text(shell_jobs._systemd_receipt_script(command, job_id))
+                script.chmod(0o600)
+                result = subprocess.run(["bash", str(script)], env={**os.environ, "INVOCATION_ID": "1"*32},
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertFalse(script.exists())
+                self.assertEqual(result.stdout, b"fixture")
+                receipt = root / "receipt"
+                raw = receipt.read_bytes()
+                digest = hashlib.sha256(command.encode()).hexdigest()
+                observed = shell_jobs._parse_remote_receipt(raw, job_id, digest)
+                self.assertEqual(observed["remote_command_exit_code"], code)
+                self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+                self.assertIsNone(shell_jobs._parse_remote_receipt(raw, "b"*32, digest))
+                self.assertIsNone(shell_jobs._parse_remote_receipt(raw, job_id, "f"*64))
+                self.assertIsNone(shell_jobs._parse_remote_receipt(raw + b"extra", job_id, digest))
+
+    def test_remote_receipt_recovery_is_separate_and_conflict_aware(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"containment_backend": "systemd", "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as remote:
+                first = shell_jobs.recover_remote_receipt(job.name)
+                self.assertEqual(first["state"], "REMOTE_EXIT_RECORDED")
+                self.assertEqual(first["remote_command_exit_code"], 0)
+                self.assertFalse(first["application_effect_verified"])
+                self.assertNotIn("private command", str(remote.call_args))
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name), first)
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw[:-2] + b"9\n"})()):
+                self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["reason"], "remote_receipt_conflict")
+            self.assertEqual(shell_jobs.status(job.name)["exit_code"], 255)
+            self.assertEqual(json.loads((job / "remote-receipt.json").read_text()), first)
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]

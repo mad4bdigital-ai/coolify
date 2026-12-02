@@ -421,16 +421,44 @@ def _systemd_unit(job_id):
     return "mad4b-job-" + job_id + ".service"
 
 
+def _systemd_receipt_script(command, job_id):
+    _path(job_id)
+    digest = hashlib.sha256(command.encode()).hexdigest()
+    return (
+        'set -eu; umask 077; root=$(dirname -- "$0"); '
+        '[[ "$root" = /* && -d "$root" && ! -L "$root" && -O "$root" '
+        '&& "$(stat -c %a "$root")" = 700 ]] || exit 125; '
+        'invocation="\u0024{INVOCATION_ID:-}"; '
+        '[[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || exit 125; '
+        # The source script is private and removed before dispatch. A
+        # second invocation cannot reuse the same prepared script path.
+        'rm -- "$0"; '
+        'if /bin/bash -lc ' + shlex.quote(command) + '; then rc=0; else rc=$?; fi; '
+        'tmp=$(mktemp "$root/receipt.XXXXXXXX"); '
+        'printf "MAD4B_REMOTE_RECEIPT_V1 %s %s %s %s\\n" '
+        + job_id + ' ' + digest + ' "$invocation" "$rc" > "$tmp"; '
+        'ln -- "$tmp" "$root/receipt" || { rm -- "$tmp"; exit 125; }; '
+        'rm -- "$tmp"; exit "$rc"'
+    )
+
+
 def _systemd_job_wrapper(command, job_id, timeout):
     unit = _systemd_unit(job_id)
-    return "bash -lc " + shlex.quote(
-        "exec systemd-run --quiet --wait --pipe --collect "
-        "--unit=" + unit + " --property=Type=exec "
-        "--property=Description=" + shlex.quote("MAD4B durable job " + job_id) + " "
-        "--property=RuntimeMaxSec=" + str(timeout) + "s "
-        "--property=TimeoutStopSec=5s --property=KillMode=control-group "
-        "-- /bin/bash -lc " + shlex.quote(command))
-
+    script = _systemd_receipt_script(command, job_id)
+    # The exclusive directory claim precedes systemd submission. An
+    # existing job ID is never dispatched a second time.
+    outer = (
+        "set -eu; umask 077; " + _private_marker_setup(create=True)
+        + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
+        + 'printf "%s" ' + shlex.quote(script) + ' > "$root/run.sh"; '
+        + 'exec systemd-run --quiet --wait --pipe --collect '
+        '--unit=' + unit + ' --property=Type=exec '
+        '--property=Description=' + shlex.quote("MAD4B durable job " + job_id) + ' '
+        '--property=RuntimeMaxSec=' + str(timeout) + 's '
+        '--property=TimeoutStopSec=5s --property=KillMode=control-group '
+        '-- /bin/bash "$root/run.sh"'
+    )
+    return "bash -lc " + shlex.quote(outer)
 
 def _systemd_cancel(argv, job_id):
     unit = _systemd_unit(job_id)
@@ -538,6 +566,95 @@ def observe_remote_job(job_id):
     # A separate observation never replaces a worker's execution receipt.
     _write(directory / "remote-state-observation.json", result)
     return result
+
+
+def _remote_receipt_argv(argv, job_id):
+    _path(job_id)
+    script = (
+        "set -eu; " + _private_marker_setup()
+        + 'root="$base/' + job_id + '"; '
+        'test -d "$root" && test ! -L "$root" && test -O "$root" '
+        '&& test "$(stat -c %a "$root")" = 700 || exit 4; '
+        'f="$root/receipt"; test -f "$f" && test ! -L "$f" '
+        '&& test -O "$f" && test "$(stat -c %a "$f")" = 600 || exit 4; '
+        'head -c 513 -- "$f"'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _parse_remote_receipt(raw, job_id, digest):
+    if not isinstance(raw, bytes) or len(raw) > 512:
+        return None
+    try:
+        fields = raw.decode("ascii", "strict").split(" ")
+        if len(fields) != 5 or fields[:3] != ["MAD4B_REMOTE_RECEIPT_V1", job_id, digest]:
+            return None
+        invocation, exit_text = fields[3:]
+        if (len(invocation) != 32 or invocation == "0"*32
+                or any(ch not in "0123456789abcdef" for ch in invocation)
+                or not exit_text.endswith("\n")):
+            return None
+        exit_code = int(exit_text[:-1])
+        if not 0 <= exit_code <= 255 or exit_text != str(exit_code) + "\n":
+            return None
+        return {"invocation_id": invocation, "command_sha256": digest,
+                "remote_command_exit_code": exit_code}
+    except (UnicodeError, ValueError):
+        return None
+
+
+def recover_remote_receipt(job_id):
+    """Fetch the exact remote normal-exit record without replaying the command."""
+    directory = _path(job_id)
+    metadata = json.loads((directory / "status.json").read_text())
+    payload = json.loads((directory / "input.json").read_text())
+    base = {"contract": "registry.remote-command-receipt.v1", "job_id": job_id,
+            "state": "UNCONFIRMED", "automatic_retry": False,
+            "remote_process_tree_verified": False, "application_effect_verified": False}
+    digest = payload.get("remote_intent_sha256")
+    argv = payload.get("argv")
+    if (metadata.get("job_id") != job_id
+            or metadata.get("containment_backend") != "systemd"
+            or payload.get("containment_backend") != "systemd"
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or metadata.get("remote_intent_sha256") != digest
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv)
+            or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+        return {**base, "reason": "unsupported_or_conflicting_job_identity"}
+    try:
+        remote = subprocess.run(_remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
+        parsed = _parse_remote_receipt(remote.stdout, job_id, digest) if remote.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        parsed = None
+    if parsed is None:
+        return {**base, "reason": "remote_receipt_unavailable"}
+    # A previously observed unit incarnation must agree with the receipt.
+    try:
+        observation = json.loads((directory / "remote-state-observation.json").read_text())
+        known = observation.get("invocation_id")
+        if known and known != parsed["invocation_id"]:
+            return {**base, "reason": "remote_invocation_conflict"}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return {**base, "reason": "remote_invocation_unconfirmed"}
+    result = {**base, **parsed, "state": "REMOTE_EXIT_RECORDED"}
+    target = directory / "remote-receipt.json"
+    # First observed receipt is authoritative for remote readback. Keep it
+    # separate from the original local result and do not overwrite it.
+    temp = _prepare_json_record(directory, result)
+    try:
+        try:
+            os.link(temp, target)
+        except FileExistsError:
+            existing = json.loads(target.read_text())
+            if existing != result:
+                return {**base, "reason": "remote_receipt_conflict"}
+        return result
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _resolve_systemd_backend(argv, key_name):
@@ -649,6 +766,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
+    remote_intent_sha256 = hashlib.sha256(argv[-1].encode()).hexdigest() if proof_id is not None else None
     if native is not None:
         payload = {"native": native, "timeout": timeout}
     elif inventory is not None:
@@ -662,7 +780,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         argv = argv[:-1] + [wrapped]
         payload = {"argv": argv, "timeout": timeout}
         if proof_id is not None:
-            payload.update(containment_backend="systemd", readiness_request_id=proof_id)
+            payload.update(containment_backend="systemd", readiness_request_id=proof_id,
+                           remote_intent_sha256=remote_intent_sha256)
         if private_home:
             payload["private_home"] = True
         if capture_prefix:
@@ -672,7 +791,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
     if proof_id is not None:
-        metadata.update(containment_backend="systemd", readiness_request_id=proof_id)
+        metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
+                        remote_intent_sha256=remote_intent_sha256)
     if inventory is not None:
         metadata["job_kind"] = "inventory"
         if expected_payload_bytes is not None:
