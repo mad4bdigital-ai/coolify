@@ -65,29 +65,42 @@ def resource_status():
                 continue
         except (ValueError, FileNotFoundError):
             continue
-        if (directory / "status.json").is_file() and _local_drain_evidence(directory):
-            # The log writer has finished: remote uncertainty does not consume
-            # additional local stream storage. Keep the execution receipt itself.
-            continue
-        try:
-            receipt = json.loads((directory / "result.json").read_text())
-            if (isinstance(receipt, dict)
-                    and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
-                    and receipt.get("local_worker_exit_verified") is not False
-                    and (directory / "status.json").is_file()):
-                continue
-        except (OSError, ValueError):
-            pass
-        # Missing or uncertain receipts retain a conservative budget. Do not
-        # assume that a lost SSH connection proves the worker has stopped.
+        # Read status once; corrupt or mismatched identity evidence must not
+        # be treated as a settled reservation.
         budget = per_job
         try:
             metadata = json.loads((directory / "status.json").read_text())
+            if not isinstance(metadata, dict):
+                raise ValueError("invalid_status")
             recorded = metadata.get("storage_reservation_bytes")
             if type(recorded) is int and recorded > 0:
                 budget = max(budget, recorded)
-        except (OSError, ValueError, AttributeError):
+            status_valid = metadata.get("job_id", directory.name) == directory.name
+        except (OSError, ValueError):
+            status_valid = False
+        receipt_valid = True
+        receipt = None
+        try:
+            receipt = json.loads((directory / "result.json").read_text())
+            receipt_valid = (isinstance(receipt, dict)
+                             and receipt.get("job_id", directory.name) == directory.name
+                             and receipt.get("state") in JOB_STATES
+                             and receipt.get("state") not in ("queued", "running"))
+            if receipt_valid and receipt.get("state") == "completed":
+                receipt_valid = type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError):
+            receipt_valid = False
+        if status_valid and receipt_valid:
+            if _local_drain_evidence(directory):
+                continue
+            if (receipt is not None
+                    and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
+                    and receipt.get("local_worker_exit_verified") is not False):
+                continue
+        # Missing or contradictory evidence retains a conservative budget.
+        # This does not establish that the remote operation is still running.
         reserved += budget
         pending += 1
     needed = MIN_FREE_BYTES + reserved + per_job
