@@ -1193,15 +1193,20 @@ async def get_root_containment_capabilities(key_name: str = "", request_id: str 
 
 
 @server.tool()
-async def get_root_docker_inventory(key_name: str = "", request_id: str = "") -> dict:
+async def get_root_docker_inventory(key_name: str = "", request_id: str = "",
+                                    paths: list[str] | None = None,
+                                    volume_names: list[str] | None = None) -> dict:
     """Compare two local Docker identity/mount projections over existing root SSH.
 
-    Only matching complete projections are returned. This is optimistic
-    consistency, not a transaction, mutation or dependency-absence proof.
+    Optional paths and native volume names select dependency observations
+    from both projections, even when unrelated resources change. Path matching
+    is lexical, not symlink resolution. No dependency-absence proof or
+    mutation authority is provided. Selectors never enter the remote command.
     A fresh observation requires a fresh durable request ID.
     """
     from remote_resources import observe_root_docker_inventory
-    return await observe_root_docker_inventory(exec_root_shell, key_name, request_id)
+    return await observe_root_docker_inventory(exec_root_shell, key_name, request_id,
+                                               paths=paths, volume_names=volume_names)
 
 
 @server.tool()
