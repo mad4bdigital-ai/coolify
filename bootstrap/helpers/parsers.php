@@ -714,12 +714,14 @@ function validateComposeExternalVolume(int|string $key, array $declaration): voi
 /**
  * Tells if a volume name contains Compose variables and otherwise only Docker volume name characters.
  * The variables are `$NAME`, `${NAME}`, `${NAME-default}` and `${NAME:-default}`, with a default
- * that contains only Docker volume name characters.
+ * that contains only Docker volume name characters. Required nonempty variables
+ * (`${NAME:?error}`) are also allowed with a safe diagnostic operand; Compose
+ * must fail rather than silently substitute a different persistent volume.
  */
 function isComposeVolumeNameWithVariables(string $name): bool
 {
     return str_contains($name, '$')
-        && preg_match('/^(?:[A-Za-z0-9._-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(?::?-[A-Za-z0-9._-]*)?\})+$/', $name) === 1;
+        && preg_match('/\A(?:[A-Za-z0-9._-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(?::?-[A-Za-z0-9._-]*|:\?[A-Za-z0-9 _.,:!-]*)?\})+\z/', $name) === 1;
 }
 
 /**
