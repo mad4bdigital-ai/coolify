@@ -343,6 +343,34 @@ def diagnose_job_records(directory, data, receipt_present):
     }
 
 
+def _worker_source_observation():
+    """Observe this module's on-disk source, not a deployment attestation."""
+    try:
+        source = Path(__file__).read_bytes()
+    except OSError:
+        return None
+    return {
+        "contract": "registry.worker-source-observation.v1",
+        "module": "shell_jobs.py",
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+    }
+
+
+def _source_observation_state(recorded, current):
+    """Compare observations without imposing a release or admission policy."""
+    for observation in (recorded, current):
+        if not isinstance(observation, dict):
+            return "UNOBSERVED"
+        digest = observation.get("source_sha256")
+        if (observation.get("contract") != "registry.worker-source-observation.v1"
+                or observation.get("module") != "shell_jobs.py"
+                or not isinstance(digest, str)
+                or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)):
+            return "UNOBSERVED"
+    return "MATCH" if recorded["source_sha256"] == current["source_sha256"] else "DIFFERENT"
+
+
 def project_execution_evidence(data, receipt_present, issues):
     """Describe existing observations without dispatch, replay or authorization."""
     state = data.get("state")
@@ -508,6 +536,8 @@ def status(job_id):
     data["diagnostics"]["evidence_gap_count"] = len(data["diagnostics"]["issues"])
     data["execution_evidence"] = project_execution_evidence(
         data, receipt_present, data["diagnostics"]["issues"])
+    data["worker_source_comparison"] = _source_observation_state(
+        data.get("worker_source_observation"), _worker_source_observation())
     return data
 
 def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
@@ -632,6 +662,9 @@ def run_worker(job_id):
     payload = json.loads((directory / "input.json").read_text())
     metadata = json.loads((directory / "status.json").read_text())
     metadata.update(state="running", started_at=datetime.now(timezone.utc).isoformat())
+    observation = _worker_source_observation()
+    if observation is not None:
+        metadata["worker_source_observation"] = observation
     try:
         metadata["worker_identity"], _ = _worker_identity(os.getpid())
     except (OSError, ValueError, IndexError):
