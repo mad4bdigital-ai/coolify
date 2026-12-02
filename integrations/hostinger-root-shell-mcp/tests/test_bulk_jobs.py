@@ -367,7 +367,9 @@ class BulkJobTests(unittest.TestCase):
                 script = shlex.split(command)[2]
                 # Simulate a very short process disappearing before /proc read.
                 # The actual local child must still be waited for and its status preserved.
-                result = subprocess.run(["bash", "-c", "awk() { return 1; }; " + script],
+                self.assertEqual(script.count("/proc/$pid/stat"), 1)
+                script = script.replace("/proc/$pid/stat", "/nonexistent-registry-proc-fixture/$pid/stat")
+                result = subprocess.run(["bash", "-c", script],
                                         env={**os.environ, "HOME": home}, capture_output=True, timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr.decode("utf-8", "replace"))
                 marker = Path(home) / ".mad4b-shell-jobs" / format(index, "032x") / "process"

@@ -347,6 +347,7 @@ def _private_marker_setup(create=False):
 
 
 def _remote_wrapper(command, job_id, timeout, *, private_home=False):
+    _path(job_id)
     if private_home:
         # The enrolled noninteractive SSH environment already resolves the
         # native commands. Login profiles can inject banners into stdout.
@@ -362,8 +363,9 @@ def _remote_wrapper(command, job_id, timeout, *, private_home=False):
         return "bash -c " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
     script = (
-        "set -eu; umask 077; mkdir -p /tmp/mad4b-shell-jobs; "
-        "chmod 700 /tmp/mad4b-shell-jobs; "
+        "set -eu; umask 077; mkdir -m 700 /tmp/mad4b-shell-jobs 2>/dev/null || :; "
+        'test -d /tmp/mad4b-shell-jobs && test ! -L /tmp/mad4b-shell-jobs '
+        '&& test -O /tmp/mad4b-shell-jobs && test "$(stat -c %a /tmp/mad4b-shell-jobs)" = 700 || exit 7; '
         "mkdir -m 700 " + shlex.quote(root) + "; "
         "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
         "pid=$!; if IFS= read -r line < /proc/$pid/stat 2>/dev/null; then "
