@@ -845,3 +845,27 @@ class DurableJobTests(unittest.TestCase):
                 for record in ("status.json", "result.json"):
                     path = job / record
                     self.assertEqual(path.read_bytes(), before[str(path)])
+
+    def test_legacy_outcome_agrees_with_conflicting_receipt_diagnostics(self):
+        for metadata, receipt in (
+            ({"state": "running", "job_id": "wrong"}, {"state": "completed", "exit_code": 0}),
+            ({"state": "running"}, {"state": "completed", "exit_code": 0, "job_id": "wrong"}),
+            ({"state": "completed", "exit_code": 0}, None),
+        ):
+            with self.subTest(metadata=metadata, receipt=receipt), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("a" * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                if receipt is not None:
+                    (job / "result.json").write_text(json.dumps(receipt))
+                before = {p.name: p.read_bytes() for p in job.iterdir()}
+                result = shell_jobs.status(job.name)
+                self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
+                self.assertEqual(result["outcome"]["category"], "UNKNOWN_EXECUTION_STATE")
+                self.assertFalse(result["outcome"]["process_exit_observed"])
+                self.assertFalse(result["outcome"]["automatic_retry"])
+                issues = result["diagnostics"]["issues"]
+                self.assertEqual(len(issues), len(set(issues)))
+                self.assertEqual(result["diagnostics"]["evidence_gap_count"], len(issues))
+                self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
