@@ -616,3 +616,7 @@ The existing service may enable serial maintenance using SHELL_REMOTE_RETENTION_
 ### Existing-directory scope verification
 
 Both the separate site-identity check and coalesced resource guard now require an existing uploads directory and canonical resolution with realpath -e. GNU realpath without -e accepts a missing final component, which caused the missing-directory regression in CI #521. The tests retain origin and environment mismatch checks and additionally cover an absent uploads directory, a regular file and a symlink escaping the enrolled root. No application commands run after failed identity validation.
+
+### Application separation: generic resumable artifact protocol
+
+The transport-neutral chunk_transport module now owns the checkpoint command builder, prefix hashing and resume/readback protocol. The WordPress-scoped remote_transport adapter continues to resolve the enrolled target, validate filename and source digest, verify site identity, derive the authorized destination and supply existing pinned SSH callbacks. No new tool, path authority or application operation is exposed. Existing private staging, no-clobber publication, final digest readback and explicit resume behavior remain unchanged. An independent binary transfer fixture exercises the generic protocol without a WordPress root or provider, and an import-boundary test prevents application imports in chunk_transport. This is the first separation slice, not removal of all WordPress-specific dependencies from Registry.

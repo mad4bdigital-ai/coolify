@@ -48,5 +48,55 @@ class ChunkTransportTests(unittest.TestCase):
             self.assertFalse(destination.exists())
 
 
+class GenericTransferTests(unittest.IsolatedAsyncioTestCase):
+    async def test_protocol_runs_without_site_or_application_adapter(self):
+        import io
+        import subprocess
+        from chunk_transport import resume_verified_stream, resume_transfer_command
+
+        payload = b"generic binary\x00\xff payload"
+        expected = digest(payload)
+        with tempfile.TemporaryDirectory() as root:
+            dest = str(Path(root) / "ordinary-file.bin")
+            subprocess.run(["bash", "-c", resume_transfer_command(dest, expected, len(payload))],
+                           check=True, capture_output=True)
+            partial = next(Path(root).glob(".mad4b-transfer-*/partial"))
+            partial.write_bytes(payload[:7])
+            sent = []
+
+            async def readback(command, *, timeout_seconds):
+                result = subprocess.run(["bash", "-c", command], check=True,
+                                        capture_output=True, timeout=timeout_seconds)
+                return result.stdout.decode().strip()
+
+            async def send(command, stream, timeout):
+                sent.append(stream.read())
+                result = subprocess.run(["bash", "-c", command], input=sent[-1], check=True,
+                                        capture_output=True, timeout=timeout)
+                self.assertEqual(result.stdout, b"VERIFIED\n")
+
+            result = await resume_verified_stream(io.BytesIO(payload), len(payload), expected, dest,
+                readback=readback, send=send, remaining_budget=lambda: 5)
+            self.assertEqual(result["resumed_bytes"], 7)
+            self.assertEqual(sent, [payload[7:]])
+            self.assertEqual(Path(dest).read_bytes(), payload)
+            repeated = await resume_verified_stream(io.BytesIO(payload), len(payload), expected, dest,
+                readback=readback, send=send, remaining_budget=lambda: 5)
+            self.assertTrue(repeated["idempotent"])
+            self.assertEqual(len(sent), 1)
+
+    def test_transfer_protocol_has_no_application_dependencies(self):
+        import ast
+        import chunk_transport
+        source = ast.parse(Path(chunk_transport.__file__).read_text())
+        imports = set()
+        for node in ast.walk(source):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imports.add((node.module or "").split(".")[0])
+        self.assertTrue(imports <= {"hashlib", "os", "pathlib", "re", "shlex"}, imports)
+
+
 if __name__ == "__main__":
     unittest.main()
