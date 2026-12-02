@@ -840,7 +840,12 @@ def _receipt_recovery_candidates(now):
                     or progress.get("state") == "IDENTITY_CONFLICT"):
                 continue
             if progress["next_due"] <= now:
-                candidates.append((progress["next_due"], directory.name, progress["attempts"]))
+                # Prefer uncertain execution evidence, but age all candidates
+                # so completed-job receipt collection cannot starve.
+                created = (directory / "result.json").stat().st_mtime if (directory / "result.json").is_file() else directory.stat().st_mtime
+                due = progress["next_due"] or created
+                priority = due - (300 if evidence.get("execution_state") == "UNKNOWN" else 0)
+                candidates.append((priority, directory.name, progress["attempts"]))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return sorted(candidates)
@@ -931,11 +936,11 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
         return []
     headroom = max(1, int(cpu - load)) if isinstance(load, (int, float)) else 1
     workers = min(max_reads, headroom, available // (64 * 1024 * 1024), len(candidates))
-    # At most one wave per tick. Deferred reads back off persistently;
-    # unknown outcomes never become synthetic success.
+    # The operator budget bounds total reads, not just simultaneous reads.
+    # Reuse the available worker slots for the remaining budget in this tick.
     with ThreadPoolExecutor(max_workers=workers) as pool:
         reports = list(pool.map(lambda item: _recover_receipt_once(item[1], now, base_delay, max_delay),
-                                candidates[:workers]))
+                                candidates[:max_reads]))
     return [report for report in reports if report is not None]
 
 

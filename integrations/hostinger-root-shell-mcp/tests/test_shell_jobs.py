@@ -304,6 +304,31 @@ class DurableJobTests(unittest.TestCase):
                 read.assert_called_once()
             self.assertEqual(shell_jobs._receipt_recovery_candidates(100000), [])
 
+    def test_receipt_recovery_budget_is_independent_of_parallel_slots(self):
+        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+                    "host_load_1m": 3, "available_memory_bytes": 1024**3}}
+        candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_recover_receipt_once", return_value={"state": "RECOVERED"}) as read:
+            self.assertEqual(len(shell_jobs.receipt_recovery_tick(4)), 4)
+            self.assertEqual([c.args[0] for c in read.call_args_list], [item[1] for item in candidates[:4]])
+
+    def test_receipt_recovery_prefers_unknown_without_starving_older_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char, result, age in (
+                    ("a", {"state": "completed", "exit_code": 0}, 500),
+                    ("b", {"state": "failed", "exit_code": 255}, 10),
+                    ("c", {"state": "completed", "exit_code": 0}, 20)):
+                job = Path(tmp) / (char*32)
+                job.mkdir()
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                    "legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64})
+                shell_jobs._publish_result(job, result)
+                os.utime(job / "result.json", (1000-age, 1000-age))
+            self.assertEqual([item[1] for item in shell_jobs._receipt_recovery_candidates(1000)],
+                             ["a"*32, "b"*32, "c"*32])
+
     def test_receipt_recovery_does_not_read_when_resources_unavailable(self):
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=[(0, "a"*32, 0)]), \
              patch.object(shell_jobs, "resource_status", return_value={"capacity_available": False}), \
