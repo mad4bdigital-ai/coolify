@@ -284,31 +284,49 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(w._active_target_counts(lambda target: target, [], records), expected_counts)
                 w._external_activity(records)
 
-    async def test_scheduler_idle_backoff_and_active_reset(self):
+    async def test_scheduler_idle_backoff_and_progress_reset(self):
         self.assertEqual(w._next_poll_delay(2, 2, []), 4)
         self.assertEqual(w._next_poll_delay(2, 16, []), 30)
-        self.assertEqual(w._next_poll_delay(2, 30, [{}]), 2)
-        self.assertEqual(w._next_poll_delay(2, 30, None), 2)
+        self.assertEqual(w._next_poll_delay(2, 30, [{}]), 30)
+        self.assertEqual(w._next_poll_delay(2, 30, None), 30)
         self.assertEqual(w._next_poll_delay(60, 60, []), 60)
+        self.assertEqual(w._next_poll_delay(2, 30, [{}], progressed=True), 2)
 
-    async def test_dependency_only_waves_back_off_without_delaying_active_claims(self):
-        waiting = {"dispatch": {"deferred": {"one": "native_dependency_changed"},
-                                "submitted_intents": []},
-                   "nodes": {"one": {"state": "pending"}}}
-        self.assertEqual(w._next_poll_delay(2, 2, [waiting]), 4)
-        self.assertEqual(w._next_poll_delay(2, 16, [waiting]), 30)
-        self.assertEqual(w._next_poll_delay(2, 30, [waiting]), 30)
-        for state in ("dispatching", "running", "unknown"):
-            active = {**waiting, "nodes": {"one": {"state": "pending"},
-                                           "two": {"state": state}}}
-            self.assertEqual(w._next_poll_delay(2, 16, [active]), 2)
-        mixed = {"dispatch": {"deferred": {"one": "native_dependency_changed",
-                                          "two": "remote_resource_pressure"},
-                              "submitted_intents": []}}
-        self.assertEqual(w._next_poll_delay(2, 16, [mixed]), 2)
-        self.assertEqual(w._next_poll_delay(2, 16, [waiting, {"scan_deferred": True}]), 2)
-        self.assertEqual(w._next_poll_delay(2, 16, [waiting, {"dispatch": {
+    async def test_all_no_progress_waves_back_off(self):
+        for reason in ("native_dependency_changed", "remote_resource_pressure",
+                       "remote_capacity_unverified", "provider_rate_limited",
+                       "provider_unavailable", "opaque_write_claim"):
+            for state in ("pending", "dispatching", "running", "unknown"):
+                waiting = {"dispatch": {"deferred": {"one": reason}, "submitted_intents": []},
+                           "nodes": {"one": {"state": "pending"}, "two": {"state": state}}}
+                self.assertEqual(w._next_poll_delay(2, 2, [waiting]), 4)
+                self.assertEqual(w._next_poll_delay(2, 16, [waiting]), 30)
+        self.assertEqual(w._next_poll_delay(2, 16, [{"scan_deferred": True}]), 30)
+        self.assertEqual(w._next_poll_delay(2, 16, [{"dispatch": {
             "submitted_intents": ["other"], "deferred": {}}}]), 2)
+
+    async def test_scheduler_progress_requires_durable_change_or_submission(self):
+        before = [{"plan_id": "one", "revision": 4, "dispatch": {"deferred": {"one": "remote_resource_pressure"}}}]
+        after = [{"plan_id": "one", "revision": 4, "dispatch": {"deferred": {"one": "native_dependency_changed"}}}]
+        first = w._scheduler_checkpoint_signature(before)
+        same = w._scheduler_checkpoint_signature(after)
+        self.assertEqual(first, same)
+        self.assertFalse(w._scheduler_made_progress(after, first, same))
+        changed = w._scheduler_checkpoint_signature([{"plan_id": "one", "revision": 5}])
+        self.assertTrue(w._scheduler_made_progress(after, same, changed))
+        self.assertFalse(w._scheduler_made_progress(None, changed, None))
+        self.assertIsNone(w._scheduler_checkpoint_signature([{"scan_deferred": True}]))
+        self.assertTrue(w._scheduler_made_progress([{"dispatch": {"submitted_intents": ["one"]}}], None, None))
+
+    async def test_stalled_wave_coalesces_store_notifications(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        event = asyncio.Event()
+        event.set()
+        with patch.object(w.asyncio, "sleep", new=AsyncMock()) as sleep:
+            self.assertFalse(await w._wait_scheduler_wave(event, 30, stalled=True))
+            sleep.assert_awaited_once_with(30)
+        self.assertTrue(await w._wait_scheduler_wave(event, 30, stalled=False))
 
     async def test_scheduler_wakeup_on_autorun_and_cancellation_cleanup(self):
         import asyncio
@@ -342,7 +360,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(w, "advance", side_effect=ValueError("fixture")):
             reports = await w.autonomous_tick(self.submit, self.submit, report_scan_errors=True)
         self.assertEqual(reports, [{"scan_deferred": True}])
-        self.assertEqual(w._next_poll_delay(2, 30, reports), 2)
+        self.assertEqual(w._next_poll_delay(2, 30, reports), 30)
 
     async def test_dag_and_checkpoint_replay(self):
         self.create([read("one"), read("two", ["one"])])

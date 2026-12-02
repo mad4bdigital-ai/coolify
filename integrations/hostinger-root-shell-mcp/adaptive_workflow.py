@@ -1459,20 +1459,46 @@ def _wake_scheduler():
             continue
 
 
-def _next_poll_delay(base, current, reports):
-    # A wave with only observed dependency churn makes no progress. Back off
-    # boundedly until a store notification or a fresh periodic observation.
-    # Mixed waves, active jobs and unknown receipts retain normal cadence.
-    dependency_wait = bool(reports) and all(
-        report.get("dispatch", {}).get("deferred")
-        and not report["dispatch"].get("submitted_intents")
-        and set(report["dispatch"]["deferred"].values()) == {"native_dependency_changed"}
-        and not any(node.get("state") in ACTIVE for node in report.get("nodes", {}).values())
-        and not report.get("scan_deferred")
-        for report in reports)
-    if reports is None or (reports and not dependency_wait):
+def _scheduler_checkpoint_signature(reports):
+    """Only durable revisions indicate progress; diagnostic reports do not."""
+    if reports is None or any(report.get("scan_deferred") for report in reports):
+        return None
+    checkpoints = []
+    for report in reports:
+        plan_id, revision = report.get("plan_id"), report.get("revision")
+        if not isinstance(plan_id, str) or type(revision) is not int:
+            return None
+        checkpoints.append((plan_id, revision))
+    return tuple(sorted(checkpoints))
+
+
+def _scheduler_made_progress(reports, previous, current):
+    return bool(any(report.get("dispatch", {}).get("submitted_intents")
+                    for report in (reports or []))
+                or (previous is not None and current is not None and current != previous))
+
+
+def _next_poll_delay(base, current, reports, *, progressed=False):
+    # No-progress waves, including scan errors and capacity/dependency
+    # deferrals, must not reset the scheduler to its fastest polling rate.
+    if progressed or any(report.get("dispatch", {}).get("submitted_intents")
+                         for report in (reports or [])):
         return base
-    return min(max(base, 30.0), current * 2)
+    return min(max(base, 30.0), max(base, current) * 2)
+
+
+async def _wait_scheduler_wave(event, delay, *, stalled):
+    if stalled:
+        # Store notifications are hints, not new admission or execution.
+        # Coalesce noisy notifications through the full bounded cooldown.
+        # Cancellation still interrupts sleep immediately.
+        await asyncio.sleep(delay)
+        return False
+    try:
+        await asyncio.wait_for(event.wait(), timeout=delay)
+        return True
+    except asyncio.TimeoutError:
+        return False
 
 
 async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None):
@@ -1491,6 +1517,7 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
 
     watcher = StoreWake(jobs.ROOT, registration[0], store_wakeup)
     delay = poll_seconds
+    previous = None
     try:
         while True:
             event.clear()
@@ -1504,12 +1531,16 @@ async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, su
                 _count("scheduler_scan_error")
             else:
                 _count("scheduler_active_scan" if reports else "scheduler_idle_scan")
-            delay = _next_poll_delay(poll_seconds, delay, reports)
-            try:
-                await asyncio.wait_for(event.wait(), timeout=delay)
+            signature = _scheduler_checkpoint_signature(reports)
+            progressed = _scheduler_made_progress(reports, previous, signature)
+            if signature is not None:
+                previous = signature
+            delay = _next_poll_delay(poll_seconds, delay, reports, progressed=progressed)
+            stalled = not progressed and (reports is None or bool(reports))
+            if stalled:
+                _count("scheduler_no_progress_backoff")
+            if await _wait_scheduler_wave(event, delay, stalled=stalled):
                 delay = poll_seconds
-            except asyncio.TimeoutError:
-                pass
     finally:
         try:
             watcher.close()
