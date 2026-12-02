@@ -655,7 +655,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         async def lost(bid, args):
             self.calls.append(bid)
             raise OSError("lost")
-        await w.advance(self.id, lost, self.submit, identify_readback=lambda _: "1"*64)
+        await w.advance(self.id, self.submit, lost, identify_readback=lambda _: "1"*64)
         report = await w.advance(other, self.submit, self.submit, identify_readback=lambda _: "1"*64)
         self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
         self.assertEqual(w.inspect(self.id)["nodes"]["a"]["state"], "unknown")

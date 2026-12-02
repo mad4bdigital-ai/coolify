@@ -747,7 +747,7 @@ digest = hashlib.sha256(data).hexdigest()
 
 async def ssh(target, command, *, max_output=8192, timeout_seconds=None):
     assert timeout_seconds is not None and timeout_seconds > 0
-    if command.startswith("realpath "):
+    if command == "test -d /fixture/site/wp-content/uploads && realpath -e -- /fixture/site/wp-content/uploads":
         return "/fixture/site/wp-content/uploads"
     if command.endswith("option get home"):
         return scope["origin"]
