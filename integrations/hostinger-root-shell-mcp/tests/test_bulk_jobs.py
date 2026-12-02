@@ -39,6 +39,29 @@ class BulkJobTests(unittest.TestCase):
                 shell_jobs.start_batch(self.batch_id, self.jobs[:1])
         self.assertEqual(spawn.call_count, 2)
 
+    def test_conflict_reports_original_identity_without_disclosing_or_dispatching(self):
+        first_identity = {"contract": "registry.direct-root-shell.v1", "command": "secret-first"}
+        second_identity = {"contract": "registry.direct-root-shell.v1", "command": "secret-second"}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            first = shell_jobs.start_batch(self.batch_id, self.jobs[:1], request_identity=first_identity)
+            manifest_path = shell_jobs._batch_path(self.batch_id) / "manifest.json"
+            before = manifest_path.read_bytes()
+            for call in (lambda: shell_jobs.replay_batch(self.batch_id, second_identity),
+                         lambda: shell_jobs.start_batch(self.batch_id, self.jobs[:1], request_identity=second_identity)):
+                with self.assertRaises(shell_jobs.BatchConflict) as captured:
+                    call()
+                response = captured.exception.response()
+                self.assertEqual(response["existing_job_id"], first["items"][0]["job_id"])
+                self.assertEqual(response["existing_request_contract"], first_identity["contract"])
+                self.assertEqual(response["recovery"]["batch_id"], self.batch_id)
+                self.assertFalse(response["conflicting_request_dispatched"])
+                self.assertFalse(response["automatic_retry"])
+                self.assertNotIn("secret-", json.dumps(response))
+            self.assertEqual(manifest_path.read_bytes(), before)
+            self.assertEqual(shell_jobs.replay_batch(self.batch_id, first_identity)["items"][0]["job_id"],
+                             first["items"][0]["job_id"])
+        self.assertEqual(spawn.call_count, 1)
+
     def test_storage_rejection_is_per_item_and_persisted(self):
         disk = type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()
         with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(shell_jobs.subprocess, "Popen") as spawn:

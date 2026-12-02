@@ -64,6 +64,21 @@ class SyncDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await handler("fixture", "fixture", 60, "../bad"))["error"], "invalid_request_id")
         start.assert_not_called()
 
+    async def test_real_conflict_returns_safe_recovery_reference(self):
+        handler = load_handler()
+        conflict = shell_jobs.BatchConflict({"batch_id": ID, "job_ids": [JOB],
+            "request_contract": "registry.direct-root-shell.v1"},
+            {"contract": "registry.direct-root-shell.v1", "command": "private"})
+        with patch.object(shell_jobs, "replay_batch", side_effect=conflict), patch.object(
+                shell_jobs, "start_batch") as start:
+            result = await handler("private", "fixture", 60, ID)
+        self.assertEqual(result["existing_job_id"], JOB)
+        self.assertEqual(result["recovery"]["tool"], "get_job_batch")
+        self.assertFalse(result["conflicting_request_dispatched"])
+        self.assertFalse(result["automatic_retry"])
+        self.assertNotIn("private", str(result))
+        start.assert_not_called()
+
     async def test_receipt_read_error_is_redacted_and_recoverable(self):
         handler = load_handler()
         with patch.object(shell_jobs, "replay_batch", return_value=report()), patch.object(

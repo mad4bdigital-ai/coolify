@@ -372,7 +372,7 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
     Omitting it retains the legacy standalone job contract.
     """
     import re
-    from shell_jobs import start, start_batch, replay_batch, recover_single_request
+    from shell_jobs import start, start_batch, replay_batch, recover_single_request, BatchConflict
     if not command or not command.strip():
         return {"error": "command is empty"}
     if "\x00" in command:
@@ -398,6 +398,8 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
                    "timeout_seconds": timeout_seconds, "key_name": key_name}
             start_batch(request_id, [job], request_identity=identity, page_limit=1)
         return recover_single_request(request_id)
+    except BatchConflict as exc:
+        return {**exc.response(), "request_id": request_id}
     except ValueError as exc:
         return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "execution_state_unconfirmed",
                 "request_id": request_id, "automatic_retry": False}
@@ -418,7 +420,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
     Batch members are independent and may execute concurrently, not in order.
     """
     import math
-    from shell_jobs import BatchError, replay_batch, start_batch, readback_duration_history
+    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history
     from remote_transport import validate_readback_timeout
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
@@ -480,7 +482,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
         return await asyncio.to_thread(start_batch, batch_id, prepared, request_identity=identity,
                                        page_limit=page_size, timing_contexts=contexts)
     except BatchError as exc:
-        return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+        return batch_error_response(exc, batch_id)
     except ValueError:
         return {"error": "batch_preparation_invalid", "batch_id": batch_id, "automatic_retry": False}
     except OSError:
@@ -627,7 +629,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
-    from shell_jobs import BatchError, replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
+    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
     from remote_transport import (readback_operation_spec, readback_timeout_policy,
                                   resolve_readback_timeout, validate_readback_timeout,
                                   prepare_durable_readback, validate_inventory_operation)
@@ -715,7 +717,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
         return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity,
                                        page_limit=page_size, timing_contexts=contexts)
     except BatchError as exc:
-        return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+        return batch_error_response(exc, batch_id)
     except ValueError:
         return {"error": "batch_preparation_invalid", "batch_id": batch_id, "automatic_retry": False}
     except OSError:
@@ -1059,7 +1061,7 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
     """
     import uuid
     import time
-    from shell_jobs import replay_batch, start_batch, direct_result
+    from shell_jobs import replay_batch, start_batch, direct_result, BatchConflict
     if not command or not command.strip():
         return {"error": "command is empty"}
     if "\x00" in command:
@@ -1113,9 +1115,11 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
                 return {**base, **result, "wait_budget_exhausted": True,
                         "execution_continues_or_unknown": True}
             await asyncio.sleep(.25)
+    except BatchConflict as exc:
+        return {**exc.response(), "request_id": request_id}
     except ValueError as exc:
         if str(exc) == "batch_id_conflict":
-            return {"error": "batch_id_conflict", "request_id": request_id}
+            return {"error": "batch_id_conflict", "request_id": request_id, "automatic_retry": False}
         logger.error("exec_root_shell failure stage=%s exception_type=%s", stage, type(exc).__name__)
         return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
     except Exception as exc:

@@ -2702,6 +2702,48 @@ class BatchError(ValueError):
     """Stable, non-sensitive batch lifecycle error code."""
 
 
+def _request_contract(identity):
+    # Never store arbitrary caller-controlled strings as diagnostic metadata.
+    value = identity.get("contract") if isinstance(identity, dict) else None
+    return value if value in (
+        "registry.direct-root-shell.v1", "registry.async-root-shell.v1",
+        "registry.root-shell-batch.v1", "registry.scoped-readback-batch.v1",
+        "registry.native-workflow-batch.v1") else "unclassified"
+
+
+class BatchConflict(BatchError):
+    """Exact immutable identity mismatch; the conflicting intent was not sent."""
+    def __init__(self, manifest, incoming_identity):
+        super().__init__("batch_id_conflict")
+        self.batch_id = manifest["batch_id"]
+        self.member_count = len(manifest["job_ids"])
+        self.existing_contract = _request_contract({"contract": manifest.get("request_contract")})
+        self.incoming_contract = _request_contract(incoming_identity)
+        self.created_at = manifest.get("created_at")
+        # Do not carry raw command, parameters or request fingerprints.
+        self.single_member = manifest["job_ids"][0] if self.member_count == 1 else None
+
+    def response(self):
+        return {"error": "batch_id_conflict", "batch_id": self.batch_id,
+                "reason": "existing_batch_bound_to_different_request",
+                "existing_member_count": self.member_count,
+                "existing_request_contract": self.existing_contract,
+                "submitted_request_contract": self.incoming_contract,
+                "existing_created_at": self.created_at,
+                "existing_job_id": self.single_member,
+                "conflicting_request_dispatched": False,
+                "original_batch_preserved": True, "automatic_retry": False,
+                "recovery": {"tool": "get_job_batch", "batch_id": self.batch_id,
+                             "single_request_tool": "get_shell_request" if self.single_member else None,
+                             "new_request_requires_distinct_id": True}}
+
+
+def batch_error_response(exc, batch_id):
+    if isinstance(exc, BatchConflict):
+        return exc.response()
+    return {"error": str(exc), "batch_id": batch_id, "automatic_retry": False}
+
+
 def _batch_path(batch_id):
     # Preserve the published opaque-ID contract, independently of job IDs.
     if (not isinstance(batch_id, str) or len(batch_id) != 32
@@ -2850,7 +2892,7 @@ def replay_batch(batch_id, request_identity, *, page_limit=None):
             return None
         raise
     if manifest["request_sha256"] != _batch_request_digest(request_identity):
-        raise BatchError("batch_id_conflict")
+        raise BatchConflict(manifest, request_identity)
     return batch_status(batch_id, limit=page_limit)
 
 
@@ -2995,7 +3037,8 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
             raise ValueError("invalid_prepared_job")
     if timing_contexts is not None and (not isinstance(timing_contexts, list) or len(timing_contexts) != len(jobs)):
         raise ValueError("invalid_timing_contexts")
-    digest = _batch_request_digest(jobs if request_identity is None else request_identity)
+    identity = jobs if request_identity is None else request_identity
+    digest = _batch_request_digest(identity)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.parent.mkdir(mode=0o700, exist_ok=True)
     # Claim and publish intent before any worker can start. An interrupted
@@ -3006,12 +3049,13 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
         if directory.exists():
             manifest = _load_batch_manifest(batch_id)
             if manifest["request_sha256"] != digest:
-                raise BatchError("batch_id_conflict")
+                raise BatchConflict(manifest, identity)
             return batch_status(batch_id, limit=page_limit)
         identifiers = [uuid.uuid4().hex for _ in jobs]
         _publish_batch_manifest(directory, {
             "contract": "registry.durable-job-batch.v1",
             "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,
+            "request_contract": _request_contract(identity),
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
         os.fsync(fd)
