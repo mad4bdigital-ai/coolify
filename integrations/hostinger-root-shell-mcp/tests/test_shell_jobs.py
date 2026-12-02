@@ -82,6 +82,74 @@ class DurableJobTests(unittest.TestCase):
             self.assertIn("END_MARKER", result["stdout"])
             self.assertLessEqual((Path(tmp) / job["job_id"] / "stdout.log").stat().st_size, shell_jobs.MAX_LOG_BYTES)
 
+    def test_restart_preserves_running_worker_across_fresh_interpreter(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            started = shell_jobs.start([sys.executable, "-c",
+                "import time; time.sleep(2); print('survived restart')"], 15, "fixture")
+            job = Path(tmp) / started["job_id"]
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if shell_jobs.status(job.name).get("local_worker_identity_observed"):
+                    break
+                time.sleep(.02)
+            self.assertTrue(shell_jobs.status(job.name).get("local_worker_identity_observed"))
+            # Fail the fixture if recovery attempts any remote cancellation.
+            source = Path(shell_jobs.__file__).resolve().parent
+            script = ("import json, shell_jobs; from unittest.mock import patch; "
+                      "p=patch.object(shell_jobs.subprocess,'run',side_effect=AssertionError('unexpected cancel')); "
+                      "p.start(); print(json.dumps(shell_jobs.recover_active_jobs()))")
+            result = subprocess.run([sys.executable, "-c", script], cwd=source,
+                                    env={**os.environ, "SHELL_JOB_DIRECTORY": tmp},
+                                    capture_output=True, text=True, timeout=8, check=True)
+            recovered = json.loads(result.stdout)
+            self.assertEqual(recovered["preserved_active"], 1)
+            self.assertEqual(recovered["uncertain"], 0)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                state = shell_jobs.status(job.name)
+                if state["state"] == "completed":
+                    break
+                time.sleep(.05)
+            self.assertEqual(state["state"], "completed")
+            self.assertEqual(state["stdout"], "survived restart\\n")
+
+    def test_restart_worker_identity_requires_matching_boot_namespace_and_start(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            self.assertTrue(shell_jobs._restart_worker_observed(job, metadata))
+            for field, value in (("boot_id", "other"), ("pid_namespace", "other"),
+                                 ("start_ticks", identity["start_ticks"] + 1)):
+                self.assertFalse(shell_jobs._restart_worker_observed(job,
+                    {**metadata, "worker_identity": {**identity, field: value}}))
+            (job / "worker.pid").write_text(str(identity["pid"] + 1))
+            self.assertFalse(shell_jobs._restart_worker_observed(job, metadata))
+            (job / "worker.pid").write_text(str(identity["pid"]))
+            with patch.object(shell_jobs, "_worker_identity", return_value=(identity, "Z")):
+                self.assertFalse(shell_jobs._restart_worker_observed(job, metadata))
+
+    def test_restart_preserves_verified_native_and_inventory_workers(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            for index, kind in enumerate(("native", "inventory")):
+                job = Path(tmp) / format(index + 1, "032x")
+                job.mkdir()
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                    "worker_identity": identity, "job_kind": kind})
+                shell_jobs._write(job / "input.json", {kind: {}, "timeout": 20})
+            with patch.object(shell_jobs, "_request_inventory_stop") as stop, \
+                 patch.object(shell_jobs.subprocess, "run") as remote:
+                report = shell_jobs.recover_active_jobs()
+            self.assertEqual(report["preserved_active"], 2)
+            self.assertEqual(report["uncertain"], 0)
+            stop.assert_not_called()
+            remote.assert_not_called()
+            self.assertFalse(any(Path(tmp).glob("*/result.json")))
+
     def test_startup_recovery_marks_remote_gone(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 6})()):

@@ -1327,11 +1327,30 @@ def run_worker(job_id):
                                     "failure_stage": "worker_runtime",
                                     "local_worker_exit_verified": False})
 
+def _restart_worker_observed(directory, metadata):
+    """Preserve a matching live worker; never infer remote completion from it."""
+    recorded = metadata.get("worker_identity")
+    if (metadata.get("job_id") != directory.name or metadata.get("state") != "running"
+            or not isinstance(recorded, dict) or type(recorded.get("pid")) is not int
+            or recorded["pid"] <= 1):
+        return False
+    try:
+        # The worker writes its own identity before executing. The parent
+        # PID marker may be absent if admission was interrupted after spawn.
+        marker = directory / "worker.pid"
+        if marker.exists() and int(marker.read_text()) != recorded["pid"]:
+            return False
+        identity, process_state = _worker_identity(recorded["pid"])
+        return recorded == identity and process_state not in ("Z", "X", "x")
+    except (OSError, ValueError, IndexError, TypeError):
+        return False
+
+
 def recover_active_jobs():
-    """Fail closed after MCP restart: terminate orphaned remote jobs and persist outcome."""
+    """Preserve observed live workers; reconcile genuinely orphaned jobs without replay."""
     if not ROOT.is_dir():
-        return {"scanned": 0, "recovered": 0, "uncertain": 0}
-    scanned = recovered = uncertain = 0
+        return {"scanned": 0, "recovered": 0, "uncertain": 0, "preserved_active": 0}
+    scanned = recovered = uncertain = preserved_active = 0
     for directory in ROOT.iterdir():
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -1356,6 +1375,16 @@ def recover_active_jobs():
                 uncertain += 1
                 continue
             scanned += 1
+            if _restart_worker_observed(directory, current):
+                # Registry restarts are not cancellation requests. This
+                # observation says nothing about remote process completion.
+                preserved_active += 1
+                continue
+            # A worker could have published a terminal receipt while its
+            # identity was being inspected. The first receipt is authoritative.
+            if (directory / "result.json").exists():
+                recovered += 1
+                continue
             payload = json.loads(input_file.read_text())
             if "native" in payload:
                 _publish_result(directory, {"state": "recovery_required", "recovery_error": "native_interrupted",
@@ -1393,7 +1422,8 @@ def recover_active_jobs():
             _publish_result(directory, {
                 "state": "recovery_required", "recovery_error": type(exc).__name__
             })
-    return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
+    return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain,
+            "preserved_active": preserved_active}
 
 
 
