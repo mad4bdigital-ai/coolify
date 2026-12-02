@@ -62,6 +62,44 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    async def test_retention_preserves_checkpoint_and_active_fence(self):
+        self.create([read("a"), read("b", ("a",))])
+        await self.advance()
+        a = self.calls[0]
+        self.finish(a)
+        await self.advance()
+        b = self.calls[1]
+        directory = w._directory(self.id)
+        terminal = directory / ("dispatch-" + a + ".lock")
+        active = directory / ("dispatch-" + b + ".lock")
+        before = (directory / "checkpoint.json").read_bytes()
+        self.assertEqual(w.maintain_retention(0)["counts"]["eligible"], 1)
+        self.assertTrue(terminal.exists())
+        with w._dispatch_fence(directory, {"batch_id": a}):
+            report = w.maintain_retention(0, True)
+            self.assertEqual(report["counts"]["locked"], 1)
+            self.assertTrue(terminal.exists())
+        report = w.maintain_retention(0, True)
+        self.assertEqual(report["counts"]["removed"], 1)
+        self.assertEqual(report["counts"]["retained_unsettled"], 1)
+        self.assertFalse(terminal.exists())
+        self.assertTrue(active.exists())
+        self.assertEqual((directory / "checkpoint.json").read_bytes(), before)
+        self.assertEqual(w.maintain_retention(0, True)["counts"]["removed"], 0)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_retention_rejects_invalid_policy_and_keeps_corrupt_plan(self):
+        self.create([read("a")])
+        await self.advance()
+        directory = w._directory(self.id)
+        fence = directory / ("dispatch-" + self.calls[0] + ".lock")
+        (directory / "checkpoint.json").write_text("{")
+        self.assertEqual(w.maintain_retention(0, True)["counts"]["invalid_plans"], 1)
+        self.assertTrue(fence.exists())
+        for age, apply in ((-1, True), (True, False), (0, 1)):
+            with self.assertRaisesRegex(ValueError, "invalid_workflow_retention_policy"):
+                w.maintain_retention(age, apply)
+
     async def test_telemetry_counts_dispatch_without_request_data(self):
         from collections import Counter
         import json

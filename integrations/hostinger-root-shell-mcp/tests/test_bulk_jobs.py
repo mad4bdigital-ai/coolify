@@ -197,6 +197,20 @@ class BulkJobTests(unittest.TestCase):
         self.assertNotIn("private fixture", json.dumps(report))
         self.assertFalse(report["summary"]["application_effect_verified"])
 
+    def test_legacy_scoped_readback_retains_stdout_without_stream_digest(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        metadata = json.loads((job / "status.json").read_text())
+        metadata["job_kind"] = "scoped_readback"
+        shell_jobs._write(job / "status.json", metadata)
+        shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "completed", "exit_code": 0})
+        (job / "stdout.log").write_bytes(b"legacy fixture")
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertEqual((job / "stdout.log").read_bytes(), b"legacy fixture")
+        self.assertFalse((shell_jobs._batch_path(self.batch_id) / (job.name + ".archived.json")).exists())
+
     def _completed_native_batch(self, *, verified=True):
         import native_operations as native
         request = {"operation": "artifact_delivery", "target_id": "fixture",

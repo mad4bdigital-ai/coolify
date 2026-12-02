@@ -878,6 +878,22 @@ def get_adaptive_workflow_telemetry() -> dict:
 
 
 @server.tool()
+def maintain_adaptive_workflow_retention(min_age_seconds: int = 86400, apply: bool = False) -> dict:
+    """Preview or reclaim unlocked successful workflow dispatch fences locally.
+
+    Keeps checkpoints, manifests, receipts and unsettled claims; no SSH.
+    """
+    from adaptive_workflow import maintain_retention
+    try:
+        return maintain_retention(min_age_seconds, apply)
+    except ValueError as exc:
+        return {"error": str(exc) if str(exc) in ("invalid_workflow_retention_policy",
+                "workflow_coordinator_busy") else "workflow_retention_unavailable"}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_retention_unavailable"}
+
+
+@server.tool()
 def get_adaptive_workflow(plan_id: str) -> dict:
     """Read a saved workflow checkpoint and receipts; no dispatch or secret arguments."""
     from adaptive_workflow import inspect

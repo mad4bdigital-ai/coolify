@@ -2289,6 +2289,12 @@ def _archive_batch_completion(batch_id, job_id):
             record["evidence_sha256"] = _batch_request_digest(record)
         elif evidence.get("application_effect_state") != "UNKNOWN":
             return False
+        elif data.get("job_kind") == "scoped_readback" and (
+                not _valid_stream_evidence(evidence.get("complete_streams"))
+                or evidence.get("local_streams_drained") is not True):
+            # Legacy acceptance still needs retained stdout; a v1 archive
+            # cannot prove its digest after the live record disappears.
+            return False
         elif _valid_stream_evidence(evidence.get("complete_streams")):
             record["contract"] = "registry.batch-archived-evidence.v2"
             record["evidence_sha256"] = _batch_request_digest(record)

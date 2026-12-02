@@ -426,6 +426,77 @@ def inspect(plan_id):
     return _view(_load(_directory(plan_id)))
 
 
+def maintain_retention(min_age_seconds=86400, apply=False):
+    """Reclaim only unlocked successful dispatch fences; preserve durable evidence."""
+    if type(min_age_seconds) is not int or min_age_seconds < 0 or type(apply) is not bool:
+        raise ValueError("invalid_workflow_retention_policy")
+    counts = Counter(eligible=0, removed=0, retained_unsettled=0, locked=0,
+                     too_recent=0, invalid_plans=0, invalid_fences=0)
+    base = jobs.ROOT / "_workflows"
+    if base.is_dir():
+        with _lock():
+            now = time.time()
+            for directory in base.iterdir():
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                try:
+                    jobs._path(directory.name)
+                except ValueError:
+                    continue
+                try:
+                    record = _load(directory)
+                except (OSError, ValueError, KeyError, TypeError):
+                    counts["invalid_plans"] += 1
+                    continue
+                removed = False
+                for node in record["nodes"].values():
+                    for attempt in node["attempts"]:
+                        path = directory / ("dispatch-" + attempt["batch_id"] + ".lock")
+                        try:
+                            fd = _fence_fd(directory, attempt)
+                        except FileNotFoundError:
+                            continue
+                        except (OSError, ValueError):
+                            counts["invalid_fences"] += 1
+                            continue
+                        try:
+                            if node["state"] not in SUCCESS or attempt["state"] not in SUCCESS:
+                                counts["retained_unsettled"] += 1
+                                continue
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                counts["locked"] += 1
+                                continue
+                            info = os.fstat(fd)
+                            current = path.stat(follow_symlinks=False)
+                            if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+                                counts["invalid_fences"] += 1
+                                continue
+                            if now - info.st_mtime < min_age_seconds:
+                                counts["too_recent"] += 1
+                                continue
+                            counts["eligible"] += 1
+                            if apply:
+                                path.unlink()
+                                removed = True
+                                counts["removed"] += 1
+                        except OSError:
+                            counts["invalid_fences"] += 1
+                        finally:
+                            os.close(fd)
+                if removed:
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+    return {"contract": "registry.workflow-retention.v1", "apply": apply,
+            "min_age_seconds": min_age_seconds, "counts": dict(counts),
+            "checkpoints_removed": 0, "receipts_removed": 0,
+            "execution_dispatched": False, "remote_readback_performed": False}
+
+
 def _capacity(max_parallel):
     data = jobs.resource_status(include_compute=True)
     compute = data.get("compute", {})
