@@ -308,6 +308,33 @@ def parse_docker_inventory(raw):
     return [containers[key] for key in sorted(containers)]
 
 
+
+
+def docker_projection_delta(first, second):
+    """Describe differences between internally validated native projections."""
+    old = {row["id"]: row for row in first}
+    new = {row["id"]: row for row in second}
+    added = sorted(new.keys() - old.keys())
+    removed = sorted(old.keys() - new.keys())
+    changed = []
+    sources, volumes = set(), set()
+    for identity in sorted(old.keys() | new.keys()):
+        before, after = old.get(identity), new.get(identity)
+        if before == after:
+            continue
+        if before is not None and after is not None:
+            changed.append({"id": identity, "state_changed": before["state"] != after["state"],
+                            "mounts_changed": before["mounts"] != after["mounts"]})
+        for row in (before, after):
+            if row is not None:
+                sources.update(m["source"] for m in row["mounts"] if m["source"].startswith("/"))
+                volumes.update(m["name"] for m in row["mounts"] if m["type"] == "volume")
+    return {"added": added, "removed": removed, "changed": changed,
+            "affected_mount_sources": sorted(sources),
+            "affected_volume_names": sorted(volumes),
+            "dependency_absence_verified": False}
+
+
 async def observe_root_docker_inventory(execute, key_name="", request_id=""):
     """Use existing root SSH receipts; no caller-selected socket or command."""
     import json
@@ -338,7 +365,8 @@ async def observe_root_docker_inventory(execute, key_name="", request_id=""):
     except (ValueError, TypeError):
         return {**base, "reason": "invalid_docker_inventory"}
     if first != containers:
-        return {**base, "state": "SNAPSHOT_UNSTABLE", "reason": "docker_projection_changed"}
+        return {**base, "state": "SNAPSHOT_UNSTABLE", "reason": "docker_projection_changed",
+                "delta": docker_projection_delta(first, containers)}
     digest = hashlib.sha256(json.dumps(containers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {**base, "state": "OBSERVED", "snapshot_consistent": True, "containers": containers,
             "container_count": len(containers), "observation_sha256": digest}
