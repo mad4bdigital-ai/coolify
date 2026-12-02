@@ -935,8 +935,8 @@ def _semantic_readback_identity(identify_readback, args):
         return None
 
 
-def _observation_requests(record, submit_native):
-    """Snapshot only currently eligible, distinct scoped readbacks."""
+def _observation_requests(record, submit_native, *, include_native_requests=False):
+    """Snapshot only eligible scopes; optionally retain native intents for dependency planning."""
     from native_operations import ready, provider
     budget, capacity = _capacity(None)
     records = list(_workflow_records())
@@ -948,8 +948,9 @@ def _observation_requests(record, submit_native):
     if plan_limit is not None:
         slots = min(slots, plan_limit - sum(c[0] == record["plan_id"] for c in active))
     if slots <= 0:
-        return []
+        return ([], []) if include_native_requests else []
     keys = {}
+    native_requests = []
     for task in record["intent"]["tasks"]:
         name = task["id"]
         node = record["nodes"][name]
@@ -969,7 +970,34 @@ def _observation_requests(record, submit_native):
                 continue
         key = (args["target_id"], args["scope_id"])
         keys.setdefault(key, kind == "native")
-    return list(keys)
+        if kind == "native" and include_native_requests:
+            native_requests.append((name, {k: v for k, v in args.items() if k != "timeout_seconds"}))
+    return (list(keys), native_requests) if include_native_requests else list(keys)
+
+
+def _dependency_observation_plan(native_requests):
+    """Resolve registered intents outside the coordinator lock; coalesce by host group."""
+    from native_operations import dependency_observation_request
+    groups, unresolved = {}, {}
+    for name, request in native_requests:
+        try:
+            result = dependency_observation_request(request)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+            unresolved[name] = "dependency_scope_unavailable"
+            continue
+        if result.get("state") != "RESOLVED":
+            unresolved[name] = result.get("reason", "dependency_scope_unavailable")
+            continue
+        group = groups.setdefault(result["resource_group"], {"paths": set(), "volume_names": set(), "tasks": {}})
+        group["paths"].update(result["paths"])
+        group["volume_names"].update(result["volume_names"])
+        group["tasks"][name] = {"target_id": result["target_id"], "scope_id": result["scope_id"],
+                                "paths": result["paths"], "volume_names": result["volume_names"]}
+    return {"groups": [{"resource_group": identity, "paths": sorted(group["paths"]),
+                        "volume_names": sorted(group["volume_names"]), "tasks": group["tasks"]}
+                       for identity, group in sorted(groups.items())],
+            "unresolved": unresolved, "dependency_absence_verified": False,
+            "dispatch_authorized": False}
 
 
 _TELEMETRY_REASONS = frozenset({
@@ -1094,6 +1122,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
     _count("advance_autonomous" if autonomous else "advance_manual")
     directory = _directory(plan_id)
     observations = {}
+    dependency_plan = {"groups": [], "unresolved": {}, "dependency_absence_verified": False, "dispatch_authorized": False}
     snapshot_revision = None
     if observe_remote:
         # Only local checkpoint work is protected by this first lock.
@@ -1103,7 +1132,8 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                 return _view(record)
             _refresh_workflows(directory, record)
             snapshot_revision = record["revision"]
-            keys = _observation_requests(record, submit_native)
+            keys, native_requests = _observation_requests(record, submit_native, include_native_requests=True)
+        dependency_plan = _dependency_observation_plan(native_requests)
         from remote_resources import dispatch_limit
         for target_id, scope_id in keys:
             try:
@@ -1314,6 +1344,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                                                     "remote_process_tree_verified": False, **capacity,
                                                     "remote_capacity_verified": False,
                                                     "remote_observations": list(observations.values()),
+                                                    "dependency_observation_plan": dependency_plan,
                                                     "remote_accounting_scope": "exact_enrolled_host_group_and_known_external_readbacks"}}
 
 
