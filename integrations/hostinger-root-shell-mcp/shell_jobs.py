@@ -1712,6 +1712,8 @@ def _reconcile_remote_execution(directory, data, evidence, issues):
 def status(job_id, *, include_logs=True):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
+    if not isinstance(data, dict):
+        raise ValueError("invalid_status")
     receipt_present, record_issues = _merge_job_receipt(directory, data)
     if not receipt_present:
         pidfile = directory / "worker.pid"
