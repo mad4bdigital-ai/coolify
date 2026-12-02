@@ -211,6 +211,24 @@ capacity_unreadable and a null capacity; the reported counts are observations,
 not a complete readiness verdict. An inaccessible record store is reported
 separately. Neither condition changes execution admission or retries.
 
+## SSH reliability scope
+
+The reliability extension builds on the existing direct and durable SSH
+interfaces. It does not require an adaptive dispatcher, distributed resource
+graph, custom scheduler, or a second operating-system resource manager.
+Treat these as out of scope unless a measured operational problem justifies
+a separately reviewed change. Preserve the existing resource bounds,
+immutable receipts, cancellation evidence and independent application readback.
+Offline acceptance and live operational acceptance are distinct.
+
+Bulk work is a separate requirement from transport reliability. Grouping
+requests does not create execution authority: each operation must retain
+its existing operation-specific validation, authorization, resource checks and
+individual result. Denied or uncertain operations must not be automatically
+resubmitted through a different channel. Bulk submission is not implemented
+by this extension; no new general-purpose shell submission or dispatch
+interface is introduced.
+
 ## Responsibility boundary
 
 Registry owns transport, existing authorization and target scope enforcement,
