@@ -1003,6 +1003,37 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["nodes"]["affected"]["attempts"], [])
         self.assertEqual(self.calls, [])
 
+    def test_dependency_plan_coalesces_by_host_and_preserves_task_scope(self):
+        requests = [("one", {"fixture": 1}), ("two", {"fixture": 2}),
+                    ("three", {"fixture": 3}), ("unknown", {"fixture": 4})]
+        def resolved(request):
+            n = request["fixture"]
+            if n == 4:
+                return {"state": "UNAVAILABLE", "reason": "dependency_scope_not_registered"}
+            return {"state": "RESOLVED", "resource_group": "host-a" if n < 3 else "host-b",
+                    "target_id": "target-" + str(n), "scope_id": "scope-" + str(n),
+                    "paths": ["/shared", "/tree-" + str(n)], "volume_names": ["volume-a"]}
+        with patch("native_operations.dependency_observation_request", side_effect=resolved):
+            plan = w._dependency_observation_plan(requests)
+        self.assertEqual(len(plan["groups"]), 2)
+        self.assertEqual(plan["groups"][0]["paths"], ["/shared", "/tree-1", "/tree-2"])
+        self.assertEqual(plan["groups"][0]["volume_names"], ["volume-a"])
+        self.assertEqual(set(plan["groups"][0]["tasks"]), {"one", "two"})
+        self.assertEqual(plan["groups"][1]["paths"], ["/shared", "/tree-3"])
+        self.assertEqual(plan["unresolved"], {"unknown": "dependency_scope_not_registered"})
+        self.assertFalse(plan["dependency_absence_verified"])
+        self.assertFalse(plan["dispatch_authorized"])
+
+    def test_dependency_plan_isolates_resolver_failure(self):
+        with patch("native_operations.dependency_observation_request",
+                   side_effect=[ValueError("private fixture"), {"state": "RESOLVED",
+                       "resource_group": "host-a", "target_id": "target", "scope_id": "scope",
+                       "paths": ["/tree"], "volume_names": []}]):
+            plan = w._dependency_observation_plan([("failed", {}), ("other", {})])
+        self.assertEqual(plan["unresolved"], {"failed": "dependency_scope_unavailable"})
+        self.assertEqual(set(plan["groups"][0]["tasks"]), {"other"})
+        self.assertNotIn("private fixture", str(plan))
+
     async def test_remote_unavailable_does_not_imply_unlimited_slots(self):
         from unittest.mock import AsyncMock
         self.create([read("a"), read("b")])
