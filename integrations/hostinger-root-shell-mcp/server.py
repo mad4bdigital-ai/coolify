@@ -4,6 +4,7 @@ Do not expose this MCP server directly; place it behind the OAuth proxy.
 Each invocation is a fresh remote bash process (not a persistent terminal).
 """
 import asyncio
+import logging
 import base64
 import binascii
 import hashlib
@@ -353,16 +354,27 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
         "-i", str(keys[key_name]),
         "root@" + HOST, remote,
     ]
-    process = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
+    logger = logging.getLogger(__name__)
+    stage = "process_creation"
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        timed_out = False
-    except asyncio.TimeoutError:
-        process.kill()
-        stdout, stderr = await process.communicate()
-        timed_out = True
+        process = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stage = "output_collection"
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+            timed_out = False
+        except asyncio.TimeoutError:
+            stage = "timeout_cleanup"
+            process.kill()
+            stdout, stderr = await process.communicate()
+            timed_out = True
+    except Exception as exc:
+        # Preserve the original failure and avoid logging command text, key
+        # paths, raw exception messages, or captured command output.
+        logger.error("exec_root_shell failure stage=%s exception_type=%s",
+                     stage, type(exc).__name__)
+        raise
     return {
         "exit_code": process.returncode,
         "timed_out": timed_out,
