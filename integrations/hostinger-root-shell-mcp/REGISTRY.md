@@ -369,3 +369,6 @@ The MCP batch tools default to 100 member records per response; the page size ca
 
 
 Short-lived remote commands may finish before their process identity is readable. The wrapper now waits for the child even when the identity observation fails, preserving the actual exit status. In that case cancellation evidence remains unavailable; no remote termination or application effect is inferred. Offline tests exercise local durable workers with mixed exit statuses and a simulated missing process identity. No live SSH target is used by these tests.
+
+
+Startup recovery now applies the existing strict job-directory identity validation and skips symbolic links and non-job directories. A conflicting job ID in a status record is counted as uncertain and does not trigger remote cancellation. The existing fail-closed recovery policy for legitimate active jobs is unchanged. Offline tests verify mixed completion/recovery evidence and replay from a fresh Python interpreter after actual local worker completion. These tests do not restart the deployed MCP service or contact a live SSH host.

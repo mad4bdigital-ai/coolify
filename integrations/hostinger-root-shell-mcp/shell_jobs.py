@@ -901,7 +901,10 @@ def recover_active_jobs():
         return {"scanned": 0, "recovered": 0, "uncertain": 0}
     scanned = recovered = uncertain = 0
     for directory in ROOT.iterdir():
-        if not directory.is_dir() or len(directory.name) != 32:
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+        except (ValueError, FileNotFoundError):
             continue
         status_file = directory / "status.json"
         input_file = directory / "input.json"
@@ -913,7 +916,12 @@ def recover_active_jobs():
             continue
         try:
             current = json.loads(status_file.read_text())
-            if current.get("state") not in ("queued", "running"):
+            if not isinstance(current, dict) or current.get("state") not in ("queued", "running"):
+                continue
+            if current.get("job_id", directory.name) != directory.name:
+                # Do not dispatch cancellation from contradictory identity evidence.
+                scanned += 1
+                uncertain += 1
                 continue
             scanned += 1
             payload = json.loads(input_file.read_text())

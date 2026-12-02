@@ -267,3 +267,71 @@ class BulkJobTests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr.decode("utf-8", "replace"))
                 marker = Path(home) / ".mad4b-shell-jobs" / format(index, "032x") / "process"
                 self.assertFalse(marker.exists())
+
+    def test_fresh_interpreter_recovers_batch_without_redispatch(self):
+        import os
+        import subprocess
+        import sys
+        import time
+        job = {"argv": [sys.executable, "-c", "print('restart fixture')"],
+               "timeout_seconds": 10, "key_name": "fixture"}
+        with patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            first = shell_jobs.start_batch(self.batch_id, [job])
+        job_id = first["items"][0]["job_id"]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if shell_jobs.batch_status(self.batch_id)["summary"]["all_reported_completed"]:
+                break
+            time.sleep(.05)
+        self.assertTrue(shell_jobs.batch_status(self.batch_id)["summary"]["all_reported_completed"])
+        program = (
+            "import json, shell_jobs; "
+            "from unittest.mock import patch; "
+            "from sys import argv; "
+            "with_payload = json.loads(argv[2]); "
+            "print(json.dumps([shell_jobs.recover_active_jobs(), "
+            "shell_jobs.start_batch(argv[1], with_payload)]))"
+        )
+        env = {**os.environ, "SHELL_JOB_DIRECTORY": str(shell_jobs.ROOT)}
+        result = subprocess.run([sys.executable, "-c", program, self.batch_id, json.dumps([job])],
+                                cwd=str(Path(shell_jobs.__file__).parent), env=env,
+                                check=True, capture_output=True, text=True, timeout=15)
+        recovered, report = json.loads(result.stdout)
+        self.assertEqual(recovered["scanned"], 0)
+        self.assertTrue(report["summary"]["all_reported_completed"])
+        self.assertEqual(report["items"][0]["job_id"], job_id)
+        self.assertEqual(len([p for p in shell_jobs.ROOT.iterdir() if len(p.name) == 32]), 1)
+
+    def test_startup_recovery_ignores_foreign_and_conflicting_job_records(self):
+        with tempfile.TemporaryDirectory() as external:
+            root = shell_jobs.ROOT
+            foreign = root / ("z" * 32)
+            foreign.mkdir()
+            conflicting = root / ("b" * 32)
+            conflicting.mkdir()
+            link = root / ("c" * 32)
+            link.symlink_to(external, target_is_directory=True)
+            for directory in (foreign, conflicting, Path(external)):
+                (directory / "status.json").write_text(json.dumps({"state": "running", "job_id": "a" * 32}))
+                (directory / "input.json").write_text(json.dumps({"argv": ["ssh", "fixture", "command"]}))
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                report = shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
+            self.assertEqual(report["scanned"], 1)
+            self.assertEqual(report["uncertain"], 1)
+            self.assertFalse((conflicting / "result.json").exists())
+            self.assertFalse((Path(external) / "result.json").exists())
+
+    def test_startup_recovery_preserves_batch_members_with_mixed_evidence(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            first = shell_jobs.start_batch(self.batch_id, self.jobs)
+        completed, active = [shell_jobs.ROOT / item["job_id"] for item in first["items"]]
+        (completed / "result.json").write_text(json.dumps({"job_id": completed.name, "state": "completed", "exit_code": 0}))
+        with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 9})()) as remote:
+            recovered = shell_jobs.recover_active_jobs()
+        self.assertEqual(recovered["uncertain"], 1)
+        self.assertEqual(remote.call_count, 1)
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
+        self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+        self.assertFalse(report["summary"]["application_effect_verified"])
