@@ -1193,6 +1193,17 @@ async def get_root_containment_capabilities(key_name: str = "", request_id: str 
 
 
 @server.tool()
+async def get_root_docker_inventory(key_name: str = "", request_id: str = "") -> dict:
+    """Observe local Docker container identities and mount summaries over existing root SSH.
+
+    No mutation, dependency-absence guarantee, or alternate Docker endpoint.
+    A fresh observation requires a fresh durable request ID.
+    """
+    from remote_resources import observe_root_docker_inventory
+    return await observe_root_docker_inventory(exec_root_shell, key_name, request_id)
+
+
+@server.tool()
 async def prove_root_systemd_readiness(key_name: str, request_id: str) -> dict:
     """Explicitly run a short, uniquely named transient systemd service.
 
