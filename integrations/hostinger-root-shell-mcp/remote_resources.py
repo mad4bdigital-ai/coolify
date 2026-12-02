@@ -1,0 +1,90 @@
+"""Bounded observations of enrolled SSH targets, not guaranteed host quotas."""
+import asyncio
+import math
+import os
+import shlex
+import time
+
+from remote_transport import scope_for, assert_scope, ssh
+
+CONTRACT = "registry.remote-resource-observation.v1"
+_CACHE = {}
+_LOCKS = {}
+
+
+def _setting(name, default):
+    value = float(os.environ.get(name, default))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("invalid_remote_resource_setting")
+    return value
+
+
+def parse_observation(raw):
+    fields = raw.split()
+    if len(fields) != 5:
+        raise ValueError("invalid_resource_observation")
+    cpu, load, memory_kb, disk_kb, inodes = (int(fields[0]), float(fields[1]), *map(int, fields[2:]))
+    if cpu < 1 or not math.isfinite(load) or load < 0 or min(memory_kb, disk_kb, inodes) < 0:
+        raise ValueError("invalid_resource_observation")
+    return {"cpu_visible": cpu, "load_1m": load, "memory_available_bytes": memory_kb * 1024,
+            "scope_filesystem_available_bytes": disk_kb * 1024, "scope_filesystem_available_inodes": inodes}
+
+
+def dispatch_limit(observation, *, mutation=False):
+    """A scheduling estimate, not proof of a remote quota or reservation."""
+    if observation.get("state") != "OBSERVED":
+        return 1
+    data = observation["resources"]
+    worker_estimate = _setting("REGISTRY_REMOTE_WORKER_MEMORY_BYTES", 64 * 1024 * 1024)
+    cpu_slots = max(0, int(data["cpu_visible"] - data["load_1m"]))
+    memory_slots = int(data["memory_available_bytes"] // worker_estimate)
+    if mutation and (not data["scope_filesystem_available_bytes"] or not data["scope_filesystem_available_inodes"]):
+        return 0
+    return min(cpu_slots, memory_slots)
+
+
+async def observe(target_id, scope_id):
+    # Resolve authority each time even on a cache hit. Never use caller paths.
+    # Cache identity includes enrolled endpoint and scope configuration.
+    start = time.monotonic()
+    ttl = _setting("REGISTRY_REMOTE_RESOURCE_TTL_SECONDS", 30)
+    timeout = _setting("REGISTRY_REMOTE_RESOURCE_TIMEOUT_SECONDS", 20)
+    base = {"contract": CONTRACT, "target_id": target_id, "scope_id": scope_id,
+            "scope": "remote_visible_linux_resources", "quota_verified": False,
+            "mutation_performed": False}
+    try:
+        target, scope = scope_for(target_id, scope_id, readback=True)
+    except (ValueError, OSError, KeyError):
+        return {**base, "state": "UNAVAILABLE", "reason": "scope_or_identity_unavailable"}
+    key = (target_id, scope_id, target["host"], target.get("port"), target["username"],
+           scope["root"], scope.get("origin"), scope.get("staging_origin"), scope.get("environment"))
+    lock = _LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        old = _CACHE.get(key)
+        if old and now - old[0] < ttl:
+            return {**old[1], "age_seconds": max(0, now - old[0]), "cached": True}
+        try:
+            async with asyncio.timeout(timeout):
+                root = await assert_scope(target, scope, deadline=time.monotonic() + timeout)
+                quoted = shlex.quote(root)
+                command = ("LC_ALL=C; export LC_ALL; "
+                           "getconf _NPROCESSORS_ONLN && "
+                           "awk '{print $1}' /proc/loadavg && "
+                           "awk '/^MemAvailable:/ {print $2; found=1} END {if (!found) exit 1}' /proc/meminfo && "
+                           "df -Pk -- " + quoted + " | awk 'END {print $4}' && "
+                           "df -Pi -- " + quoted + " | awk 'END {print $4}'")
+                raw = await ssh(target, command, max_output=1024, timeout_seconds=max(0.1, timeout - (time.monotonic() - start)))
+                data = parse_observation(raw)
+            result = {**base, "state": "OBSERVED", "resources": data}
+        except (ValueError, OSError, TimeoutError, KeyError):
+            result = {**base, "state": "UNAVAILABLE", "reason": "resource_probe_unavailable"}
+        # Unavailable observations are cached as well to avoid a retry storm.
+        now = time.monotonic()
+        _CACHE[key] = (now, result)
+        for stale in list(_CACHE):
+            if stale != key and now - _CACHE[stale][0] >= ttl:
+                _CACHE.pop(stale, None)
+                if not _LOCKS[stale].locked():
+                    _LOCKS.pop(stale, None)
+        return {**result, "age_seconds": 0, "cached": False}

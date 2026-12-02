@@ -288,3 +288,29 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["nodes"]["delivery"]["state"], "verified")
         self.assertEqual(state["dispatch"]["submitted_intents"], ["after"])
         self.assertEqual(len(self.calls), 2)
+
+
+    async def test_remote_pressure_isolated_by_target(self):
+        from unittest.mock import AsyncMock
+        other = {"id": "other", "kind": "readback", "args": {**READ, "target_id": "other", "scope_id": "other:site"}}
+        self.create([read("busy"), other])
+        def observation(target, scope):
+            return {"state": "OBSERVED", "target_id": target, "scope_id": scope,
+                    "resources": {"cpu_visible": 4, "load_1m": 4 if target == "fixture" else 0,
+                                  "memory_available_bytes": 1024 ** 3,
+                                  "scope_filesystem_available_bytes": 1024 ** 3,
+                                  "scope_filesystem_available_inodes": 100}}
+        report = await w.advance(self.id, self.submit, self.submit, observe_remote=AsyncMock(side_effect=observation))
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(report["dispatch"]["deferred"]["busy"], "remote_resource_pressure")
+
+    async def test_remote_unavailable_does_not_imply_unlimited_slots(self):
+        from unittest.mock import AsyncMock
+        self.create([read("a"), read("b")])
+        probe = AsyncMock(return_value={"state": "UNAVAILABLE"})
+        result = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+        self.assertEqual(result["dispatch"]["submitted_intents"], ["a"])
+        self.assertEqual(result["dispatch"]["deferred"]["b"], "remote_capacity_unverified")
+        probe.assert_awaited_once()
+        self.finish(self.calls[0])
+        self.assertEqual((await w.advance(self.id, self.submit, self.submit, observe_remote=probe))["dispatch"]["submitted_intents"], ["b"])

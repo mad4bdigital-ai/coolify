@@ -456,7 +456,20 @@ def _active_claims():
     return active
 
 
-async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None):
+def _active_target_counts():
+    counts = Counter()
+    for record in _workflow_records():
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        for name, node in record["nodes"].items():
+            if node["state"] not in ACTIVE:
+                continue
+            kind, args = _operation(tasks[name], node["phase"])
+            if kind != "shell":
+                counts[args["target_id"]] += 1
+    return counts
+
+
+async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None):
     directory = _directory(plan_id)
     with _lock():
         record = _load(directory)
@@ -487,6 +500,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
         deferred = {}
         external_active, external_unresolved = _external_activity()
         slots = max(0, slots - len(external_active))
+        target_counts = _active_target_counts() if observe_remote else Counter()
+        observations = {}
         if slots <= 0:
             deferred["capacity"] = "no_available_dispatch_slot"
         for task in record["intent"]["tasks"]:
@@ -511,6 +526,19 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             if kind == "native" and submit_native is None:
                 deferred[name] = "native_adapter_unavailable"
                 continue
+            if observe_remote and kind != "shell":
+                from remote_resources import dispatch_limit
+                target_id, scope_id = args["target_id"], args["scope_id"]
+                key = (target_id, scope_id)
+                if key not in observations:
+                    observation = await observe_remote(target_id, scope_id)
+                    observations[key] = {**observation, "dispatch_limit": dispatch_limit(
+                        observation, mutation=kind == "native")}
+                observation = observations[key]
+                limit = dispatch_limit(observation, mutation=kind == "native")
+                if target_counts[target_id] >= limit:
+                    deferred[name] = "remote_resource_pressure" if observation.get("state") == "OBSERVED" else "remote_capacity_unverified"
+                    continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
                        "state": "dispatching"}
@@ -541,6 +569,8 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             record["revision"] += 1
             _save(directory, record)
             dispatched.append(name)
+            if observe_remote and kind != "shell" and node["state"] in ACTIVE:
+                target_counts[args["target_id"]] += 1
             slots -= 1
             claims = _active_claims()
         if autonomous:
@@ -557,7 +587,10 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
         return {**_view(record), "dispatch": {"submitted_intents": dispatched, "deferred": deferred,
                                                     "external_active_observed": len(external_active),
                                                     "external_unresolved_observed": external_unresolved,
-                                                    "remote_process_tree_verified": False, **capacity}}
+                                                    "remote_process_tree_verified": False, **capacity,
+                                                    "remote_capacity_verified": False,
+                                                    "remote_observations": list(observations.values()),
+                                                    "remote_accounting_scope": "registered_target_id_only"}}
 
 
 def set_autorun(plan_id, enabled):
@@ -577,7 +610,7 @@ def set_autorun(plan_id, enabled):
         return _view(record)
 
 
-async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None):
+async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None):
     """One service-owned scan; only explicitly enabled immutable plans dispatch."""
     base = jobs.ROOT / "_workflows"
     if not base.is_dir():
@@ -594,19 +627,19 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None):
             record = _load(directory)
             if not record.get("autorun", {}).get("enabled"):
                 continue
-            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native))
+            reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
     return reports
 
 
-async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None):
+async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None):
     """Run in the existing MCP service lifetime, never in the request lifetime."""
     if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
     while True:
         try:
-            await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native)
+            await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
         await asyncio.sleep(poll_seconds)

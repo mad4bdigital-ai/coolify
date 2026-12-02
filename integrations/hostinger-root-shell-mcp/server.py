@@ -500,6 +500,22 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
 
 
 @server.tool()
+async def get_remote_resource_capacity(target_id: str, scope_id: str) -> dict:
+    """Observe enrolled target CPU/load, visible memory and site filesystem.
+
+    An observation is not a quota guarantee. Uses existing scoped SSH
+    identity checks and a short cache; no remote mutation.
+    """
+    from remote_resources import observe, dispatch_limit
+    try:
+        result = await observe(target_id, scope_id)
+        return {**result, "readback_dispatch_estimate": dispatch_limit(result),
+                "mutation_dispatch_estimate": dispatch_limit(result, mutation=True)}
+    except (ValueError, OSError, KeyError):
+        return {"error": "remote_resource_observation_unavailable"}
+
+
+@server.tool()
 def get_bulk_resource_capacity() -> dict:
     """Observe local disk reservations, visible memory headroom and CPU availability."""
     from shell_jobs import ROOT, resource_status, local_compute_capacity
@@ -627,7 +643,8 @@ async def advance_adaptive_workflow(plan_id: str) -> dict:
     """
     from adaptive_workflow import advance
     try:
-        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch)
+        from remote_resources import observe
+        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe)
     except ValueError as exc:
         return {"error": str(exc)}
     except (OSError, KeyError, TypeError):
@@ -755,10 +772,11 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
 async def run_registry_service(transport="streamable-http"):
     """Own the coordinator in the server process, not in an HTTP request."""
     from adaptive_workflow import autonomous_loop
+    from remote_resources import observe
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
-    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch))
+    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe))
     try:
         if transport == "stdio":
             await server.run_stdio_async()

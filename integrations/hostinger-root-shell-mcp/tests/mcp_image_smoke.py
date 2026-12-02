@@ -37,6 +37,8 @@ async def smoke():
                             "get_adaptive_workflow", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
                             "recheck_adaptive_workflow_verifier"}
                 assert required <= tools.keys(), required - tools.keys()
+                remote_capacity = response(await session.call_tool("get_remote_resource_capacity", {"target_id": "fixture", "scope_id": "unknown"}))
+                assert remote_capacity["state"] == "UNAVAILABLE" and remote_capacity["quota_verified"] is False
                 adapters = response(await session.call_tool("get_adaptive_workflow_operation_catalog", {}))
                 assert adapters["native_adapters"][0]["operation"] == "artifact_delivery"
                 assert all(adapter["workflow_dispatch_supported"] for adapter in adapters["native_adapters"])
