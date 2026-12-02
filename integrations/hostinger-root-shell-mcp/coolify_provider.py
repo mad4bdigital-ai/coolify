@@ -1,5 +1,11 @@
 """Optional read-only Coolify MCP provider. No caller-supplied URL or credentials."""
 import asyncio
+import fcntl
+import math
+import stat
+import time
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import re
@@ -61,6 +67,109 @@ def configured():
         return False
 
 
+class ProviderDeferred(ValueError):
+    """Stable, non-sensitive provider backpressure reason."""
+
+
+def _gate_directory():
+    from shell_jobs import ROOT
+    return ROOT / "_provider-coolify"
+
+
+def admission_block():
+    """Read persisted provider state without contacting the service."""
+    path = _gate_directory() / "backpressure.json"
+    try:
+        if path.is_symlink():
+            return "provider_backpressure_state_invalid"
+        state = json.loads(path.read_text())
+        if state.get("contract") != "registry.provider-backpressure.v1" or state.get("provider") != "coolify":
+            return "provider_backpressure_state_invalid"
+        reason = state["reason"]
+        if reason == "provider_authentication_or_access_denied":
+            return reason
+        until = state["retry_not_before"]
+        if (reason not in ("provider_rate_limited", "provider_unavailable")
+                or type(until) not in (int, float) or not math.isfinite(until)):
+            return "provider_backpressure_state_invalid"
+        return reason if time.time() < until else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "provider_backpressure_state_invalid"
+
+
+def _assert_admission():
+    blocked = admission_block()
+    if blocked:
+        raise ProviderDeferred(blocked)
+
+
+@contextmanager
+def _session_gate():
+    """One session at a time across Registry processes on this volume."""
+    directory = _gate_directory()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink() or stat.S_IMODE(directory.stat().st_mode) != 0o700:
+        raise ProviderDeferred("provider_backpressure_state_invalid")
+    fd = os.open(directory / "session.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ProviderDeferred("provider_backpressure_state_invalid")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ProviderDeferred("provider_session_busy") from None
+        _assert_admission()
+        yield
+    finally:
+        os.close(fd)
+
+
+def _retry_not_before(value, now, fallback):
+    """Honor both Retry-After formats; never shorten a valid delay."""
+    try:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+            deadline = now + int(value.strip())
+        else:
+            deadline = parsedate_to_datetime(value).timestamp()
+        if math.isfinite(deadline):
+            return max(now + fallback, deadline)
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        pass
+    return now + fallback
+
+
+async def _request_gate(request):
+    _assert_admission()
+
+
+async def _response_gate(response):
+    status = response.status_code
+    if status not in (401, 403, 429, 503):
+        return
+    now = time.time()
+    if status in (401, 403):
+        reason = "provider_authentication_or_access_denied"
+        until = None
+    else:
+        reason = "provider_rate_limited" if status == 429 else "provider_unavailable"
+        until = _retry_not_before(response.headers.get("Retry-After"), now, 60 if status == 429 else 30)
+    from shell_jobs import _write
+    directory = _gate_directory()
+    _write(directory / "backpressure.json", {
+        "contract": "registry.provider-backpressure.v1", "provider": "coolify",
+        "reason": reason, "http_status": status, "retry_not_before": until,
+        "observed_at": now, "automatic_retry": False})
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    raise ProviderDeferred(reason)
+
+
 async def with_session(action):
     details = binding()
     if details is None:
@@ -72,18 +181,20 @@ async def with_session(action):
 
     def client_factory(headers=None, timeout=None, auth=None):
         return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth,
-                                 follow_redirects=False, trust_env=False)
+                                 follow_redirects=False, trust_env=False,
+                                 event_hooks={"request": [_request_gate], "response": [_response_gate]})
 
     timeout = float(os.environ.get("COOLIFY_PROVIDER_TIMEOUT_SECONDS", "30"))
     if not 0 < timeout < float("inf"):
         raise ValueError("invalid_provider_timeout")
     url, token = details
-    async with asyncio.timeout(timeout):
-        async with streamablehttp_client(url, headers={"Authorization": "Bearer " + token},
-                timeout=timedelta(seconds=timeout), httpx_client_factory=client_factory) as (read, write, _):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                return await action(session)
+    with _session_gate():
+        async with asyncio.timeout(timeout):
+            async with streamablehttp_client(url, headers={"Authorization": "Bearer " + token},
+                    timeout=timedelta(seconds=timeout), httpx_client_factory=client_factory) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    return await action(session)
 
 
 async def discover():
@@ -95,8 +206,9 @@ async def discover():
         capabilities = await with_session(discover_session)
         return {**base, "state": "DISCOVERED", "capabilities": capabilities,
                 "workflow_dispatch_supported": any(item["workflow_dispatch_supported"] for item in capabilities)}
-    except Exception:
-        return {**base, "state": "UNAVAILABLE", "reason": "provider_discovery_failed"}
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ProviderDeferred) else admission_block()
+        return {**base, "state": "UNAVAILABLE", "reason": reason or "provider_discovery_failed"}
 
 
 CONTRACT = "registry.coolify-deployment-readback.v1"
@@ -157,6 +269,8 @@ async def execute(request):
         candidate = {**receipt, **observed, "state": "VERIFIED"}
         if verify(request, candidate):
             return candidate
-    except Exception:
-        pass
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ProviderDeferred) else admission_block()
+        if reason:
+            receipt["reason"] = reason
     return receipt

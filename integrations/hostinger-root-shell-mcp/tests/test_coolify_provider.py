@@ -11,6 +11,69 @@ class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "UNAVAILABLE")
         self.assertEqual(result["capabilities"], [])
 
+    async def test_rate_limit_persisted_and_shared_by_later_sessions(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_rate_limited"):
+                    await cp._response_gate(SimpleNamespace(status_code=429, headers={"Retry-After": "180"}))
+            self.assertEqual(cp.admission_block(), "provider_rate_limited")
+            with self.assertRaisesRegex(cp.ProviderDeferred, "provider_rate_limited"):
+                with cp._session_gate():
+                    self.fail("session must not open")
+            with patch.object(cp.time, "time", return_value=1180):
+                with cp._session_gate():
+                    self.assertIsNone(cp.admission_block())
+
+    async def test_access_denied_stays_blocked_without_automatic_retry(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            with cp._session_gate():
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_authentication_or_access_denied"):
+                    await cp._response_gate(SimpleNamespace(status_code=403, headers={}))
+            with patch.object(cp.time, "time", return_value=10**12):
+                self.assertEqual(cp.admission_block(), "provider_authentication_or_access_denied")
+                with self.assertRaises(cp.ProviderDeferred):
+                    await cp._request_gate(None)
+
+    async def test_service_unavailable_http_date_and_exclusive_session(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        from email.utils import formatdate
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_session_busy"):
+                    with cp._session_gate():
+                        self.fail("concurrent session")
+                with self.assertRaisesRegex(cp.ProviderDeferred, "provider_unavailable"):
+                    await cp._response_gate(SimpleNamespace(status_code=503,
+                        headers={"Retry-After": formatdate(1400, usegmt=True)}))
+            with patch.object(cp.time, "time", return_value=1399):
+                self.assertEqual(cp.admission_block(), "provider_unavailable")
+            with patch.object(cp.time, "time", return_value=1400):
+                self.assertIsNone(cp.admission_block())
+            self.assertEqual(cp._retry_not_before("invalid", 1000, 30), 1030)
+
+    async def test_invalid_backpressure_record_fails_closed(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            directory = cp._gate_directory()
+            directory.mkdir(mode=0o700)
+            (directory / "backpressure.json").write_text("[]")
+            self.assertEqual(cp.admission_block(), "provider_backpressure_state_invalid")
+            with self.assertRaises(cp.ProviderDeferred):
+                with cp._session_gate():
+                    self.fail("invalid record")
+
     async def test_schema_discovery_and_pagination(self):
         tool = SimpleNamespace(name="get_deployment", inputSchema={"type": "object",
             "properties": {"uuid": {"type": "string"}}, "required": ["uuid"]})

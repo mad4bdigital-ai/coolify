@@ -314,12 +314,19 @@ _ADAPTERS["coolify_deployment_readback"] = {
              "acceptance": "exact_deployment_application_commit_finished",
              "effect": "provider_readback", "automatic_retry": False},
     "validate": coolify_provider.validate, "execute": coolify_provider.execute,
-    "verify": coolify_provider.verify, "ready": coolify_provider.configured}
+    "verify": coolify_provider.verify, "ready": coolify_provider.configured,
+    "admission_block": lambda: coolify_provider.admission_block()}
 
 
 def ready(operation):
     adapter = _ADAPTERS.get(operation)
     return adapter is not None and ("ready" not in adapter or adapter["ready"]())
+
+
+def admission_block(operation):
+    adapter = _ADAPTERS.get(operation)
+    check = adapter.get("admission_block") if adapter else None
+    return check() if check else None
 
 
 def provider(operation):

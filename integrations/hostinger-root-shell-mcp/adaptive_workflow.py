@@ -850,9 +850,13 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
                     continue
             external_provider = False
             if kind == "native":
-                from native_operations import ready, provider
+                from native_operations import ready, provider, admission_block
                 if submit_native is None or not ready(args["operation"]):
                     deferred[name] = "native_adapter_unavailable"
+                    continue
+                blocked = admission_block(args["operation"])
+                if blocked:
+                    deferred[name] = blocked
                     continue
                 external_provider = provider(args["operation"]) != "registry"
             resource_group = None

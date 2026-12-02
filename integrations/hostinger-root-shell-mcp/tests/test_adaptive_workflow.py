@@ -694,6 +694,18 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["dispatch"]["deferred"]["a"], "remote_capacity_unverified")
 
 
+    async def test_provider_backpressure_defers_before_native_admission(self):
+        import coolify_provider as cp
+        args = {"operation": "coolify_deployment_readback", "target_id": "coolify", "scope_id": "application",
+                "deployment_uuid": "deployment", "expected_commit": "a"*40}
+        self.create([{"id": "deployment", "kind": "native", "args": args}])
+        with patch.object(cp, "binding", return_value=("https://fixture.invalid/mcp", "fixture")), \
+                patch.object(cp, "admission_block", return_value="provider_rate_limited"):
+            report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["deferred"]["deployment"], "provider_rate_limited")
+        self.assertEqual(report["nodes"]["deployment"]["attempts"], [])
+        self.assertEqual(self.calls, [])
+
     async def test_provider_readback_defers_without_binding_and_releases_dependency(self):
         import coolify_provider as cp
         from unittest.mock import AsyncMock
