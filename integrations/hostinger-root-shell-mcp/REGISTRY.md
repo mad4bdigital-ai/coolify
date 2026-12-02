@@ -372,3 +372,8 @@ Short-lived remote commands may finish before their process identity is readable
 
 
 Startup recovery now applies the existing strict job-directory identity validation and skips symbolic links and non-job directories. A conflicting job ID in a status record is counted as uncertain and does not trigger remote cancellation. The existing fail-closed recovery policy for legitimate active jobs is unchanged. Offline tests verify mixed completion/recovery evidence and replay from a fresh Python interpreter after actual local worker completion. These tests do not restart the deployed MCP service or contact a live SSH host.
+
+
+### WordPress readback expansion
+
+The durable readback catalog now includes `core_version` and `template_meta_sha256`, using the same managed scope resolution, argument validation and command construction as the existing `remote_wpcli` operation. Template readbacks require an integer `post_id` in the existing allowed range; core version does not accept a nonzero post ID. The original three simple readbacks retain their readback scope semantics. Multi-fragment inventory operations are not submitted through this single-command adapter, because they require the existing fragment assembly and integrity verification. Durable completion remains process-exit evidence; validated synchronous results and raw bounded job logs are distinct contracts.

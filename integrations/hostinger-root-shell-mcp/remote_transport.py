@@ -217,13 +217,46 @@ def _simple_readback_command(scope, root, operation, filename):
     raise ValueError("operation_not_allowed")
 
 
-async def prepare_durable_readback(target_id, scope_id, operation, filename=""):
-    """Prepare a fixed readback using the existing scope and host-key checks."""
-    if operation not in ("site_root", "wp_cli_version", "file_sha256"):
+SIMPLE_READBACK_OPERATIONS = frozenset(("site_root", "wp_cli_version", "file_sha256"))
+WPCLI_READBACK_OPERATIONS = frozenset(("core_version", "template_meta_sha256"))
+DURABLE_READBACK_OPERATIONS = SIMPLE_READBACK_OPERATIONS | WPCLI_READBACK_OPERATIONS
+
+
+def _validate_wpcli_readback(operation, post_id):
+    if operation not in WPCLI_READBACK_OPERATIONS:
         raise ValueError("operation_not_allowed")
-    target, scope = scope_for(target_id, scope_id, readback=True)
-    root = await assert_scope(target, scope)
-    command = _simple_readback_command(scope, root, operation, filename)
+    if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
+        raise ValueError("invalid_post_id")
+
+
+def _wpcli_readback_command(wp, operation, post_id):
+    if operation == "core_version":
+        return wp + " core version"
+    if operation == "template_meta_sha256":
+        return "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP)
+    raise ValueError("operation_not_allowed")
+
+
+async def prepare_durable_readback(target_id, scope_id, operation, filename="", post_id=0):
+    """Prepare a fixed readback using its original scope and host-key checks."""
+    if operation not in DURABLE_READBACK_OPERATIONS:
+        raise ValueError("operation_not_allowed")
+    if operation in WPCLI_READBACK_OPERATIONS:
+        if filename:
+            raise ValueError("unexpected_filename")
+        _validate_wpcli_readback(operation, post_id)
+        if operation == "core_version" and (type(post_id) is not int or post_id != 0):
+            raise ValueError("unexpected_post_id")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        root = await assert_scope(target, scope)
+        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        command = _wpcli_readback_command(wp, operation, post_id)
+    else:
+        if type(post_id) is not int or post_id != 0:
+            raise ValueError("unexpected_post_id")
+        target, scope = scope_for(target_id, scope_id, readback=True)
+        root = await assert_scope(target, scope)
+        command = _simple_readback_command(scope, root, operation, filename)
     opts, destination = ssh_args(target)
     return {"argv": ["ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
                      *opts, destination, command],
@@ -484,13 +517,13 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             raise ValueError("operation_not_allowed")
         if operation in kinds and (type(post_id) is not int or not 0 <= post_id <= 2147483647):
             raise ValueError("invalid_cursor")
-        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
-            raise ValueError("invalid_post_id")
+        if operation in WPCLI_READBACK_OPERATIONS:
+            _validate_wpcli_readback(operation, post_id)
         target, scope = scope_for(target_id, scope_id, managed=True)
         root = await assert_scope(target, scope)
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         if operation == "core_version":
-            result = await ssh(target, wp + " core version")
+            result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
                 raise ValueError("unexpected_version")
         elif operation in kinds:
@@ -544,7 +577,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
                 raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
         else:
-            result = await ssh(target, "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP))
+            result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not SHA256.fullmatch(result):
                 raise ValueError("template_digest_unavailable")
         return {"contract": contract, "state": "VERIFIED", "scope": scope_id,

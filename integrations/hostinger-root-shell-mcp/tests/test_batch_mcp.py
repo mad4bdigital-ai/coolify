@@ -85,3 +85,53 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await handler("start_readback_batch")("a" * 32, [], 0), {"error": "invalid_batch_page"})
         status.assert_not_called()
         cancel.assert_not_called()
+
+    async def test_wpcli_batch_uses_original_managed_scope_and_shared_commands(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        target = {"port": 22}
+        scope = {"root": "/fixture/site"}
+        for operation, post_id, answer in (("core_version", 0, "7.0.1"),
+                                           ("template_meta_sha256", 42, "a" * 64)):
+            with self.subTest(operation=operation), patch.object(
+                    remote_transport, "scope_for", return_value=(target, scope)) as scoped, patch.object(
+                    remote_transport, "assert_scope", new=AsyncMock(return_value=scope["root"])), patch.object(
+                    remote_transport, "ssh_args", return_value=([], "fixture@example.invalid")), patch.object(
+                    remote_transport, "ssh", new=AsyncMock(return_value=answer)) as ssh:
+                job = await remote_transport.prepare_durable_readback("fixture", "fixture:site", operation, post_id=post_id)
+                result = await remote_transport.remote_wpcli("fixture", "fixture:site", operation, post_id)
+            self.assertEqual(result["state"], "VERIFIED")
+            self.assertEqual(job["argv"][-1], ssh.await_args.args[1])
+            self.assertTrue(all(call.kwargs == {"managed": True} for call in scoped.call_args_list))
+
+    async def test_invalid_template_id_rejected_before_remote_preflight(self):
+        import remote_transport
+        with patch.object(remote_transport, "scope_for") as scope:
+            for post_id in (0, -1, 2147483648, True, "42"):
+                with self.subTest(post_id=post_id), self.assertRaisesRegex(ValueError, "invalid_post_id"):
+                    await remote_transport.prepare_durable_readback(
+                        "fixture", "fixture:site", "template_meta_sha256", post_id=post_id)
+        scope.assert_not_called()
+
+    async def test_mcp_accepts_integer_post_id_for_template_readback(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        item = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "template_meta_sha256", "post_id": 42}
+        fixture = {"argv": ["ssh", "fixture", "fixture-command"], "timeout_seconds": 25,
+                   "key_name": "fixture", "private_home": True}
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                remote_transport, "prepare_durable_readback", new=AsyncMock(return_value=fixture)) as prepare, patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            result = await handler("start_readback_batch")("a" * 32, [item])
+        self.assertEqual(result["batch_id"], "a" * 32)
+        prepare.assert_awaited_once_with(**item)
+        self.assertEqual(start.call_args.args[1], [fixture])
+
+    async def test_managed_scope_rejection_never_builds_ssh_command(self):
+        import remote_transport
+        with patch.object(remote_transport, "scope_for", side_effect=ValueError("scope_not_enrolled")) as scope, patch.object(
+                remote_transport, "ssh_args") as args:
+            with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                await remote_transport.prepare_durable_readback("fixture", "other:site", "core_version")
+        scope.assert_called_once_with("fixture", "other:site", managed=True)
+        args.assert_not_called()

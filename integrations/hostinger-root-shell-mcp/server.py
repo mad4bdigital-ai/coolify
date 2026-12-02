@@ -326,19 +326,21 @@ def cancel_shell_job(job_id: str) -> dict:
 
 
 @server.tool()
-async def start_readback_batch(batch_id: str, operations: list[dict[str, str]], page_size: int = 100) -> dict:
-    """Submit existing scoped readbacks only: site_root, wp_cli_version, file_sha256.
+async def start_readback_batch(batch_id: str, operations: list[dict[str, str | int]], page_size: int = 100) -> dict:
+    """Submit existing scoped readbacks: site_root, wp_cli_version, file_sha256,
+    core_version and template_meta_sha256.
 
-    Each item has target_id, scope_id, operation, and optional filename.
+    Each item has target_id, scope_id, operation, and optional filename or integer post_id.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
     from shell_jobs import replay_batch, start_batch
-    from remote_transport import prepare_durable_readback
+    from remote_transport import DURABLE_READBACK_OPERATIONS, prepare_durable_readback
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
     if not isinstance(operations, list) or not operations:
         return {"error": "empty_or_invalid_batch"}
-    if any(not isinstance(item, dict) or not all(isinstance(k, str) and isinstance(v, str)
+    if any(not isinstance(item, dict) or not all(isinstance(k, str) and
+                                               (type(v) is str or (k == "post_id" and type(v) is int))
                                                for k, v in item.items()) for item in operations):
         return {"error": "invalid_batch_shape"}
     identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
@@ -349,10 +351,10 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str]], 
         jobs = []
         required = {"target_id", "scope_id", "operation"}
         for item in operations:
-            if not required <= set(item) <= required | {"filename"}:
+            if not required <= set(item) <= required | {"filename", "post_id"}:
                 jobs.append({"rejection": "invalid_readback_item"})
                 continue
-            if item["operation"] not in ("site_root", "wp_cli_version", "file_sha256"):
+            if item["operation"] not in DURABLE_READBACK_OPERATIONS:
                 jobs.append({"rejection": "operation_not_allowed"})
                 continue
             try:
