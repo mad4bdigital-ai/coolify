@@ -452,3 +452,29 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn("remote_process_terminated", receipt)
             self.assertFalse(receipt["remote_process_tree_verified"])
             self.assertEqual(receipt["remote_cancel_observation"]["observation"], "SIGNAL_SEQUENCE_REPORTED")
+
+    def test_failed_worker_spawn_persists_diagnostic_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.subprocess, "Popen", side_effect=OSError("fixture")):
+            started = shell_jobs.start([sys.executable, "-c", "print('fixture')"], 10, "test-key")
+            self.assertEqual(started["error"], "worker_spawn_failed")
+            result = shell_jobs.status(started["job_id"])
+            self.assertEqual(result["state"], "failed")
+            self.assertEqual(result["outcome"]["category"], "WORKER_SPAWN_FAILURE")
+            self.assertFalse(result["worker_spawn_reported"])
+            self.assertFalse(result["outcome"]["automatic_retry"])
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 0)
+
+    def test_worker_runtime_failure_does_not_release_unverified_budget(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "queued"}))
+            (job / "input.json").write_text(json.dumps({"argv": ["fixture"], "timeout": 1}))
+            with patch.object(shell_jobs.subprocess, "Popen", side_effect=OSError("fixture")):
+                shell_jobs.run_worker(job.name)
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["failure_stage"], "worker_runtime")
+            self.assertFalse(result["local_worker_exit_verified"])
+            self.assertEqual(result["outcome"]["category"], "WORKER_FAILURE")
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
