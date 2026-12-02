@@ -8,7 +8,7 @@ import shlex
 import re
 import time
 
-from remote_transport import scope_for, assert_scope, ssh
+from remote_transport import scope_for, scope_identity_guard, ssh
 from providers import registered_target
 
 CONTRACT = "registry.remote-resource-observation.v1"
@@ -93,17 +93,18 @@ async def observe(target_id, scope_id):
         if old and now - old[0] < ttl:
             return {**old[1], "age_seconds": max(0, now - old[0]), "cached": True}
         try:
-            start = time.monotonic()
             async with asyncio.timeout(timeout):
-                root = await assert_scope(target, scope, deadline=time.monotonic() + timeout)
-                quoted = shlex.quote(root)
-                command = ("LC_ALL=C; export LC_ALL; "
+                # One fixed SSH readback, with identity predicates evaluated
+                # before any resource commands. Keep scope-specific caching.
+                quoted = shlex.quote(scope["root"])
+                command = (scope_identity_guard(scope) + "LC_ALL=C; export LC_ALL; "
                            "getconf _NPROCESSORS_ONLN && "
                            "awk '{print $1}' /proc/loadavg && "
                            "awk '/^MemAvailable:/ {print $2; found=1} END {if (!found) exit 1}' /proc/meminfo && "
                            "df -Pk -- " + quoted + " | awk 'END {print $4}' && "
                            "df -Pi -- " + quoted + " | awk 'END {print $4}'")
-                raw = await ssh(target, command, max_output=1024, timeout_seconds=max(0.1, timeout - (time.monotonic() - start)))
+                raw = await ssh(target, "bash -c " + shlex.quote(command),
+                                max_output=1024, timeout_seconds=timeout)
                 data = parse_observation(raw)
             result = {**base, "state": "OBSERVED", "resources": data}
         except (ValueError, OSError, TimeoutError, KeyError):

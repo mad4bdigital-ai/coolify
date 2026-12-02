@@ -156,6 +156,35 @@ def upload_dir(scope):
     return scope["root"] + "/wp-content/uploads/mad4b-central-transport"
 
 
+def _scope_identity_spec(scope):
+    root = scope["root"]
+    origin = scope.get("staging_origin") or scope.get("origin")
+    environment = scope.get("environment") or ("staging" if "staging_origin" in scope else "production")
+    if not origin:
+        raise ValueError("site_identity_not_enrolled")
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    return root, origin, environment, wp
+
+
+def scope_identity_guard(scope):
+    """Internal fixed shell guard for coalesced read-only probes.
+
+    The same enrolled root, origin and environment predicates as assert_scope
+    must pass before the following observation runs. No caller command or path.
+    """
+    root, origin, environment, wp = _scope_identity_spec(scope)
+    return (
+        'set -eu; set -o pipefail; '
+        'actual=$(realpath -- ' + shlex.quote(root + "/wp-content/uploads") + '); '
+        '[[ "$actual" = ' + shlex.quote(root + "/wp-content/uploads") + ' ]] || exit 31; '
+        'home=$(' + wp + ' option get home); '
+        'while [[ "$home" = */ ]]; do home="\u0024{home%/}"; done; '
+        '[[ "$home" = ' + shlex.quote(origin) + ' ]] || exit 31; '
+        'environment=$(' + wp + ' eval ' + shlex.quote("echo wp_get_environment_type();") + '); '
+        '[[ "$environment" = ' + shlex.quote(environment) + ' ]] || exit 31; '
+    )
+
+
 async def assert_scope(target, scope, *, deadline=None, stop_check=None):
     async def check(command):
         if stop_check is not None:
@@ -165,15 +194,10 @@ async def assert_scope(target, scope, *, deadline=None, stop_check=None):
             options["timeout_seconds"] = remaining_readback_budget(deadline)
         return await ssh(target, command, **options)
 
-    root = scope["root"]
+    root, expected_origin, expected_environment, wp = _scope_identity_spec(scope)
     actual = await check("realpath " + shlex.quote(root + "/wp-content/uploads"))
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
-    expected_origin = scope.get("staging_origin") or scope.get("origin")
-    expected_environment = scope.get("environment") or ("staging" if "staging_origin" in scope else "production")
-    if not expected_origin:
-        raise ValueError("site_identity_not_enrolled")
-    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
     origin = await check(wp + " option get home")
     environment = await check(wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
     if origin.rstrip("/") != expected_origin or environment != expected_environment:
