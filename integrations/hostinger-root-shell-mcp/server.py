@@ -1035,8 +1035,8 @@ async def advance_adaptive_workflow(plan_id: str) -> dict:
     """
     from adaptive_workflow import advance
     try:
-        from remote_transport import observe_site_resources as observe, readback_semantic_identity
-        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity)
+        from remote_transport import observe_site_resources as observe, readback_semantic_identity, observe_site_dependencies
+        return await advance(plan_id, start_shell_batch, start_readback_batch, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity, observe_dependencies=observe_site_dependencies)
     except ValueError as exc:
         return {"error": str(exc)}
     except (OSError, KeyError, TypeError):
@@ -1240,8 +1240,8 @@ async def run_registry_service(transport="streamable-http"):
     compaction_interval = _resource_setting("SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS", 300, 0, 86400)
     compaction_age = _resource_setting("SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     compaction_streams = _resource_setting("SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK", 16, 1, 1000)
-    from remote_transport import readback_semantic_identity
-    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity))
+    from remote_transport import readback_semantic_identity, observe_site_dependencies
+    coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity, observe_dependencies=observe_site_dependencies))
     maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams))
                    if retention_interval else None)
     recovery = (asyncio.create_task(receipt_recovery_loop(recovery_interval, recovery_reads, recovery_delay, recovery_max_delay))
