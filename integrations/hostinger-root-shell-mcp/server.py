@@ -892,6 +892,16 @@ async def get_coolify_provider_capabilities() -> dict:
 
 
 @server.tool()
+async def get_coolify_server_resource_observation(server_uuid: str) -> dict:
+    """Observe managed resources via the configured read-only Coolify provider.
+
+    This is not Docker inventory, dependency proof, or deletion authority.
+    """
+    from coolify_provider import observe_server_resources
+    return await observe_server_resources(server_uuid)
+
+
+@server.tool()
 def get_adaptive_workflow_operation_catalog() -> dict:
     """Discover executable workflow kinds and native adapter readiness."""
     from native_operations import catalog, acceptance_catalog, ready
