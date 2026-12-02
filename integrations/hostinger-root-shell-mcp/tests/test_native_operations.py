@@ -223,3 +223,37 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(native.readback_effect_key({"operation": "fixture_readback",
                 "target_id": "fixture", "scope_id": "fixture:site", "identifier": "item"}),
                 ("fixture_readback", "fixture", "fixture:site", "item"))
+
+
+    def test_native_dependency_scope_reuses_managed_destination(self):
+        from remote_resources import _host_group
+        with patch("remote_transport.scope_for", return_value=(
+                {"host": "fixture.invalid"}, {"root": "/fixture/site"})) as resolve:
+            result = native.dependency_observation_request(REQUEST)
+        resolve.assert_called_once_with("fixture", "fixture:site", managed=True)
+        self.assertEqual(result["state"], "RESOLVED")
+        self.assertEqual(result["paths"], ["/fixture/site/wp-content/uploads/mad4b-central-transport"])
+        self.assertEqual(result["resource_group"], _host_group("fixture.invalid"))
+        self.assertEqual(result["volume_names"], [])
+        self.assertFalse(result["dependency_absence_verified"])
+
+    def test_unavailable_native_dependency_scope_never_infers_independence(self):
+        with patch("remote_transport.scope_for", side_effect=ValueError("private fixture")):
+            result = native.dependency_observation_request(REQUEST)
+        self.assertEqual(result["state"], "UNAVAILABLE")
+        self.assertEqual(result["reason"], "dependency_scope_unavailable")
+        self.assertNotIn("paths", result)
+        self.assertNotIn("private fixture", str(result))
+        self.assertFalse(result["dependency_absence_verified"])
+        request = {"operation": "coolify_deployment_readback", "target_id": "coolify",
+                   "scope_id": "application", "deployment_uuid": "deployment",
+                   "expected_commit": "a"*40}
+        result = native.dependency_observation_request(request)
+        self.assertEqual(result["reason"], "dependency_scope_not_registered")
+        self.assertFalse(result["dependency_absence_verified"])
+
+    def test_caller_cannot_supply_dependency_paths(self):
+        with patch("remote_transport.scope_for") as resolve:
+            with self.assertRaises(ValueError):
+                native.dependency_observation_request({**REQUEST, "paths": ["/other"]})
+            resolve.assert_not_called()
