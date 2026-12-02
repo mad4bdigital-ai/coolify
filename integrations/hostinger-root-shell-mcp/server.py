@@ -291,7 +291,7 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
 @server.tool()
 def get_shell_job(job_id: str, stream: str = "", offset: int = 0,
                   limit: int = 4096, snapshot: str = "") -> dict:
-    """Poll job state or page its retained stdout/stderr using a snapshot token.
+    """Poll job state or page stdout, stderr or a verified inventory artifact using a snapshot token.
 
     Omit stream for the existing status response. For a log page, use its
     next_offset and snapshot in the next request. A changed snapshot requires
@@ -323,6 +323,158 @@ def cancel_shell_job(job_id: str) -> dict:
         return cancel(job_id)
     except (ValueError, FileNotFoundError, ProcessLookupError):
         return {"error": "job_not_found_or_stopped"}
+
+
+@server.tool()
+async def start_readback_batch(batch_id: str, operations: list[dict[str, str | int]],
+                               page_size: int = 100, default_timeout_seconds: int | None = None) -> dict:
+    """Submit registered scoped readbacks. Discover capabilities with get_readback_operation_catalog.
+
+    Each item has target_id, scope_id, operation, registered parameters and optional timeout_seconds. Inventory operations also accept an optional expected_payload_bytes timing and storage hint.
+    An optional batch default overrides the operator's defaults; each item may override it.
+    No shell commands, arbitrary paths, keys or write operations are accepted.
+    """
+    from shell_jobs import replay_batch, start_batch, readback_duration_history, estimate_inventory_memory
+    from remote_transport import (readback_operation_spec, readback_timeout_policy,
+                                  resolve_readback_timeout, validate_readback_timeout,
+                                  prepare_durable_readback, validate_inventory_operation)
+    if type(page_size) is not int or not 1 <= page_size <= 1000:
+        return {"error": "invalid_batch_page"}
+    if not isinstance(operations, list) or not operations:
+        return {"error": "empty_or_invalid_batch"}
+    if any(not isinstance(item, dict) or not all(isinstance(k, str) and
+                                               (type(v) is str or (k in ("post_id", "timeout_seconds", "expected_payload_bytes") and type(v) is int))
+                                               for k, v in item.items()) for item in operations):
+        return {"error": "invalid_batch_shape"}
+    identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
+    if default_timeout_seconds is not None:
+        try:
+            validate_readback_timeout(default_timeout_seconds)
+        except ValueError:
+            return {"error": "invalid_readback_timeout"}
+        identity["default_timeout_seconds"] = default_timeout_seconds
+    try:
+        existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
+        if existing is not None:
+            return existing
+        try:
+            policy = readback_timeout_policy()
+        except (OSError, ValueError):
+            return {"error": "invalid_readback_timeout_policy"}
+        # Volume history also serves storage admission, independently of
+        # the timeout policy and explicit timeout overrides.
+        history = await asyncio.to_thread(readback_duration_history, include_volume=True)
+        jobs = []
+        required = {"target_id", "scope_id", "operation"}
+        for item in operations:
+            if not required <= set(item):
+                jobs.append({"rejection": "invalid_readback_item"})
+                continue
+            try:
+                spec = readback_operation_spec(item["operation"])
+            except ValueError:
+                jobs.append({"rejection": "operation_not_allowed"})
+                continue
+            timing_parameters = {"timeout_seconds"}
+            if spec["family"] == "inventory":
+                timing_parameters.add("expected_payload_bytes")
+            if set(item) - required - set(spec["parameters"]) - timing_parameters:
+                jobs.append({"rejection": "invalid_readback_item"})
+                continue
+            expected_bytes = item.get("expected_payload_bytes")
+            if expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes <= 0):
+                jobs.append({"rejection": "invalid_expected_payload_bytes"})
+                continue
+            try:
+                timeout = resolve_readback_timeout(item["operation"], policy,
+                    requested=item.get("timeout_seconds"), batch_default=default_timeout_seconds,
+                    observations=history.get((item["target_id"], item["scope_id"], item["operation"]), ()),
+                    expected_payload_bytes=expected_bytes)
+            except ValueError:
+                jobs.append({"rejection": "invalid_readback_timeout"})
+                continue
+            request = {key: value for key, value in item.items() if key not in timing_parameters}
+            try:
+                if spec["family"] == "inventory":
+                    request = {"post_id": 0, **request}
+                    validate_inventory_operation(request["operation"], request["post_id"])
+                    # Canonical managed scope validation runs at execution.
+                    if not request["target_id"] or not request["scope_id"]:
+                        raise ValueError("invalid_inventory_job")
+                    job = {"inventory": request, "key_name": request["target_id"]}
+                    comparable = history.get((item["target_id"], item["scope_id"], item["operation"]), ())
+                    measured = [sample["payload_bytes"] for sample in comparable
+                                if isinstance(sample, dict) and type(sample.get("payload_bytes")) is int
+                                and sample["payload_bytes"] > 0]
+                    estimate = max([expected_bytes or 0, *measured])
+                    if estimate:
+                        job["expected_payload_bytes"] = estimate
+                    memory = estimate_inventory_memory(comparable, estimate)
+                    if memory is not None:
+                        job["memory_reservation_bytes"] = memory
+                else:
+                    job = await prepare_durable_readback(**request)
+                jobs.append({**job, "timeout_seconds": timeout})
+            except (OSError, ValueError, KeyError, IndexError):
+                jobs.append({"rejection": "readback_preflight_denied"})
+        contexts = [{key: item[key] for key in required} if "rejection" not in job else None
+                    for item, job in zip(operations, jobs)]
+        return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity,
+                                       page_limit=page_size, timing_contexts=contexts)
+    except ValueError as exc:
+        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+def get_bulk_resource_capacity() -> dict:
+    """Observe local disk reservations, visible memory headroom and CPU availability."""
+    from shell_jobs import ROOT, resource_status, local_compute_capacity
+    try:
+        if not ROOT.is_dir():
+            return {"compute": local_compute_capacity(), "storage_state": "not_initialized"}
+        return resource_status(include_compute=True)
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+def get_readback_operation_catalog() -> dict:
+    """Discover registered native bulk readbacks and effective default timeouts."""
+    from remote_transport import list_readback_operations
+    try:
+        return list_readback_operations()
+    except (OSError, ValueError):
+        return {"error": "invalid_readback_timeout_policy"}
+
+
+@server.tool()
+def get_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> dict:
+    """Return a durable batch's member identifiers and execution evidence, without logs."""
+    from shell_jobs import batch_status
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+        return {"error": "invalid_batch_page"}
+    try:
+        return batch_status(batch_id, offset=offset, limit=limit)
+    except (FileNotFoundError, ValueError):
+        return {"error": "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
+async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> dict:
+    """Request cancellation of a durable batch through existing job cancellation."""
+    from shell_jobs import cancel_batch
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+        return {"error": "invalid_batch_page"}
+    try:
+        return await asyncio.to_thread(cancel_batch, batch_id, offset=offset, limit=limit)
+    except (FileNotFoundError, ValueError):
+        return {"error": "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
 
 
 @server.tool()

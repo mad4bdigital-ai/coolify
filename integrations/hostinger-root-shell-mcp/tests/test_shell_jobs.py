@@ -235,6 +235,39 @@ class DurableJobTests(unittest.TestCase):
             spawn.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_capacity_observation_tracks_disk_pressure_without_mutating_evidence(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            reservation = 8 * shell_jobs.MAX_LOG_BYTES
+            (job / "status.json").write_text(json.dumps({
+                "state": "running", "job_id": job.name,
+                "storage_reservation_bytes": reservation,
+            }))
+            (job / "result.json").write_text("{")
+            (job / "stdout.log").write_bytes(b"fixture evidence")
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            needed = shell_jobs.MIN_FREE_BYTES + reservation + 4 * shell_jobs.MAX_LOG_BYTES
+            readings = (needed + 1, needed, needed - 1, 0, needed + 1)
+            with patch.object(shell_jobs.os, "statvfs", side_effect=[
+                SimpleNamespace(f_bavail=value, f_frsize=1) for value in readings
+            ]) as observe, patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                for free in readings:
+                    with self.subTest(free=free):
+                        report = shell_jobs.resource_status()
+                        self.assertEqual(report["free_bytes"], free)
+                        self.assertEqual(report["required_free_bytes"], needed)
+                        self.assertEqual(report["reserved_bytes"], reservation)
+                        self.assertEqual(report["pending_reservation_count"], 1)
+                        self.assertEqual(report["capacity_available"], free >= needed)
+                self.assertEqual(observe.call_count, len(readings))
+                remote.assert_not_called()
+                spawn.assert_not_called()
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
     def test_pending_job_budget_survives_configuration_change(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             pending = Path(tmp) / ("a" * 32)
@@ -572,6 +605,10 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(report["jobs_seen"], 4)
             self.assertEqual(report["jobs_with_evidence_gaps"], 3)
             self.assertEqual(report["state_counts"], {"completed": 1, "cancelled": 1, "recovery_required": 1, "unknown": 1})
+            self.assertEqual(report["execution_state_counts"], {"COMPLETED": 1, "UNKNOWN": 3})
+            self.assertEqual(report["receipt_state_counts"], {"AVAILABLE": 2, "INVALID": 1, "UNOBSERVED": 1})
+            self.assertEqual(sum(report["execution_state_counts"].values()), report["jobs_seen"])
+            self.assertEqual(sum(report["receipt_state_counts"].values()), report["jobs_seen"])
             self.assertEqual(report["issue_counts"]["FINAL_RECEIPT_UNREADABLE"], 1)
             self.assertEqual(report["issue_counts"]["STATUS_RECORD_UNREADABLE"], 1)
             self.assertEqual(report["issue_counts"]["LOCAL_SETTLEMENT_PENDING"], 1)
@@ -585,6 +622,114 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(report["health"], "unavailable")
             self.assertEqual(report["reason"], "job_store_missing")
             self.assertFalse(report["remote_effect_verified"])
+
+    def test_local_health_retains_record_observations_when_capacity_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char, metadata, receipt in (
+                ("a", {"state": "running"}, {"state": "completed", "exit_code": 0}),
+                ("b", {"state": "running"}, []),
+                ("c", [], None),
+            ):
+                job = Path(tmp) / (char * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                if receipt is not None:
+                    (job / "result.json").write_text(json.dumps(receipt))
+            before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
+            with patch.object(shell_jobs.os, "statvfs", side_effect=OSError("fixture")), \
+                 patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["health"], "unavailable")
+            self.assertEqual(report["reason"], "capacity_unreadable")
+            self.assertIsNone(report["capacity"])
+            self.assertEqual(report["jobs_seen"], 3)
+            self.assertEqual(report["jobs_with_evidence_gaps"], 2)
+            self.assertEqual(report["execution_state_counts"], {"COMPLETED": 1, "UNKNOWN": 2})
+            self.assertEqual(report["receipt_state_counts"], {"AVAILABLE": 1, "INVALID": 1, "UNOBSERVED": 1})
+            self.assertFalse(report["mutation_performed"])
+            remote.assert_not_called()
+            spawn.assert_not_called()
+            self.assertEqual({str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}, before)
+
+    def test_local_health_empty_store_does_not_certify_unreadable_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", side_effect=OSError("fixture")):
+            report = shell_jobs.local_health_summary()
+            self.assertEqual(report["health"], "unavailable")
+            self.assertEqual(report["reason"], "capacity_unreadable")
+            self.assertEqual(report["jobs_seen"], 0)
+            self.assertIsNone(report["capacity"])
+
+    def test_local_health_distinguishes_missing_and_unreadable_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "absent"
+            with patch.object(shell_jobs, "ROOT", missing):
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["reason"], "job_store_missing")
+            self.assertEqual(report["health"], "unavailable")
+            with patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                 patch.object(Path, "is_dir", side_effect=PermissionError("fixture")):
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["reason"], "job_store_unreadable")
+            self.assertEqual(report["health"], "unavailable")
+
+    def test_observation_summary_preserves_individual_outcome_counts(self):
+        def observed(state, receipt):
+            return {"contract": "registry.execution-evidence.v1",
+                    "execution_state": state, "receipt_state": receipt}
+        observations = [
+            observed("ACCEPTED", "PENDING"),
+            observed("RUNNING_REPORTED", "PENDING"),
+            observed("COMPLETED", "AVAILABLE"),
+            observed("FAILED_REPORTED", "AVAILABLE"),
+            observed("CANCELLATION_REPORTED", "AVAILABLE"),
+            observed("UNKNOWN", "INVALID"),
+        ]
+        before = json.dumps(observations)
+        with patch.object(shell_jobs, "status") as lookup, \
+             patch.object(shell_jobs.subprocess, "run") as remote, \
+             patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            summary = shell_jobs.summarize_execution_observations(observations)
+        self.assertEqual(summary["observation_count"], 6)
+        self.assertEqual(summary["execution_state_counts"], {
+            "ACCEPTED": 1, "RUNNING_REPORTED": 1, "COMPLETED": 1,
+            "FAILED_REPORTED": 1, "CANCELLATION_REPORTED": 1, "UNKNOWN": 1,
+        })
+        self.assertFalse(summary["all_reported_completed"])
+        self.assertFalse(summary["application_effect_verified"])
+        self.assertFalse(summary["automatic_retry"])
+        self.assertEqual(json.dumps(observations), before)
+        lookup.assert_not_called()
+        remote.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_observation_summary_does_not_promote_invalid_evidence(self):
+        valid = {"contract": "registry.execution-evidence.v1",
+                 "execution_state": "COMPLETED", "receipt_state": "AVAILABLE"}
+        observations = [
+            None, [], {},
+            {**valid, "contract": "unknown"},
+            {**valid, "execution_state": []},
+            {**valid, "receipt_state": "INVALID"},
+            {**valid, "receipt_state": "MISSING"},
+            {**valid, "execution_state": "RUNNING_REPORTED"},
+        ]
+        report = shell_jobs.summarize_execution_observations(observations)
+        self.assertEqual(report["execution_state_counts"]["UNKNOWN"], len(observations))
+        self.assertFalse(report["all_reported_completed"])
+
+    def test_observation_summary_distinguishes_empty_and_reported_completion(self):
+        empty = shell_jobs.summarize_execution_observations([])
+        self.assertFalse(empty["all_reported_completed"])
+        self.assertEqual(empty["observation_count"], 0)
+        complete = shell_jobs.summarize_execution_observations([{
+            "contract": "registry.execution-evidence.v1",
+            "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+        }])
+        self.assertTrue(complete["all_reported_completed"])
+        self.assertFalse(complete["application_effect_verified"])
+        self.assertFalse(complete["automatic_retry"])
 
     def test_local_health_reports_capacity_shortage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
@@ -625,3 +770,304 @@ class DurableJobTests(unittest.TestCase):
                 self.assertFalse(outcome["process_exit_observed"])
                 self.assertFalse(outcome["effect_verified"])
                 self.assertFalse(outcome["automatic_retry"])
+
+    def test_execution_evidence_separates_receipt_and_effect(self):
+        cases = [
+            ({"state": "queued"}, False, [], "ACCEPTED", "PENDING"),
+            ({"state": "running"}, False, [], "RUNNING_REPORTED", "PENDING"),
+            ({"state": "completed", "exit_code": 0}, True, [], "COMPLETED", "AVAILABLE"),
+            ({"state": "completed", "exit_code": 0}, False, [], "UNKNOWN", "MISSING"),
+            ({"state": "failed", "exit_code": 255}, True, [], "UNKNOWN", "AVAILABLE"),
+            ({"state": "failed", "exit_code": 1}, True, [], "FAILED_REPORTED", "AVAILABLE"),
+            ({"state": "timed_out"}, True, [], "UNKNOWN", "AVAILABLE"),
+            ({"state": "running"}, True, ["RECEIPT_STATE_CONFLICT"], "UNKNOWN", "INVALID"),
+            ({"state": "recovery_required"}, True, ["FINAL_RECEIPT_UNREADABLE"], "UNKNOWN", "INVALID"),
+            ({"state": "completed", "exit_code": 0}, True, ["JOB_ID_MISMATCH"], "UNKNOWN", "AVAILABLE"),
+        ]
+        for data, present, issues, expected, receipt in cases:
+            with self.subTest(data=data, issues=issues):
+                evidence = shell_jobs.project_execution_evidence(data, present, issues)
+                self.assertEqual(evidence["execution_state"], expected)
+                self.assertEqual(evidence["receipt_state"], receipt)
+                self.assertEqual(evidence["client_connection_state"], "UNOBSERVED")
+                self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+                self.assertFalse(evidence["automatic_retry"])
+
+    def test_execution_evidence_is_read_only_and_additive(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            with patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.status(job.name)
+            remote.assert_not_called()
+            spawn.assert_not_called()
+            self.assertEqual(result["state"], "completed")
+            self.assertEqual(result["outcome"]["category"], "PROCESS_EXIT_SUCCESS")
+            self.assertEqual(result["execution_evidence"]["execution_state"], "COMPLETED")
+            self.assertEqual(result["execution_evidence"]["application_effect_state"], "UNKNOWN")
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_worker_source_observation_is_diagnostic_only(self):
+        current = shell_jobs._worker_source_observation()
+        self.assertEqual(current["module"], "shell_jobs.py")
+        self.assertEqual(len(current["source_sha256"]), 64)
+        changed = {**current, "source_sha256": "0" * 64}
+        self.assertEqual(shell_jobs._source_observation_state(current, current), "MATCH")
+        self.assertEqual(shell_jobs._source_observation_state(changed, current), "DIFFERENT")
+        self.assertEqual(shell_jobs._source_observation_state(None, current), "UNOBSERVED")
+        self.assertEqual(shell_jobs._source_observation_state({"source_sha256": "invalid"}, current), "UNOBSERVED")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running", "worker_source_observation": changed}))
+            (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            with patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.status(job.name)
+            self.assertEqual(result["worker_source_comparison"], "DIFFERENT")
+            self.assertEqual(result["state"], "completed")
+            self.assertFalse(result["outcome"]["effect_verified"])
+            self.assertFalse(result["outcome"]["automatic_retry"])
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+            remote.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_versioned_source_observations_preserve_legacy_receipts(self):
+        current = shell_jobs._worker_source_observation()
+        for observation, expected in (
+            (None, "UNOBSERVED"),
+            ({**current, "contract": "registry.worker-source-observation.v2"}, "UNOBSERVED"),
+            ({**current, "source_sha256": "a" * 64}, "DIFFERENT"),
+            (current, "MATCH"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("a" * 32)
+                job.mkdir()
+                metadata = {"state": "running", "future_extension": {"version": 2}}
+                if observation is not None:
+                    metadata["worker_source_observation"] = observation
+                (job / "status.json").write_text(json.dumps(metadata))
+                (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+                before = {p.name: p.read_bytes() for p in job.iterdir()}
+                result = shell_jobs.status(job.name)
+                self.assertEqual(result["worker_source_comparison"], expected)
+                self.assertEqual(result["execution_evidence"]["execution_state"], "COMPLETED")
+                self.assertEqual(result["execution_evidence"]["application_effect_state"], "UNKNOWN")
+                self.assertFalse(result["execution_evidence"]["automatic_retry"])
+                self.assertEqual(result["future_extension"], {"version": 2})
+                self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_semantically_invalid_receipts_remain_unknown_in_projection(self):
+        for receipt, issue in (
+            ({"state": "completed", "exit_code": False}, "COMPLETION_EXIT_CODE_INVALID"),
+            ({"state": "future_state"}, "UNKNOWN_JOB_STATE"),
+        ):
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("b" * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps({"state": "running"}))
+                (job / "result.json").write_text(json.dumps(receipt))
+                result = shell_jobs.status(job.name)
+                self.assertIn(issue, result["diagnostics"]["issues"])
+                self.assertEqual(result["execution_evidence"]["receipt_state"], "INVALID")
+                self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
+                self.assertFalse(result["execution_evidence"]["automatic_retry"])
+                self.assertEqual(shell_jobs.local_health_summary()["receipt_state_counts"], {"INVALID": 1})
+
+    def test_failure_observation_does_not_infer_transport_root_cause(self):
+        for record, present, issues, expected in (
+            ({"state": "running"}, False, [], "NONE_OBSERVED"),
+            ({"state": "failed", "exit_code": 255}, True, [], "SSH_EXIT_AMBIGUOUS"),
+            ({"state": "failed", "exit_code": 1}, True, [], "NONZERO_EXIT_REPORTED"),
+            ({"state": "failed", "failure_stage": "worker_spawn"}, True, [], "WORKER_SPAWN_REPORTED"),
+            ({"state": "failed", "error": "OSError"}, True, [], "WORKER_FAILURE_REPORTED"),
+            ({"state": "timed_out"}, True, [], "TIMEOUT_REPORTED"),
+            ({"state": "interrupted"}, False, [], "RESULT_UNAVAILABLE"),
+            ({"state": "recovery_required"}, True, [], "UNDETERMINED"),
+            ({"state": "completed", "exit_code": 0}, True, ["JOB_ID_MISMATCH"], "RECORD_INTEGRITY"),
+        ):
+            with self.subTest(record=record, issues=issues):
+                evidence = shell_jobs.project_execution_evidence(record, present, issues)
+                self.assertEqual(evidence["failure_observation"], expected)
+                self.assertEqual(evidence["application_effect_state"], "UNKNOWN")
+                self.assertFalse(evidence["automatic_retry"])
+
+    def test_receipt_merge_preserves_original_identity_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running", "job_id": "b" * 32}))
+            (job / "result.json").write_text(json.dumps({
+                "state": "completed", "exit_code": 0, "job_id": job.name,
+            }))
+            before = {p.name: p.read_bytes() for p in job.iterdir()}
+            result = shell_jobs.status(job.name)
+            self.assertIn("JOB_ID_MISMATCH", result["diagnostics"]["issues"])
+            self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertEqual(result["execution_evidence"]["failure_observation"], "RECORD_INTEGRITY")
+            self.assertEqual(shell_jobs.local_health_summary()["execution_state_counts"], {"UNKNOWN": 1})
+            self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_conflicting_records_retain_storage_reservation(self):
+        for metadata, receipt in (
+            ({"state": "running", "job_id": "wrong"}, {"state": "completed", "exit_code": 0}),
+            ({"state": "running"}, {"state": "completed", "exit_code": False}),
+            ({"state": "running"}, {"state": "completed", "exit_code": 1}),
+            ({"state": "running"}, {"state": "completed", "exit_code": 0, "job_id": "wrong"}),
+            ([], {"state": "completed", "exit_code": 0}),
+        ):
+            with self.subTest(metadata=metadata, receipt=receipt), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("a" * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                (job / "result.json").write_text(json.dumps(receipt))
+                (job / "local-drain.json").write_text(json.dumps({
+                    "contract": "registry.shell-job-local-drain.v1",
+                    "job_id": job.name, "local_streams_drained": True,
+                    "local_process_exit_code": 0, "remote_process_tree_verified": False,
+                }))
+                before = {p.name: p.read_bytes() for p in job.iterdir()}
+                report = shell_jobs.resource_status()
+                self.assertEqual(report["pending_reservation_count"], 1)
+                self.assertEqual(report["reserved_bytes"], 4 * shell_jobs.MAX_LOG_BYTES)
+                self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_idle_worker_does_not_rewrite_unchanged_log_streams(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "queued"}))
+            (job / "input.json").write_text(json.dumps({
+                "argv": [sys.executable, "-c", "import time; time.sleep(0.8); print('fixture')"],
+                "timeout": 2,
+            }))
+            real_replace = os.replace
+            with patch.object(shell_jobs.os, "replace", wraps=real_replace) as replace:
+                shell_jobs.run_worker(job.name)
+            log_writes = [Path(call.args[1]).name for call in replace.call_args_list
+                          if Path(call.args[1]).suffix == ".log"]
+            self.assertEqual(log_writes.count("stderr.log"), 1)
+            self.assertIn(log_writes.count("stdout.log"), (1, 2))
+            self.assertEqual((job / "stdout.log").read_text(), "fixture\n")
+            self.assertEqual((job / "stderr.log").read_bytes(), b"")
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["state"], "completed")
+            self.assertTrue(result["local_drain"]["local_streams_drained"])
+
+    def test_prune_retains_completed_receipts_with_contradictory_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_JOBS", 1):
+            completed = {"state": "completed", "exit_code": 0}
+            fixtures = (
+                ("a", {"state": "running", "job_id": "wrong"}, completed),
+                ("b", {"state": "running"}, {**completed, "job_id": "wrong"}),
+                ("c", [], completed),
+                ("d", {"state": "running"}, {**completed, "local_worker_exit_verified": False}),
+                ("e", {"state": "running"}, completed),
+            )
+            for name, metadata, receipt in fixtures:
+                job = Path(tmp) / (name * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                (job / "result.json").write_text(json.dumps(receipt))
+            before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
+            shell_jobs._prune()
+            self.assertFalse((Path(tmp) / ("e" * 32)).exists())
+            for name in "abcd":
+                job = Path(tmp) / (name * 32)
+                for record in ("status.json", "result.json"):
+                    path = job / record
+                    self.assertEqual(path.read_bytes(), before[str(path)])
+
+    def test_legacy_outcome_agrees_with_conflicting_receipt_diagnostics(self):
+        for metadata, receipt in (
+            ({"state": "running", "job_id": "wrong"}, {"state": "completed", "exit_code": 0}),
+            ({"state": "running"}, {"state": "completed", "exit_code": 0, "job_id": "wrong"}),
+            ({"state": "completed", "exit_code": 0}, None),
+        ):
+            with self.subTest(metadata=metadata, receipt=receipt), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("a" * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                if receipt is not None:
+                    (job / "result.json").write_text(json.dumps(receipt))
+                before = {p.name: p.read_bytes() for p in job.iterdir()}
+                result = shell_jobs.status(job.name)
+                self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
+                self.assertEqual(result["outcome"]["category"], "UNKNOWN_EXECUTION_STATE")
+                self.assertFalse(result["outcome"]["process_exit_observed"])
+                self.assertFalse(result["outcome"]["automatic_retry"])
+                issues = result["diagnostics"]["issues"]
+                self.assertEqual(len(issues), len(set(issues)))
+                self.assertEqual(result["diagnostics"]["evidence_gap_count"], len(issues))
+                self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_large_dual_stream_output_preserves_exact_bounded_tails(self):
+        # Exercise several valid operator budgets rather than relying on a
+        # single retention size. Fixture volume scales with each budget.
+        for limit, response_limit in (
+            (65536, 4096),
+            (131072, 16384),
+            (262144, 262144),
+        ):
+            with self.subTest(limit=limit, response_limit=response_limit):
+                self._assert_dual_stream_budget(limit, response_limit)
+
+    def _assert_dual_stream_budget(self, limit, response_limit):
+        import tracemalloc
+
+        block = 8192
+        repetitions = (16 * limit + block - 1) // block
+        script = (
+            "import sys\n"
+            "out=sys.stdout.buffer;err=sys.stderr.buffer\n"
+            f"for _ in range({repetitions}):\n"
+            f"    out.write(b'A'*{block});out.flush()\n"
+            f"    err.write(b'B'*{block});err.flush()\n"
+            "out.write(b'OUT_END');out.flush()\n"
+            "err.write(b'ERR_END');err.flush()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_LOG_BYTES", limit), \
+             patch.object(shell_jobs, "MAX_BYTES", response_limit):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "queued"}))
+            (job / "input.json").write_text(json.dumps({
+                "argv": [sys.executable, "-c", script],
+                "timeout": 5,
+            }))
+            # Measure Python allocations in the local worker, not child RSS
+            # or total container memory. The bound scales with retained bytes.
+            tracemalloc.start()
+            try:
+                shell_jobs.run_worker(job.name)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            produced_bytes = 2 * repetitions * block
+            self.assertLess(peak, produced_bytes,
+                            "worker Python allocation peak exceeded fixture output")
+            result = shell_jobs.status(job.name)
+            self.assertEqual(result["state"], "completed")
+            self.assertTrue(result["local_drain"]["local_streams_drained"])
+            for stream, byte, marker in (
+                ("stdout", b"A", b"OUT_END"),
+                ("stderr", b"B", b"ERR_END"),
+            ):
+                expected = byte * (limit - len(marker)) + marker
+                self.assertEqual((job / (stream + ".log")).read_bytes(), expected)
+                self.assertEqual(result[stream].encode(), expected[-response_limit:])
+                self.assertEqual(result[stream + "_retained_bytes"], limit)
+                self.assertEqual(result[stream + "_response_truncated"], response_limit < limit)
+            self.assertFalse(result["outcome"]["effect_verified"])

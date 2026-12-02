@@ -1,0 +1,691 @@
+"""Offline bulk admission contract: no remote SSH execution."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import shell_jobs
+
+
+class BulkJobTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = patch.object(shell_jobs, "ROOT", Path(tmp.name))
+        root.start()
+        self.addCleanup(root.stop)
+        self.batch_id = "a" * 32
+        self.jobs = [
+            {"argv": ["ssh", "fixture", "read-one"], "timeout_seconds": 10, "key_name": "fixture"},
+            {"argv": ["ssh", "fixture", "read-two"], "timeout_seconds": 10, "key_name": "fixture"},
+        ]
+
+    def test_batch_uses_independent_durable_job_ids_and_replays_without_spawn(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            first = shell_jobs.start_batch(self.batch_id, self.jobs)
+            second = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(first["batch_id"], self.batch_id)
+        self.assertEqual([x["job_id"] for x in first["items"]], [x["job_id"] for x in second["items"]])
+        self.assertEqual(len({x["job_id"] for x in first["items"]}), 2)
+        self.assertEqual(spawn.call_count, 2)
+        for item in first["items"]:
+            self.assertTrue((shell_jobs.ROOT / item["job_id"] / "input.json").is_file())
+
+    def test_conflicting_request_does_not_dispatch(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            shell_jobs.start_batch(self.batch_id, self.jobs)
+            with self.assertRaisesRegex(ValueError, "batch_id_conflict"):
+                shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        self.assertEqual(spawn.call_count, 2)
+
+    def test_storage_rejection_is_per_item_and_persisted(self):
+        disk = type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(report["submission_counts"]["rejected"], 2)
+        self.assertEqual(shell_jobs.batch_status(self.batch_id)["submission_counts"]["rejected"], 2)
+        spawn.assert_not_called()
+
+    def test_missing_receipt_is_unknown_and_never_replayed(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+            job = shell_jobs.ROOT / report["items"][0]["job_id"]
+            (job / "status.json").unlink()
+            again = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        self.assertEqual(again["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+        self.assertFalse(again["summary"]["all_reported_completed"])
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_status_uses_existing_evidence_without_log_payload(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        (job / "stdout.log").write_text("private fixture")
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertTrue(report["summary"]["all_reported_completed"])
+        self.assertNotIn("private fixture", json.dumps(report))
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_invalid_batch_id_and_empty_submission(self):
+        with self.assertRaises(ValueError):
+            shell_jobs.start_batch("../bad", self.jobs)
+        with self.assertRaises(ValueError):
+            shell_jobs.start_batch(self.batch_id, [])
+
+    def test_partial_capacity_rejection_does_not_erase_accepted_job(self):
+        free = shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES
+        disk = type("Disk", (), {"f_bavail": free, "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(report["submission_counts"], {"submitted": 1, "rejected": 1, "unknown": 0})
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(report["items"][1]["admission"]["error"], "insufficient_job_storage")
+
+    def test_concurrent_identical_submission_has_only_one_dispatch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(shell_jobs.start_batch, self.batch_id, self.jobs) for _ in range(2)]
+                results = [future.result() for future in futures]
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual([x["job_id"] for x in results[0]["items"]],
+                         [x["job_id"] for x in results[1]["items"]])
+
+    def test_first_batch_creates_private_job_root(self):
+        root = shell_jobs.ROOT / "new-store"
+        with patch.object(shell_jobs, "ROOT", root), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((root / "_batches").stat().st_mode & 0o777, 0o700)
+
+    def test_cancel_batch_preserves_completed_and_delegates_active_members(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        completed, active = [shell_jobs.ROOT / item["job_id"] for item in report["items"]]
+        (completed / "result.json").write_text(json.dumps({"job_id": completed.name, "state": "completed", "exit_code": 0}))
+        (active / "worker.pid").unlink()
+        with patch.object(shell_jobs, "cancel", return_value={"cancel_error": "remote_state_unconfirmed"}) as cancel:
+            report = shell_jobs.cancel_batch(self.batch_id)
+        cancel.assert_called_once_with(active.name)
+        self.assertTrue(report["cancellation_requested"])
+        self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
+        self.assertEqual(report["cancellation_attempts"][0]["cancel_error"], "remote_state_unconfirmed")
+
+    def test_persisted_cancel_request_blocks_remaining_admissions(self):
+        def admit(**kwargs):
+            marker = shell_jobs._batch_path(self.batch_id) / "cancel-request.json"
+            shell_jobs._write(marker, {"batch_id": self.batch_id})
+            return {"state": "rejected", "error": "fixture"}
+        with patch.object(shell_jobs, "_admit_job", side_effect=admit) as admission:
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        admission.assert_called_once()
+        self.assertEqual(report["items"][1]["admission"]["error"], "batch_cancel_requested")
+        self.assertTrue(report["cancellation_requested"])
+
+    def test_cancel_batch_does_not_dispatch_missing_members(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "status.json").unlink()
+        with patch.object(shell_jobs, "cancel") as cancel:
+            report = shell_jobs.cancel_batch(self.batch_id)
+        cancel.assert_not_called()
+        self.assertTrue(report["cancellation_requested"])
+        self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+
+    def test_pruned_batch_job_preserves_completion_without_log_payload(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        (job / "stdout.log").write_text("private fixture")
+        with patch.object(shell_jobs, "MAX_JOBS", 1):
+            shell_jobs._prune()
+        self.assertFalse(job.exists())
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
+        self.assertNotIn("private fixture", json.dumps(report))
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_failed_archive_retains_live_job(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        with patch.object(shell_jobs, "MAX_JOBS", 1), patch.object(shell_jobs, "_archive_batch_completion", return_value=False):
+            shell_jobs._prune()
+        self.assertTrue(job.exists())
+
+    def test_archived_evidence_does_not_hide_corruption_in_live_record(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+        job = shell_jobs.ROOT / report["items"][0]["job_id"]
+        (job / "result.json").write_text(json.dumps({"job_id": job.name, "state": "completed", "exit_code": 0}))
+        self.assertTrue(shell_jobs._archive_batch_completion(self.batch_id, job.name))
+        (job / "status.json").write_text("invalid json")
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+
+    def test_private_marker_is_compatible_with_existing_cancel_and_recovery(self):
+        import shlex
+        import subprocess
+        job_id = "b" * 32
+        wrapper = shell_jobs._remote_wrapper("printf fixture", job_id, 10, private_home=True)
+        cancel = shell_jobs._cancel_argv({"argv": ["ssh", "fixture", wrapper], "private_home": True}, job_id)[-1]
+        for command in (wrapper, cancel):
+            script = shlex.split(command)[2]
+            self.assertIn('$HOME/.mad4b-shell-jobs', script)
+            self.assertNotIn('/tmp/mad4b-shell-jobs', script)
+            subprocess.run(["bash", "-n", "-c", script], check=True)
+        legacy = shell_jobs._cancel_argv({"argv": ["ssh", "fixture", "command"]}, job_id)[-1]
+        self.assertIn("/tmp/mad4b-shell-jobs", legacy)
+
+    def test_preflight_rejection_and_stable_request_identity(self):
+        identity = {"contract": "fixture", "operations": ["one", "two"]}
+        jobs = [self.jobs[0], {"rejection": "readback_preflight_denied"}]
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, jobs, request_identity=identity)
+            self.assertEqual(shell_jobs.replay_batch(self.batch_id, identity)["batch_id"], self.batch_id)
+            again = shell_jobs.start_batch(self.batch_id, [{"rejection": "changed"}, self.jobs[1]], request_identity=identity)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(report["submission_counts"]["rejected"], 1)
+        self.assertEqual(again["items"][1]["admission"]["error"], "readback_preflight_denied")
+
+    def test_large_batch_page_preserves_full_summary_and_order(self):
+        jobs = [{"rejection": "fixture"} for _ in range(257)]
+        first = shell_jobs.start_batch(self.batch_id, jobs, page_limit=100)
+        second = shell_jobs.batch_status(self.batch_id, offset=100, limit=100)
+        last = shell_jobs.batch_status(self.batch_id, offset=200, limit=100)
+        self.assertEqual([len(x["items"]) for x in (first, second, last)], [100, 100, 57])
+        self.assertEqual([x["pagination"]["next_offset"] for x in (first, second, last)], [100, 200, None])
+        self.assertEqual([x["index"] for page in (first, second, last) for x in page["items"]], list(range(257)))
+        self.assertEqual(last["submission_counts"]["rejected"], 257)
+        self.assertEqual(last["summary"]["observation_count"], 257)
+
+    def test_interrupted_admission_never_replays_a_dispatched_member(self):
+        real_write = shell_jobs._write
+        def interrupted(path, data):
+            if path.parent == shell_jobs._batch_path(self.batch_id) and path.name != "manifest.json":
+                raise OSError("simulated response interruption")
+            return real_write(path, data)
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with patch.object(shell_jobs, "_write", side_effect=interrupted):
+                with self.assertRaises(OSError):
+                    shell_jobs.start_batch(self.batch_id, self.jobs)
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(report["submission_counts"]["submitted"], 1)
+        self.assertEqual(report["submission_counts"]["unknown"], 1)
+
+    def test_cancel_page_does_not_limit_cancellation_scope(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, self.jobs)
+        for item in report["items"]:
+            (shell_jobs.ROOT / item["job_id"] / "worker.pid").unlink()
+        with patch.object(shell_jobs, "cancel", return_value={}) as cancel:
+            result = shell_jobs.cancel_batch(self.batch_id, offset=1, limit=1)
+        self.assertEqual(cancel.call_count, 2)
+        self.assertEqual(result["cancellation_attempt_count"], 2)
+        self.assertEqual(len(result["cancellation_attempts"]), 1)
+        self.assertEqual(result["items"][0]["index"], 1)
+
+    def test_actual_local_workers_preserve_mixed_exit_results(self):
+        import sys
+        import time
+        jobs = [{"argv": [sys.executable, "-c", "print('fixture'); raise SystemExit(" + str(code) + ")"],
+                 "timeout_seconds": 10, "key_name": "fixture"} for code in (0, 3)]
+        with patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            report = shell_jobs.start_batch(self.batch_id, jobs)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            report = shell_jobs.batch_status(self.batch_id)
+            counts = report["summary"]["execution_state_counts"]
+            if counts["COMPLETED"] == 1 and counts["FAILED_REPORTED"] == 1:
+                break
+            time.sleep(.05)
+        self.assertEqual(counts["COMPLETED"], 1)
+        self.assertEqual(counts["FAILED_REPORTED"], 1)
+        self.assertFalse(report["summary"]["all_reported_completed"])
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_private_wrapper_preserves_exit_when_process_identity_is_unavailable(self):
+        import os
+        import shlex
+        import subprocess
+        for index, code in enumerate((0, 9)):
+            with tempfile.TemporaryDirectory() as home:
+                command = shell_jobs._remote_wrapper("exit " + str(code), format(index, "032x"), 10, private_home=True)
+                script = shlex.split(command)[2]
+                # Simulate a very short process disappearing before /proc read.
+                # The actual local child must still be waited for and its status preserved.
+                result = subprocess.run(["bash", "-c", "awk() { return 1; }; " + script],
+                                        env={**os.environ, "HOME": home}, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, code, result.stderr.decode("utf-8", "replace"))
+                marker = Path(home) / ".mad4b-shell-jobs" / format(index, "032x") / "process"
+                self.assertFalse(marker.exists())
+
+    def test_fresh_interpreter_recovers_batch_without_redispatch(self):
+        import os
+        import subprocess
+        import sys
+        import time
+        job = {"argv": [sys.executable, "-c", "print('restart fixture')"],
+               "timeout_seconds": 10, "key_name": "fixture"}
+        with patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            first = shell_jobs.start_batch(self.batch_id, [job])
+        job_id = first["items"][0]["job_id"]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if shell_jobs.batch_status(self.batch_id)["summary"]["all_reported_completed"]:
+                break
+            time.sleep(.05)
+        self.assertTrue(shell_jobs.batch_status(self.batch_id)["summary"]["all_reported_completed"])
+        program = (
+            "import json, shell_jobs; "
+            "from unittest.mock import patch; "
+            "from sys import argv; "
+            "with_payload = json.loads(argv[2]); "
+            "print(json.dumps([shell_jobs.recover_active_jobs(), "
+            "shell_jobs.start_batch(argv[1], with_payload)]))"
+        )
+        env = {**os.environ, "SHELL_JOB_DIRECTORY": str(shell_jobs.ROOT)}
+        result = subprocess.run([sys.executable, "-c", program, self.batch_id, json.dumps([job])],
+                                cwd=str(Path(shell_jobs.__file__).parent), env=env,
+                                check=True, capture_output=True, text=True, timeout=15)
+        recovered, report = json.loads(result.stdout)
+        self.assertEqual(recovered["scanned"], 0)
+        self.assertTrue(report["summary"]["all_reported_completed"])
+        self.assertEqual(report["items"][0]["job_id"], job_id)
+        self.assertEqual(len([p for p in shell_jobs.ROOT.iterdir() if len(p.name) == 32]), 1)
+
+    def test_startup_recovery_ignores_foreign_and_conflicting_job_records(self):
+        with tempfile.TemporaryDirectory() as external:
+            root = shell_jobs.ROOT
+            foreign = root / ("z" * 32)
+            foreign.mkdir()
+            conflicting = root / ("b" * 32)
+            conflicting.mkdir()
+            link = root / ("c" * 32)
+            link.symlink_to(external, target_is_directory=True)
+            for directory in (foreign, conflicting, Path(external)):
+                (directory / "status.json").write_text(json.dumps({"state": "running", "job_id": "a" * 32}))
+                (directory / "input.json").write_text(json.dumps({"argv": ["ssh", "fixture", "command"]}))
+            with patch.object(shell_jobs.subprocess, "run") as remote:
+                report = shell_jobs.recover_active_jobs()
+            remote.assert_not_called()
+            self.assertEqual(report["scanned"], 1)
+            self.assertEqual(report["uncertain"], 1)
+            self.assertFalse((conflicting / "result.json").exists())
+            self.assertFalse((Path(external) / "result.json").exists())
+
+    def test_startup_recovery_preserves_batch_members_with_mixed_evidence(self):
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            first = shell_jobs.start_batch(self.batch_id, self.jobs)
+        completed, active = [shell_jobs.ROOT / item["job_id"] for item in first["items"]]
+        (completed / "result.json").write_text(json.dumps({"job_id": completed.name, "state": "completed", "exit_code": 0}))
+        with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 9})()) as remote:
+            recovered = shell_jobs.recover_active_jobs()
+        self.assertEqual(recovered["uncertain"], 1)
+        self.assertEqual(remote.call_count, 1)
+        report = shell_jobs.batch_status(self.batch_id)
+        self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
+        self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+        self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_inventory_member_uses_existing_worker_and_complete_artifact(self):
+        from unittest.mock import AsyncMock
+        request = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory", "post_id": 0}
+        prepared = {"inventory": request, "timeout_seconds": 10, "key_name": "fixture"}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, [prepared])
+        job_id = report["items"][0]["job_id"]
+        self.assertEqual(spawn.call_count, 1)
+        import remote_transport
+        response = {"contract": "mad4b.registry-remote-wpcli.v1", "state": "VERIFIED",
+                    "scope": request["scope_id"], "operation": request["operation"],
+                    "result": {"kind": "queries", "items": [], "inventory_total": 0, "next_cursor": None},
+                    "mutation_performed": False}
+        with patch.object(remote_transport, "remote_wpcli", new=AsyncMock(return_value=response)) as reader:
+            shell_jobs.run_worker(job_id)
+        reader.assert_awaited_once()
+        self.assertTrue(shell_jobs.batch_status(self.batch_id)["summary"]["all_reported_completed"])
+        page = shell_jobs.read_log_page(job_id, "inventory", limit=4096)
+        self.assertEqual(json.loads(page["text"]), response)
+
+    def test_inventory_cancel_is_cooperative_and_not_remote_termination(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory", "post_id": 0}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, [{"inventory": request, "timeout_seconds": 10, "key_name": "fixture"}])
+        job_id = report["items"][0]["job_id"]
+        with patch.object(shell_jobs.subprocess, "run") as remote:
+            result = shell_jobs.cancel(job_id)
+            shell_jobs.run_worker(job_id)
+        remote.assert_not_called()
+        self.assertTrue(result["inventory_stop_requested"])
+        self.assertFalse(result["remote_process_tree_verified"])
+        self.assertEqual(shell_jobs.status(job_id)["state"], "interrupted")
+
+    def test_inventory_recovery_does_not_dispatch_remote_cancel(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory", "post_id": 0}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, [{"inventory": request, "timeout_seconds": 10, "key_name": "fixture"}])
+        job_id = report["items"][0]["job_id"]
+        with patch.object(shell_jobs.subprocess, "run") as remote:
+            recovered = shell_jobs.recover_active_jobs()
+        remote.assert_not_called()
+        self.assertEqual(recovered["uncertain"], 1)
+        self.assertEqual(shell_jobs.status(job_id)["state"], "recovery_required")
+
+    def test_duration_history_only_uses_comparable_successful_receipts(self):
+        from datetime import datetime, timezone, timedelta
+        begun = datetime.now(timezone.utc) - timedelta(seconds=200)
+        contexts = [{"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory"}] * 3
+        for index, (elapsed, valid) in enumerate(((20, True), (50, True), (100, False))):
+            job_id = format(index, "032x")
+            directory = shell_jobs.ROOT / job_id
+            directory.mkdir()
+            (directory / "status.json").write_text(json.dumps({
+                "job_id": job_id, "job_kind": "inventory", "started_at": begun.isoformat(),
+                "readback_timing_context": contexts[index]}))
+            (directory / "result.json").write_text(json.dumps({
+                "state": "completed" if valid else "failed", "exit_code": 0 if valid else 1,
+                "inventory_result_state": "VERIFIED" if valid else "DENIED",
+                "finished_at": (begun + timedelta(seconds=elapsed)).isoformat()}))
+        history = shell_jobs.readback_duration_history()
+        self.assertEqual(history[("fixture", "fixture:site", "query_inventory")], [50, 20])
+
+    def test_volume_history_preserves_verified_byte_measurement(self):
+        from datetime import datetime, timezone, timedelta
+        begun = datetime.now(timezone.utc) - timedelta(seconds=30)
+        job_id = "b" * 32
+        directory = shell_jobs.ROOT / job_id
+        directory.mkdir()
+        (directory / "status.json").write_text(json.dumps({
+            "job_id": job_id, "job_kind": "inventory", "started_at": begun.isoformat(),
+            "readback_timing_context": {"target_id": "fixture", "scope_id": "fixture:site",
+                                       "operation": "query_inventory"}}))
+        (directory / "result.json").write_text(json.dumps({
+            "state": "completed", "exit_code": 0, "inventory_result_state": "VERIFIED",
+            "inventory_measurement": {"payload_bytes": 123456, "fragment_count": 3},
+            "finished_at": (begun + timedelta(seconds=20)).isoformat()}))
+        self.assertEqual(shell_jobs.readback_duration_history(include_volume=True)[
+            ("fixture", "fixture:site", "query_inventory")],
+            [{"elapsed_seconds": 20, "payload_bytes": 123456}])
+
+
+    def test_volume_reservation_prevents_overadmission_across_concurrent_batches(self):
+        from concurrent.futures import ThreadPoolExecutor
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "query_inventory", "post_id": 0}
+        expected = 10 * 1024 * 1024
+        job = {"inventory": request, "timeout_seconds": 10, "key_name": "fixture",
+               "expected_payload_bytes": expected}
+        per_job = 4 * shell_jobs.MAX_LOG_BYTES + 3 * expected
+        disk = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 2 * per_job,
+                                 "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                reports = list(pool.map(lambda i: shell_jobs.start_batch(format(i+1, "032x"), [job]), range(4)))
+            capacity = shell_jobs.resource_status()
+        self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports), 2)
+        self.assertEqual(sum(report["submission_counts"]["rejected"] for report in reports), 2)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual(capacity["reserved_bytes"], 2 * per_job)
+
+    def test_larger_than_available_inventory_is_rejected_without_dispatch(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "query_inventory", "post_id": 0}
+        disk = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES,
+                                 "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen") as spawn:
+            report = shell_jobs.start_batch(self.batch_id, [{"inventory": request,
+                "timeout_seconds": 10, "key_name": "fixture", "expected_payload_bytes": 1000000}])
+        self.assertEqual(report["submission_counts"]["rejected"], 1)
+        spawn.assert_not_called()
+
+
+    def test_measured_memory_reservation_shared_across_concurrent_admissions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "query_inventory", "post_id": 0}
+        memory = 100 * 1024 * 1024
+        job = {"inventory": request, "timeout_seconds": 10, "key_name": "fixture",
+               "memory_reservation_bytes": memory}
+        disk = type("Disk", (), {"f_bavail": 10**10, "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs, "local_compute_capacity", return_value={"available_memory_bytes": memory * 2}), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                reports = list(pool.map(lambda i: shell_jobs.start_batch(format(i+1, "032x"), [job]), range(4)))
+            capacity = shell_jobs.resource_status(include_compute=True)
+        self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports), 2)
+        self.assertEqual(sum(report["submission_counts"]["rejected"] for report in reports), 2)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual(capacity["compute"]["pending_memory_reservation_bytes"], memory * 2)
+        self.assertTrue(all(report["items"][0]["admission"].get("error") == "insufficient_job_memory"
+                            for report in reports if report["submission_counts"]["rejected"]))
+
+    def test_memory_estimation_scales_measured_worker_peak(self):
+        samples = [{"payload_bytes": 100, "peak_worker_rss_bytes": 400},
+                   {"payload_bytes": 200, "peak_worker_rss_bytes": 600}]
+        self.assertEqual(shell_jobs.estimate_inventory_memory(samples, 300), 1200)
+        self.assertEqual(shell_jobs.estimate_inventory_memory(samples, 50), 600)
+        self.assertIsNone(shell_jobs.estimate_inventory_memory([{"payload_bytes": 100}], 300))
+
+
+    def test_concurrent_real_workers_preserve_paginated_results_and_replay(self):
+        """Four simultaneous submitters exercise the actual local worker lifecycle."""
+        import sys
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        count, batch_size = 4, 8
+        payload_size = 256 * 1024
+        batches = []
+        for batch_index in range(count):
+            batch_id = format(batch_index + 1, "032x")
+            jobs = []
+            for member in range(batch_size):
+                token = f"{batch_index}:{member}:"
+                exit_code = 3 if member % 4 == 0 else 0
+                program = (
+                    "import sys; "
+                    f"sys.stdout.write({token!r} + 'x' * {payload_size}); "
+                    f"sys.stderr.write({token!r} + 'end'); "
+                    f"raise SystemExit({exit_code})"
+                )
+                jobs.append({"argv": [sys.executable, "-c", program],
+                             "timeout_seconds": 30, "key_name": "local-fixture"})
+            batches.append((batch_id, jobs))
+
+        started = time.monotonic()
+        # Only bypass the SSH command wrapper: admission, Popen, subprocess
+        # output draining, receipt persistence and reads are all real.
+        with patch.object(shell_jobs, "_remote_wrapper",
+                          side_effect=lambda command, job_id, timeout: command):
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                reports = list(pool.map(lambda entry: shell_jobs.start_batch(*entry), batches))
+
+        self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports),
+                         count * batch_size)
+        identifiers = [[item["job_id"] for item in report["items"]] for report in reports]
+        self.assertEqual(len({job for row in identifiers for job in row}), count * batch_size)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            settled = [shell_jobs.batch_status(batch_id, limit=3) for batch_id, _ in batches]
+            if all(report["summary"]["execution_state_counts"]["COMPLETED"]
+                   + report["summary"]["execution_state_counts"]["FAILED_REPORTED"] == batch_size
+                   for report in settled):
+                break
+            time.sleep(.05)
+
+        for batch_index, (batch_id, jobs) in enumerate(batches):
+            report = shell_jobs.batch_status(batch_id, limit=3)
+            counts = report["summary"]["execution_state_counts"]
+            self.assertEqual(counts["COMPLETED"], 6)
+            self.assertEqual(counts["FAILED_REPORTED"], 2)
+            self.assertFalse(report["summary"]["application_effect_verified"])
+            observed_ids = []
+            while True:
+                observed_ids.extend(item["job_id"] for item in report["items"])
+                offset = report["pagination"]["next_offset"]
+                if offset is None:
+                    break
+                report = shell_jobs.batch_status(batch_id, offset=offset, limit=3)
+                self.assertEqual(report["summary"]["execution_state_counts"], counts)
+            self.assertEqual(observed_ids, identifiers[batch_index])
+            for member, job_id in enumerate(observed_ids):
+                token = f"{batch_index}:{member}:"
+                page = shell_jobs.read_log_page(job_id, "stdout", limit=16384)
+                chunks = [page["text"]]
+                while page["next_offset"] is not None:
+                    page = shell_jobs.read_log_page(job_id, "stdout",
+                                                    page["next_offset"], 16384, page["snapshot"])
+                    chunks.append(page["text"])
+                self.assertEqual("".join(chunks), token + "x" * payload_size)
+                self.assertEqual(shell_jobs.read_log_page(job_id, "stderr")["text"], token + "end")
+                self.assertEqual(shell_jobs.status(job_id)["exit_code"], 3 if member % 4 == 0 else 0)
+            replay = shell_jobs.start_batch(batch_id, jobs)
+            self.assertEqual([item["job_id"] for item in replay["items"]], observed_ids)
+
+        self.assertEqual(len([entry for entry in shell_jobs.ROOT.iterdir()
+                              if len(entry.name) == 32]), count * batch_size)
+        print(f"bulk_local_stress: batches={count} workers={count * batch_size} "
+              f"stdout_payload_bytes={count * batch_size * payload_size} "
+              f"elapsed_seconds={time.monotonic() - started:.3f}")
+
+
+    def test_concurrent_inventory_workers_verify_fragments_and_isolate_corruption(self):
+        """Real independent worker processes; only the remote SSH boundary is a fixture."""
+        import subprocess
+        import sys
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        import remote_transport
+
+        # This program runs inside each independently launched worker process,
+        # using the actual scope verifier, fragment assembler and artifact writer.
+        fixture = r"""
+import base64
+import hashlib
+import json
+import re
+import sys
+from unittest.mock import patch
+import remote_transport
+import shell_jobs
+
+job_id = sys.argv[1]
+request = json.loads((shell_jobs.ROOT / job_id / "input.json").read_text())["inventory"]
+target_id = request["target_id"]
+kind = remote_transport.INVENTORY_OPERATIONS[request["operation"]]
+scope = {"root": "/fixture/site", "origin": "https://example.invalid", "environment": "production"}
+payload = {"kind": kind, "inventory_total": 3,
+           "items": [{"id": 1, "name": target_id + ":" + kind + ":" + "x" * (256 * 1024)}],
+           "next_cursor": None}
+data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+digest = hashlib.sha256(data).hexdigest()
+
+async def ssh(target, command, *, max_output=8192, timeout_seconds=None):
+    assert timeout_seconds is not None and timeout_seconds > 0
+    if command.startswith("realpath "):
+        return "/fixture/site/wp-content/uploads"
+    if command.endswith("option get home"):
+        return scope["origin"]
+    if "wp_get_environment_type()" in command:
+        return "production"
+    offset = int(re.search(r"MAD4B_INVENTORY_OFFSET=(\d+)", command).group(1))
+    assert max_output == 131072
+    fragment_digest = "0" * 64 if request["post_id"] == 9 and offset else digest
+    return json.dumps({"offset": offset, "total": len(data), "sha256": fragment_digest,
+                       "data": base64.b64encode(data[offset:offset + 49152]).decode("ascii")})
+
+with patch.object(remote_transport, "scope_for", return_value=({}, scope)), patch.object(
+        remote_transport, "ssh", new=ssh):
+    shell_jobs.run_worker(job_id)
+"""
+        actual_popen = subprocess.Popen
+        workers = []
+        def spawn(argv, **kwargs):
+            self.assertEqual(Path(argv[1]), Path(shell_jobs.__file__).resolve())
+            proc = actual_popen([sys.executable, "-c", fixture, argv[2]],
+                                cwd=str(Path(shell_jobs.__file__).parent), **kwargs)
+            workers.append(proc)
+            return proc
+
+        batches = []
+        for index in range(2):
+            batch_id = format(index + 1, "032x")
+            target = f"fixture-{index}"
+            jobs = [{"inventory": {"target_id": target, "scope_id": target + ":site",
+                                   "operation": operation, "post_id": 9 if position == 3 else 0},
+                     "timeout_seconds": 30, "key_name": target,
+                     "expected_payload_bytes": 270000}
+                    for position, operation in enumerate(remote_transport.INVENTORY_OPERATIONS)]
+            batches.append((batch_id, jobs))
+        started = time.monotonic()
+        try:
+            with patch.object(shell_jobs.subprocess, "Popen", side_effect=spawn):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    reports = list(pool.map(lambda entry: shell_jobs.start_batch(*entry), batches))
+            self.assertEqual(len(workers), 8)
+            deadline = time.monotonic() + 30
+            for proc in workers:
+                self.assertEqual(proc.wait(timeout=max(.1, deadline - time.monotonic())), 0)
+            verified_bytes = 0
+            fragments = 0
+            for (batch_id, jobs), initial in zip(batches, reports):
+                report = shell_jobs.batch_status(batch_id)
+                self.assertEqual(report["submission_counts"]["submitted"], 4)
+                counts = report["summary"]["execution_state_counts"]
+                self.assertEqual(counts["COMPLETED"], 3)
+                self.assertEqual(counts["FAILED_REPORTED"], 1)
+                self.assertFalse(report["summary"]["application_effect_verified"])
+                for job, item in zip(jobs, report["items"]):
+                    job_id = item["job_id"]
+                    request = job["inventory"]
+                    kind = remote_transport.INVENTORY_OPERATIONS[request["operation"]]
+                    page = shell_jobs.read_log_page(job_id, "inventory", limit=16384)
+                    chunks = [page["text"]]
+                    while page["next_offset"] is not None:
+                        page = shell_jobs.read_log_page(job_id, "inventory", page["next_offset"],
+                                                        16384, page["snapshot"])
+                        chunks.append(page["text"])
+                    response = json.loads("".join(chunks))
+                    receipt = json.loads((shell_jobs.ROOT / job_id / "result.json").read_text())
+                    if request["post_id"] == 9:
+                        self.assertEqual(response["state"], "DENIED")
+                        self.assertEqual(response["reason"], "inventory_changed_during_read")
+                        self.assertNotIn("inventory_measurement", receipt)
+                        self.assertNotIn("result", response)
+                    else:
+                        self.assertEqual(response["state"], "VERIFIED")
+                        self.assertEqual(response["scope"], request["scope_id"])
+                        expected = {"kind": kind, "inventory_total": 3,
+                                    "items": [{"id": 1, "name": request["target_id"] + ":" + kind + ":" + "x" * (256 * 1024)}],
+                                    "next_cursor": None}
+                        self.assertEqual(response["result"], expected)
+                        observed = receipt["inventory_measurement"]
+                        self.assertEqual(observed["payload_bytes"], len(json.dumps(expected, ensure_ascii=False).encode("utf-8")))
+                        self.assertGreater(observed["fragment_count"], 1)
+                        self.assertGreater(observed["peak_worker_rss_bytes"], 0)
+                        verified_bytes += observed["payload_bytes"]
+                        fragments += observed["fragment_count"]
+                with patch.object(shell_jobs.subprocess, "Popen", side_effect=AssertionError("unexpected replay")):
+                    replay = shell_jobs.start_batch(batch_id, jobs)
+                self.assertEqual([item["job_id"] for item in replay["items"]],
+                                 [item["job_id"] for item in initial["items"]])
+            print(f"bulk_inventory_stress: batches=2 workers=8 verified=6 denied=2 "
+                  f"verified_payload_bytes={verified_bytes} verified_fragments={fragments} "
+                  f"elapsed_seconds={time.monotonic() - started:.3f}")
+        finally:
+            for proc in workers:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)

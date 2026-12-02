@@ -1,4 +1,5 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
+import asyncio
 import json
 import codecs
 import hashlib
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import selectors
+import resource
 import shlex
 import subprocess
 import sys
@@ -51,69 +53,180 @@ def _local_drain_evidence(directory):
     return evidence
 
 
-def resource_status():
+def local_compute_capacity():
+    """Observe visible local Linux resources, not remote host capacity."""
+    available = None
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    base = Path("/sys/fs/cgroup")
+    groups = [base]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                relative = Path(line[3:].lstrip("/"))
+                if ".." not in relative.parts:
+                    current = base / relative
+                    groups += [current, *[parent for parent in current.parents if base in parent.parents]]
+                break
+    except OSError:
+        pass
+    headrooms, quotas = [], []
+    for group in dict.fromkeys(groups):
+        try:
+            limit = (group / "memory.max").read_text().strip()
+            used = int((group / "memory.current").read_text())
+            if limit != "max":
+                headrooms.append(max(0, int(limit) - used))
+        except (OSError, ValueError):
+            pass
+        try:
+            quota, period = (group / "cpu.max").read_text().split()
+            if quota != "max" and int(quota) > 0 and int(period) > 0:
+                quotas.append(int(quota) / int(period))
+        except (OSError, ValueError):
+            pass
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (OSError, AttributeError):
+        affinity = os.cpu_count()
+    effective = min([float(affinity), *quotas]) if affinity else min(quotas, default=None)
+    try:
+        load = os.getloadavg()[0]
+    except (OSError, AttributeError):
+        load = None
+    memory = [value for value in [available, *headrooms] if value is not None]
+    return {"available_memory_bytes": min(memory) if memory else None,
+            "host_available_memory_bytes": available,
+            "visible_cgroup_memory_headroom_bytes": min(headrooms, default=None),
+            "effective_cpu_count": effective, "host_load_1m": load,
+            "scope": "local_visible_linux_resources", "cpu_admission_enforced": False}
+
+
+def estimate_inventory_memory(observations, expected_payload_bytes):
+    """Scale measured worker RSS conservatively; unknown stays unknown."""
+    estimates = []
+    for sample in observations:
+        if not isinstance(sample, dict):
+            continue
+        rss, size = sample.get("peak_worker_rss_bytes"), sample.get("payload_bytes")
+        if type(rss) is not int or rss <= 0 or type(size) is not int or size <= 0:
+            continue
+        expected = max(size, expected_payload_bytes or 0)
+        estimates.append((rss * expected + size - 1) // size)
+    return max(estimates, default=None)
+
+
+def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
+                    include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
     disk = os.statvfs(ROOT)
     free = disk.f_bavail * disk.f_frsize
     # Include both streams and transient replacement files.
     per_job = 4 * MAX_LOG_BYTES
+    requested = per_job if new_job_reservation_bytes is None else max(per_job, new_job_reservation_bytes)
     reserved = 0
+    reserved_memory = 0
     pending = 0
     for directory in ROOT.iterdir():
         try:
-            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+            if (directory.name == exclude_job_id or directory.is_symlink()
+                    or not directory.is_dir() or _path(directory.name) != directory):
                 continue
         except (ValueError, FileNotFoundError):
             continue
-        if (directory / "status.json").is_file() and _local_drain_evidence(directory):
-            # The log writer has finished: remote uncertainty does not consume
-            # additional local stream storage. Keep the execution receipt itself.
-            continue
-        try:
-            receipt = json.loads((directory / "result.json").read_text())
-            if (isinstance(receipt, dict)
-                    and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
-                    and receipt.get("local_worker_exit_verified") is not False
-                    and (directory / "status.json").is_file()):
-                continue
-        except (OSError, ValueError):
-            pass
-        # Missing or uncertain receipts retain a conservative budget. Do not
-        # assume that a lost SSH connection proves the worker has stopped.
+        # Read status once; corrupt or mismatched identity evidence must not
+        # be treated as a settled reservation.
         budget = per_job
+        memory_budget = 0
         try:
             metadata = json.loads((directory / "status.json").read_text())
+            if not isinstance(metadata, dict):
+                raise ValueError("invalid_status")
             recorded = metadata.get("storage_reservation_bytes")
             if type(recorded) is int and recorded > 0:
                 budget = max(budget, recorded)
-        except (OSError, ValueError, AttributeError):
+            recorded_memory = metadata.get("memory_reservation_bytes")
+            if type(recorded_memory) is int and recorded_memory > 0:
+                memory_budget = recorded_memory
+            status_valid = metadata.get("job_id", directory.name) == directory.name
+        except (OSError, ValueError):
+            status_valid = False
+        receipt_valid = True
+        receipt = None
+        try:
+            receipt = json.loads((directory / "result.json").read_text())
+            receipt_valid = (isinstance(receipt, dict)
+                             and receipt.get("job_id", directory.name) == directory.name
+                             and receipt.get("state") in JOB_STATES
+                             and receipt.get("state") not in ("queued", "running"))
+            if receipt_valid and receipt.get("state") == "completed":
+                receipt_valid = type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError):
+            receipt_valid = False
+        if status_valid and receipt_valid:
+            if _local_drain_evidence(directory):
+                continue
+            if (receipt is not None
+                    and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
+                    and receipt.get("local_worker_exit_verified") is not False):
+                continue
+        # Missing or contradictory evidence retains a conservative budget.
+        # This does not establish that the remote operation is still running.
         reserved += budget
+        reserved_memory += memory_budget
         pending += 1
-    needed = MIN_FREE_BYTES + reserved + per_job
-    return {
+    needed = MIN_FREE_BYTES + reserved + requested
+    result = {
         "free_bytes": free,
         "required_free_bytes": needed,
         "pending_reservation_count": pending,
         "reserved_bytes": reserved,
-        "new_job_reservation_bytes": per_job,
+        "new_job_reservation_bytes": requested,
         "capacity_available": free >= needed,
         "response_bytes": MAX_BYTES,
         "log_bytes_per_stream": MAX_LOG_BYTES,
         "history_target": MAX_JOBS,
     }
+    if include_compute or new_job_memory_bytes is not None:
+        compute = local_compute_capacity()
+        available = compute["available_memory_bytes"]
+        required = reserved_memory + (new_job_memory_bytes or 0)
+        compute.update(pending_memory_reservation_bytes=reserved_memory,
+                       new_job_memory_reservation_bytes=new_job_memory_bytes,
+                       memory_capacity_available=(available >= required if available is not None
+                                                  and new_job_memory_bytes is not None else None))
+        result["compute"] = compute
+    return result
 
 def _path(job_id):
     if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
         raise ValueError("invalid_job_id")
     return ROOT / job_id
 
-def _prepare_json_record(directory, data):
+def _prepare_json_record(directory, data, *, max_bytes=None):
     """Prepare a complete private JSON record before atomic publication."""
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
         temp = Path(handle.name)
         try:
-            json.dump(data, handle)
+            if max_bytes is None:
+                json.dump(data, handle)
+            else:
+                # Default ASCII JSON encoding makes the character count
+                # exactly the persisted UTF-8 byte count. Do not materialize
+                # a second complete copy just to calculate its size.
+                remaining = max_bytes
+                for chunk in json.JSONEncoder().iterencode(data):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise OSError("insufficient_inventory_result_storage")
+                    handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
         except BaseException:
@@ -172,6 +285,25 @@ def _prune():
             children = list(directory.iterdir())
             if any(child.is_symlink() or not child.is_file() for child in children):
                 continue
+            # Never remove contradictory evidence or records whose local
+            # settlement has explicitly not been verified.
+            if (receipt.get("job_id", directory.name) != directory.name
+                    or receipt.get("local_worker_exit_verified") is False):
+                continue
+            try:
+                metadata = json.loads((directory / "status.json").read_text())
+            except FileNotFoundError:
+                # Older completed receipts may lack a separate status record.
+                metadata = {}
+            if (not isinstance(metadata, dict)
+                    or metadata.get("job_id", directory.name) != directory.name):
+                continue
+            # Complete inventory artifacts are not disposable log history.
+            if metadata.get("job_kind") == "inventory":
+                continue
+            if "batch_id" in metadata and not _archive_batch_completion(metadata["batch_id"], directory.name):
+                # A batch's reported completion must survive history pruning.
+                continue
             for child in children:
                 child.unlink()
             directory.rmdir()
@@ -181,24 +313,50 @@ def _prune():
             continue
 
 
-def _remote_wrapper(command, job_id, timeout):
+def _private_marker_setup(create=False):
+    """Use the enrolled SSH account's own private directory, not shared /tmp."""
+    return (
+        'case "$HOME" in /*) ;; *) exit 7;; esac; '
+        'base="$HOME/.mad4b-shell-jobs"; '
+        + ('mkdir -m 700 "$base" 2>/dev/null || :; ' if create else '')
+        + 'test -d "$base" && test ! -L "$base" && test -O "$base" '
+          '&& test "$(stat -c %a "$base")" = 700 || exit 7; '
+    )
+
+
+def _remote_wrapper(command, job_id, timeout, *, private_home=False):
+    if private_home:
+        _path(job_id)
+        script = (
+            "set -eu; umask 077; " + _private_marker_setup(create=True)
+            + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
+            + "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
+            + "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+            + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; fi; wait \"$pid\""
+        )
+        return "bash -lc " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
     script = (
         "set -eu; umask 077; mkdir -p /tmp/mad4b-shell-jobs; "
         "chmod 700 /tmp/mad4b-shell-jobs; "
         "mkdir -m 700 " + shlex.quote(root) + "; "
         "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
-        "pid=$!; start=$(awk '{print $22}' /proc/$pid/stat); "
-        "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; "
+        "pid=$!; if start=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null); then "
+        "printf '%s %s\\n' \"$pid\" \"$start\" > " + shlex.quote(root + "/process") + "; fi; "
         "wait \"$pid\""
     )
     return "bash -lc " + shlex.quote(script)
 
 
-def _remote_cancel(argv, job_id):
-    marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
+def _remote_cancel(argv, job_id, *, private_home=False):
+    if private_home:
+        _path(job_id)
+        prefix = "set -eu; " + _private_marker_setup() + 'f="$base/' + job_id + '/process"; '
+    else:
+        marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
+        prefix = "set -eu; f=" + shlex.quote(marker) + "; "
     script = (
-        "set -eu; f=" + shlex.quote(marker) + "; "
+        prefix +
         "test -f \"$f\" || exit 4; read pid expected < \"$f\"; "
         "case \"$pid:$expected\" in *[!0-9:]*|'') exit 5;; esac; "
         "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
@@ -210,33 +368,74 @@ def _remote_cancel(argv, job_id):
     return argv[:-1] + ["bash -lc " + shlex.quote(script)]
 
 
+def _cancel_argv(payload, job_id):
+    if payload.get("private_home") is True:
+        return _remote_cancel(payload["argv"], job_id, private_home=True)
+    return _remote_cancel(payload["argv"], job_id)
+
+
 def start(argv, timeout_seconds, key_name):
+    return _admit_job(argv, timeout_seconds, key_name)
+
+
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None):
     _prune()
-    capacity = resource_status()
+    reservation = None
+    if inventory is not None and expected_payload_bytes is not None:
+        # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
+        # worker/log overhead. This is an estimate, not a payload limit.
+        reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
+    capacity_options = {}
+    if reservation is not None:
+        capacity_options["new_job_reservation_bytes"] = reservation
+    if inventory is not None and memory_reservation_bytes is not None:
+        capacity_options["new_job_memory_bytes"] = memory_reservation_bytes
+    capacity = resource_status(**capacity_options)
     if not capacity["capacity_available"]:
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
-    job_id = uuid.uuid4().hex
+    if capacity.get("compute", {}).get("memory_capacity_available") is False:
+        return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
+    job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
-    argv = argv[:-1] + [_remote_wrapper(argv[-1], job_id, timeout)]
-    payload = {"argv": argv, "timeout": timeout}
+    if inventory is not None:
+        payload = {"inventory": inventory, "timeout": timeout}
+    else:
+        wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
+                   if private_home else _remote_wrapper(argv[-1], job_id, timeout))
+        argv = argv[:-1] + [wrapped]
+        payload = {"argv": argv, "timeout": timeout}
+        if private_home:
+            payload["private_home"] = True
     (directory / "input.json").write_text(json.dumps(payload))
-    _write(directory / "status.json", {"job_id": job_id, "state": "queued", "key_name": key_name,
-                                       "created_at": datetime.now(timezone.utc).isoformat(),
-                                       "storage_reservation_bytes": capacity["new_job_reservation_bytes"]})
+    metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
+    if inventory is not None:
+        metadata["job_kind"] = "inventory"
+        if expected_payload_bytes is not None:
+            metadata["expected_payload_bytes"] = expected_payload_bytes
+        if memory_reservation_bytes is not None:
+            metadata["memory_reservation_bytes"] = memory_reservation_bytes
+    if timing_context is not None:
+        metadata["readback_timing_context"] = timing_context
+        metadata["timeout_seconds"] = timeout
+    if batch_id is not None:
+        metadata["batch_id"] = batch_id
+    _write(directory / "status.json", metadata)
     try:
         worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -299,8 +498,14 @@ def _merge_job_receipt(directory, data):
         receipt = json.loads((directory / "result.json").read_text())
         if not isinstance(receipt, dict):
             raise ValueError("invalid_receipt")
+        # A receipt must not conceal an identity conflict in the original
+        # status record when the two dictionaries are merged.
+        conflicts = []
+        if (data.get("job_id", directory.name) != directory.name
+                or receipt.get("job_id", directory.name) != directory.name):
+            conflicts.append("JOB_ID_MISMATCH")
         data.update(receipt)
-        return True, []
+        return True, conflicts
     except FileNotFoundError:
         return False, []
     except (OSError, ValueError):
@@ -343,6 +548,132 @@ def diagnose_job_records(directory, data, receipt_present):
     }
 
 
+def _worker_source_observation():
+    """Observe this module's on-disk source, not a deployment attestation."""
+    try:
+        source = Path(__file__).read_bytes()
+    except OSError:
+        return None
+    return {
+        "contract": "registry.worker-source-observation.v1",
+        "module": "shell_jobs.py",
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+    }
+
+
+def _source_observation_state(recorded, current):
+    """Compare observations without imposing a release or admission policy."""
+    for observation in (recorded, current):
+        if not isinstance(observation, dict):
+            return "UNOBSERVED"
+        digest = observation.get("source_sha256")
+        if (observation.get("contract") != "registry.worker-source-observation.v1"
+                or observation.get("module") != "shell_jobs.py"
+                or not isinstance(digest, str)
+                or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)):
+            return "UNOBSERVED"
+    return "MATCH" if recorded["source_sha256"] == current["source_sha256"] else "DIFFERENT"
+
+
+def _failure_observation(execution, receipt_state, category, issues):
+    """Classify observed evidence, not a root cause or recovery instruction."""
+    if receipt_state == "INVALID" or "JOB_ID_MISMATCH" in issues:
+        return "RECORD_INTEGRITY"
+    if receipt_state == "MISSING":
+        return "RESULT_UNAVAILABLE"
+    if execution in ("ACCEPTED", "RUNNING_REPORTED", "COMPLETED"):
+        return "NONE_OBSERVED"
+    observations = {
+        "WORKER_SPAWN_FAILURE": "WORKER_SPAWN_REPORTED",
+        "WORKER_FAILURE": "WORKER_FAILURE_REPORTED",
+        "SSH_EXIT_UNCERTAIN": "SSH_EXIT_AMBIGUOUS",
+        "PROCESS_EXIT_FAILURE": "NONZERO_EXIT_REPORTED",
+        "EXECUTION_TIMEOUT": "TIMEOUT_REPORTED",
+        "REMOTE_CANCELLATION_REPORTED": "CANCELLATION_REPORTED",
+    }
+    return observations.get(category, "UNDETERMINED")
+
+
+def project_execution_evidence(data, receipt_present, issues):
+    """Describe existing observations without dispatch, replay or authorization."""
+    state = data.get("state")
+    category = classify_job_outcome(data)["category"]
+    invalid_receipt_issues = (
+        "FINAL_RECEIPT_UNREADABLE", "RECEIPT_STATE_CONFLICT",
+        "COMPLETION_EXIT_CODE_INVALID", "UNKNOWN_JOB_STATE",
+    )
+    if receipt_present and any(issue in issues for issue in invalid_receipt_issues):
+        receipt_state = "INVALID"
+    elif receipt_present:
+        receipt_state = "AVAILABLE"
+    else:
+        receipt_state = "PENDING" if state in ("queued", "running") else "MISSING"
+
+    if receipt_state == "INVALID" or "JOB_ID_MISMATCH" in issues:
+        execution = "UNKNOWN"
+    elif state == "queued" and not receipt_present:
+        execution = "ACCEPTED"
+    elif state == "running" and not receipt_present:
+        execution = "RUNNING_REPORTED"
+    elif receipt_present and category == "PROCESS_EXIT_SUCCESS":
+        execution = "COMPLETED"
+    elif receipt_present and category in ("PROCESS_EXIT_FAILURE", "WORKER_SPAWN_FAILURE"):
+        execution = "FAILED_REPORTED"
+    elif receipt_present and category == "REMOTE_CANCELLATION_REPORTED":
+        execution = "CANCELLATION_REPORTED"
+    else:
+        execution = "UNKNOWN"
+
+    return {
+        "contract": "registry.execution-evidence.v1",
+        "execution_state": execution,
+        "failure_observation": _failure_observation(execution, receipt_state, category, issues),
+        "client_connection_state": "UNOBSERVED",
+        "receipt_state": receipt_state,
+        "application_effect_state": "UNKNOWN",
+        "worker_identity_observed": data.get("local_worker_identity_observed") is True,
+        "local_streams_drained": bool(data.get("local_drain")),
+        "automatic_retry": False,
+        "scope": "existing_local_observations",
+    }
+
+
+def summarize_execution_observations(observations):
+    """Summarize already-obtained evidence; never look up or submit jobs.
+
+    Counts describe supplied observations, not independently verified jobs.
+    Unknown or malformed evidence cannot count as completed.
+    """
+    counts = {
+        "ACCEPTED": 0, "RUNNING_REPORTED": 0, "COMPLETED": 0,
+        "FAILED_REPORTED": 0, "CANCELLATION_REPORTED": 0, "UNKNOWN": 0,
+    }
+    for observation in observations:
+        state = "UNKNOWN"
+        if (isinstance(observation, dict)
+                and observation.get("contract") == "registry.execution-evidence.v1"):
+            candidate = observation.get("execution_state")
+            receipt = observation.get("receipt_state")
+            if isinstance(candidate, str) and candidate in counts:
+                if candidate in ("ACCEPTED", "RUNNING_REPORTED") and receipt == "PENDING":
+                    state = candidate
+                elif (candidate in ("COMPLETED", "FAILED_REPORTED", "CANCELLATION_REPORTED")
+                      and receipt == "AVAILABLE"):
+                    state = candidate
+        counts[state] += 1
+    total = sum(counts.values())
+    return {
+        "contract": "registry.execution-observation-summary.v1",
+        "scope": "supplied_observations_only",
+        "observation_count": total,
+        "execution_state_counts": counts,
+        "all_reported_completed": total > 0 and counts["COMPLETED"] == total,
+        "application_effect_verified": False,
+        "automatic_retry": False,
+    }
+
+
 def local_health_summary():
     """Aggregate local job evidence without returning commands or log contents.
 
@@ -351,6 +682,7 @@ def local_health_summary():
     """
     from collections import Counter
     states, issues = Counter(), Counter()
+    execution_states, receipt_states = Counter(), Counter()
     report = {
         "contract": "registry.shell-job-health.v1",
         "scope": "local_records_only",
@@ -360,13 +692,24 @@ def local_health_summary():
         "jobs_with_evidence_gaps": 0,
         "state_counts": {},
         "issue_counts": {},
+        "execution_state_counts": {},
+        "receipt_state_counts": {},
         "capacity": None,
     }
-    if not ROOT.is_dir():
-        report.update(health="unavailable", reason="job_store_missing")
+    try:
+        if not ROOT.is_dir():
+            report.update(health="unavailable", reason="job_store_missing")
+            return report
+    except OSError:
+        report.update(health="unavailable", reason="job_store_unreadable")
         return report
+    # Capacity and record observations are independent. A failed capacity
+    # read cannot certify health or suppress evidence from readable records.
     try:
         report["capacity"] = resource_status()
+    except OSError:
+        report["capacity"] = None
+    try:
         for directory in ROOT.iterdir():
             try:
                 if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -381,6 +724,8 @@ def local_health_summary():
             except (OSError, ValueError):
                 states["unknown"] += 1
                 issues["STATUS_RECORD_UNREADABLE"] += 1
+                execution_states["UNKNOWN"] += 1
+                receipt_states["UNOBSERVED"] += 1
                 report["jobs_with_evidence_gaps"] += 1
                 continue
             receipt_present, record_issues = _merge_job_receipt(directory, data)
@@ -388,16 +733,24 @@ def local_health_summary():
             state = data.get("state")
             states[state if state in JOB_STATES else "unknown"] += 1
             record_issues.extend(diagnose_job_records(directory, data, receipt_present)["issues"])
+            evidence = project_execution_evidence(data, receipt_present, record_issues)
+            execution_states[evidence["execution_state"]] += 1
+            receipt_states[evidence["receipt_state"]] += 1
             if record_issues:
                 report["jobs_with_evidence_gaps"] += 1
                 issues.update(set(record_issues))
     except OSError:
         report.update(health="unavailable", reason="job_store_unreadable")
     else:
-        report["health"] = ("attention_required" if issues or not report["capacity"]["capacity_available"]
-                            else "no_local_record_issues_observed")
+        if report["capacity"] is None:
+            report.update(health="unavailable", reason="capacity_unreadable")
+        else:
+            report["health"] = ("attention_required" if issues or not report["capacity"]["capacity_available"]
+                                else "no_local_record_issues_observed")
     report["state_counts"] = dict(states)
     report["issue_counts"] = dict(issues)
+    report["execution_state_counts"] = dict(execution_states)
+    report["receipt_state_counts"] = dict(receipt_states)
     return report
 
 
@@ -412,7 +765,7 @@ def _worker_identity(pid):
     }, fields[0]
 
 
-def status(job_id):
+def status(job_id, *, include_logs=True):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
     receipt_present, record_issues = _merge_job_receipt(directory, data)
@@ -438,26 +791,114 @@ def status(job_id):
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
                 record_issues.append("WORKER_MARKER_UNREADABLE")
-    for stream in ("stdout", "stderr"):
-        path = directory / (stream + ".log")
-        try:
-            with path.open("rb") as handle:
-                # Measure the same inode we read, even during atomic log rotation.
-                size = os.fstat(handle.fileno()).st_size
-                handle.seek(max(0, size - MAX_BYTES))
-                data[stream] = handle.read(MAX_BYTES).decode("utf-8", "replace")
-                data[stream + "_retained_bytes"] = size
-                data[stream + "_response_truncated"] = size > MAX_BYTES
-        except FileNotFoundError:
-            data[stream] = ""
-            data[stream + "_retained_bytes"] = 0
-            data[stream + "_response_truncated"] = False
+    if include_logs:
+        for stream in ("stdout", "stderr"):
+            path = directory / (stream + ".log")
+            try:
+                with path.open("rb") as handle:
+                    # Measure the same inode we read, even during atomic log rotation.
+                    size = os.fstat(handle.fileno()).st_size
+                    handle.seek(max(0, size - MAX_BYTES))
+                    data[stream] = handle.read(MAX_BYTES).decode("utf-8", "replace")
+                    data[stream + "_retained_bytes"] = size
+                    data[stream + "_response_truncated"] = size > MAX_BYTES
+            except FileNotFoundError:
+                data[stream] = ""
+                data[stream + "_retained_bytes"] = 0
+                data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
-    data["outcome"] = classify_job_outcome(data)
     data["diagnostics"] = diagnose_job_records(directory, data, receipt_present)
-    data["diagnostics"]["issues"].extend(record_issues)
-    data["diagnostics"]["evidence_gap_count"] = len(data["diagnostics"]["issues"])
+    issues = list(dict.fromkeys(data["diagnostics"]["issues"] + record_issues))
+    data["diagnostics"]["issues"] = issues
+    data["diagnostics"]["evidence_gap_count"] = len(issues)
+    data["execution_evidence"] = project_execution_evidence(data, receipt_present, issues)
+    # Legacy outcome consumers must not see a confirmed process exit when
+    # the evidence projection identifies invalid or conflicting records.
+    outcome_data = data
+    if (data["execution_evidence"]["receipt_state"] in ("INVALID", "MISSING")
+            or "JOB_ID_MISMATCH" in issues):
+        outcome_data = {"state": "recovery_required"}
+    data["outcome"] = classify_job_outcome(outcome_data)
+    data["worker_source_comparison"] = _source_observation_state(
+        data.get("worker_source_observation"), _worker_source_observation())
     return data
+
+def _validate_inventory_request(request):
+    from remote_transport import validate_inventory_operation
+    if (not isinstance(request, dict)
+            or set(request) != {"target_id", "scope_id", "operation", "post_id"}
+            or any(not isinstance(request[key], str) or not request[key]
+                   for key in ("target_id", "scope_id", "operation"))):
+        raise ValueError("invalid_inventory_job")
+    validate_inventory_operation(request["operation"], request["post_id"])
+
+
+class InventoryStopRequested(Exception):
+    pass
+
+
+async def execute_inventory_readback(job_id, request, *, stop_check=None, deadline=None, measurement=None):
+    """Internal adapter for the canonical, fragment-verified inventory reader.
+
+    Store the complete response separately from bounded worker logs. No
+    arbitrary operation or local path is accepted from the request.
+    """
+    from remote_transport import remote_wpcli
+    directory = _path(job_id)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("invalid_inventory_job")
+    _validate_inventory_request(request)
+    options = {}
+    if stop_check is not None:
+        stop_check()
+        options["stop_check"] = stop_check
+    if deadline is not None:
+        options["deadline"] = deadline
+    if measurement is not None:
+        options["measurement"] = measurement
+    result = await remote_wpcli(**request, **options)
+    if stop_check is not None:
+        stop_check()
+    if (not isinstance(result, dict)
+            or result.get("contract") != "mad4b.registry-remote-wpcli.v1"
+            or result.get("state") not in ("VERIFIED", "DENIED")
+            or result.get("mutation_performed") is not False):
+        raise ValueError("invalid_inventory_job_response")
+    if result["state"] == "VERIFIED" and (result.get("scope") != request["scope_id"]
+            or result.get("operation") != request["operation"]):
+        raise ValueError("inventory_job_identity_mismatch")
+    # Share the existing admission lock during final serialization and
+    # publication. Account for other pending reservations, not our own.
+    # No remote I/O is performed while holding this lock.
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        capacity = resource_status(exclude_job_id=job_id)
+        available = capacity["free_bytes"] - MIN_FREE_BYTES - capacity["reserved_bytes"]
+        if available <= 0:
+            raise OSError("insufficient_inventory_result_storage")
+        if stop_check is not None:
+            stop_check()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("inventory_deadline_exhausted")
+        temp = _prepare_json_record(directory, result, max_bytes=available)
+        try:
+            disk = os.statvfs(directory)
+            if disk.f_bavail * disk.f_frsize < MIN_FREE_BYTES + capacity["reserved_bytes"]:
+                raise OSError("insufficient_inventory_result_storage")
+            if stop_check is not None:
+                stop_check()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("inventory_deadline_exhausted")
+            os.replace(temp, directory / "inventory-result.json")
+        finally:
+            temp.unlink(missing_ok=True)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("inventory_deadline_exhausted")
+    finally:
+        os.close(fd)
+    return result["state"] == "VERIFIED"
+
 
 def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
     """Read one bounded page of a retained stream, not an arbitrary file.
@@ -466,7 +907,7 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
     A changed snapshot requires restarting the read; discarded history
     cannot be reconstructed. This operation never launches a process.
     """
-    if stream not in ("stdout", "stderr"):
+    if stream not in ("stdout", "stderr", "inventory"):
         raise ValueError("invalid_log_stream")
     if type(offset) is not int or offset < 0:
         raise ValueError("invalid_log_offset")
@@ -477,7 +918,7 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
     directory = _path(job_id)
     if directory.is_symlink() or not (directory / "status.json").is_file():
         raise FileNotFoundError("job_not_found")
-    path = directory / (stream + ".log")
+    path = directory / ("inventory-result.json" if stream == "inventory" else stream + ".log")
     def version(info):
         identity = (job_id, stream, info.st_dev, info.st_ino,
                     info.st_size, info.st_mtime_ns)
@@ -512,7 +953,7 @@ def read_log_page(job_id, stream="stdout", offset=0, limit=65536, snapshot=""):
             "state": "available", "stream": stream, "snapshot": token,
             "offset": offset, "next_offset": end if end < info.st_size else None,
             "retained_bytes": info.st_size, "page_bytes": consumed,
-            "text": text, "retained_history_only": True,
+            "text": text, "retained_history_only": stream != "inventory",
         }
 
 
@@ -541,14 +982,50 @@ def _remote_cancel_evidence(returncode):
     }
 
 
+def _request_inventory_stop(directory):
+    _write(directory / "inventory-stop.json", {"requested_at": datetime.now(timezone.utc).isoformat()})
+
+
+def _run_inventory_worker(directory, payload):
+    def stop_check():
+        if (directory / "inventory-stop.json").exists():
+            raise InventoryStopRequested()
+    measurement = {}
+    deadline = time.monotonic() + payload["timeout"]
+    try:
+        verified = asyncio.run(asyncio.wait_for(
+            execute_inventory_readback(directory.name, payload["inventory"], stop_check=stop_check,
+                                       deadline=deadline, measurement=measurement),
+            timeout=payload["timeout"]))
+        result = {"state": "completed" if verified else "failed",
+                  "exit_code": 0 if verified else 1,
+                  "inventory_result_state": "VERIFIED" if verified else "DENIED"}
+        if verified and measurement:
+            measurement["peak_worker_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+            result["inventory_measurement"] = measurement
+    except InventoryStopRequested:
+        result = {"state": "interrupted", "inventory_stop_observed": True,
+                  "remote_process_tree_verified": False}
+    except TimeoutError:
+        result = {"state": "timed_out", "remote_process_tree_verified": False}
+    except Exception as exc:
+        result = {"state": "failed", "error": type(exc).__name__,
+                  "failure_stage": "worker_runtime", "local_worker_exit_verified": False}
+    _publish_result(directory, result)
+
+
 def cancel(job_id):
     directory = _path(job_id)
     state = status(job_id)
     if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
         return state
     payload = json.loads((directory / "input.json").read_text())
+    if "inventory" in payload:
+        _request_inventory_stop(directory)
+        return {**status(job_id), "inventory_stop_requested": True,
+                "remote_process_tree_verified": False}
     try:
-        remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
+        remote = subprocess.run(_cancel_argv(payload, job_id), capture_output=True, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
         current = status(job_id)
         if (directory / "result.json").exists():
@@ -581,12 +1058,18 @@ def run_worker(job_id):
     payload = json.loads((directory / "input.json").read_text())
     metadata = json.loads((directory / "status.json").read_text())
     metadata.update(state="running", started_at=datetime.now(timezone.utc).isoformat())
+    observation = _worker_source_observation()
+    if observation is not None:
+        metadata["worker_source_observation"] = observation
     try:
         metadata["worker_identity"], _ = _worker_identity(os.getpid())
     except (OSError, ValueError, IndexError):
         # Identity evidence is diagnostic only; its absence is reported on read.
         pass
     _write(directory / "status.json", metadata)
+    if "inventory" in payload:
+        _run_inventory_worker(directory, payload)
+        return
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
@@ -594,6 +1077,7 @@ def run_worker(job_id):
                                 stderr=subprocess.PIPE, start_new_session=True)
         (directory / "child.pid").write_text(str(proc.pid))
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        dirty = set(buffers)
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
@@ -602,11 +1086,14 @@ def run_worker(job_id):
         last_flush = 0.0
 
         def flush():
-            for name, data in buffers.items():
+            # Publish each stream initially, then only after new input.
+            # Idle polling must not repeatedly replace unchanged log files.
+            for name in tuple(dirty):
                 destination = directory / (name + ".log")
                 temporary = directory / (name + ".next")
-                temporary.write_bytes(data)
+                temporary.write_bytes(buffers[name])
                 os.replace(temporary, destination)
+                dirty.remove(name)
 
         try:
             while selector.get_map() or proc.poll() is None:
@@ -620,6 +1107,7 @@ def run_worker(job_id):
                         key.fileobj.close()
                         continue
                     tail = buffers[key.data]
+                    dirty.add(key.data)
                     tail.extend(chunk)
                     if len(tail) > MAX_LOG_BYTES:
                         del tail[:-MAX_LOG_BYTES]
@@ -656,7 +1144,10 @@ def recover_active_jobs():
         return {"scanned": 0, "recovered": 0, "uncertain": 0}
     scanned = recovered = uncertain = 0
     for directory in ROOT.iterdir():
-        if not directory.is_dir() or len(directory.name) != 32:
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+        except (ValueError, FileNotFoundError):
             continue
         status_file = directory / "status.json"
         input_file = directory / "input.json"
@@ -668,11 +1159,25 @@ def recover_active_jobs():
             continue
         try:
             current = json.loads(status_file.read_text())
-            if current.get("state") not in ("queued", "running"):
+            if not isinstance(current, dict) or current.get("state") not in ("queued", "running"):
+                continue
+            if current.get("job_id", directory.name) != directory.name:
+                # Do not dispatch cancellation from contradictory identity evidence.
+                scanned += 1
+                uncertain += 1
                 continue
             scanned += 1
             payload = json.loads(input_file.read_text())
-            remote = subprocess.run(_remote_cancel(payload["argv"], directory.name),
+            if "inventory" in payload:
+                _request_inventory_stop(directory)
+                # Never replay or infer remote termination from local restart.
+                _publish_result(directory, {"state": "recovery_required",
+                                            "recovery_error": "inventory_interrupted",
+                                            "local_worker_exit_verified": False,
+                                            "remote_process_tree_verified": False})
+                uncertain += 1
+                continue
+            remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
             if remote.returncode == 0:
                 outcome = {"state": "interrupted", "remote_cancel_reported": True}
@@ -694,6 +1199,307 @@ def recover_active_jobs():
                 "state": "recovery_required", "recovery_error": type(exc).__name__
             })
     return {"scanned": scanned, "recovered": recovered, "uncertain": uncertain}
+
+
+
+def _batch_path(batch_id):
+    # Reuse the strict opaque identifier validation; keep batch records out
+    # of the existing worker recovery and job history scans.
+    _path(batch_id)
+    return ROOT / "_batches" / batch_id
+
+
+def _archive_batch_completion(batch_id, job_id):
+    """Preserve only the projected evidence before removing a completed job."""
+    directory = _batch_path(batch_id)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+        if (manifest.get("contract") != "registry.durable-job-batch.v1"
+                or manifest.get("batch_id") != batch_id
+                or job_id not in manifest.get("job_ids", [])):
+            return False
+        evidence = status(job_id, include_logs=False)["execution_evidence"]
+        if (evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"):
+            return False
+        _write(directory / (job_id + ".archived.json"), {
+            "contract": "registry.batch-archived-evidence.v1",
+            "batch_id": batch_id, "job_id": job_id, "execution_evidence": evidence,
+        })
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _archived_batch_completion(directory, batch_id, job_id):
+    # Never mask corruption in a live record with older evidence.
+    if _path(job_id).exists():
+        return None
+    try:
+        record = json.loads((directory / (job_id + ".archived.json")).read_text())
+        evidence = record["execution_evidence"]
+        if (record.get("contract") == "registry.batch-archived-evidence.v1"
+                and record.get("batch_id") == batch_id and record.get("job_id") == job_id
+                and evidence.get("contract") == "registry.execution-evidence.v1"
+                and evidence.get("execution_state") == "COMPLETED"
+                and evidence.get("receipt_state") == "AVAILABLE"
+                and evidence.get("application_effect_state") == "UNKNOWN"):
+            return evidence
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _batch_request_digest(request):
+    return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def replay_batch(batch_id, request_identity, *, page_limit=None):
+    """Return an existing batch for the same request without dispatch or preflight."""
+    directory = _batch_path(batch_id)
+    if not directory.exists():
+        return None
+    manifest = json.loads((directory / "manifest.json").read_text())
+    if not isinstance(manifest, dict) or manifest.get("request_sha256") != _batch_request_digest(request_identity):
+        raise ValueError("batch_id_conflict")
+    return batch_status(batch_id, limit=page_limit)
+
+
+def readback_duration_history(*, include_volume=False):
+    """One local pass over settled receipts; no remote work or new storage."""
+    history = {}
+    if not ROOT.is_dir():
+        return history
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            metadata = json.loads((directory / "status.json").read_text())
+            receipt = json.loads((directory / "result.json").read_text())
+            context = metadata["readback_timing_context"]
+            if (metadata.get("job_id") != directory.name
+                    or receipt.get("job_id", directory.name) != directory.name
+                    or receipt.get("state") != "completed"
+                    or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+                    or receipt.get("local_worker_exit_verified") is False
+                    or (metadata.get("job_kind") == "inventory"
+                        and receipt.get("inventory_result_state") != "VERIFIED")):
+                continue
+            key = tuple(context[k] for k in ("target_id", "scope_id", "operation"))
+            if not all(isinstance(k, str) and k for k in key):
+                continue
+            begun = datetime.fromisoformat(metadata["started_at"])
+            ended = datetime.fromisoformat(receipt["finished_at"])
+            elapsed = (ended - begun).total_seconds()
+            if not 0 < elapsed <= 86400 + 20:
+                continue
+            # Keep only recent samples per comparable operation and scope.
+            samples = history.setdefault(key, [])
+            sample = elapsed
+            if include_volume:
+                sample = {"elapsed_seconds": elapsed}
+                measured = receipt.get("inventory_measurement", {})
+                if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
+                    sample["payload_bytes"] = measured["payload_bytes"]
+                    rss = measured.get("peak_worker_rss_bytes")
+                    if type(rss) is int and rss > 0:
+                        sample["peak_worker_rss_bytes"] = rss
+            samples.append((ended.timestamp(), sample))
+            samples.sort(key=lambda entry: entry[0], reverse=True)
+            del samples[10:]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return {key: [elapsed for _, elapsed in samples] for key, samples in history.items()}
+
+
+def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timing_contexts=None):
+    """Internal admission for already-authorized, prepared job arguments.
+
+    A caller must apply the existing operation authorization before calling.
+    This is not an MCP shell-command interface. The same batch identifier
+    and payload never dispatch twice, including after a partial submission.
+    """
+    _validate_batch_page(0, page_limit)
+    directory = _batch_path(batch_id)
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("empty_or_invalid_batch")
+    for job in jobs:
+        if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
+            continue
+        if (isinstance(job, dict) and {"inventory", "timeout_seconds", "key_name"} <= set(job)
+                and set(job) <= {"inventory", "timeout_seconds", "key_name",
+                                 "expected_payload_bytes", "memory_reservation_bytes"}):
+            _validate_inventory_request(job["inventory"])
+            expected = job.get("expected_payload_bytes")
+            memory = job.get("memory_reservation_bytes")
+            if (type(job["timeout_seconds"]) is not int or not isinstance(job["key_name"], str)
+                    or (expected is not None and (type(expected) is not int or expected <= 0))
+                    or (memory is not None and (type(memory) is not int or memory <= 0))):
+                raise ValueError("invalid_prepared_job")
+            continue
+        if (not isinstance(job, dict)
+                or set(job) not in ({"argv", "timeout_seconds", "key_name"},
+                                    {"argv", "timeout_seconds", "key_name", "private_home"})
+                or not isinstance(job["argv"], list) or not job["argv"]
+                or not all(isinstance(arg, str) and arg for arg in job["argv"])
+                or type(job["timeout_seconds"]) is not int
+                or not isinstance(job["key_name"], str)
+                or type(job.get("private_home", False)) is not bool):
+            raise ValueError("invalid_prepared_job")
+    if timing_contexts is not None and (not isinstance(timing_contexts, list) or len(timing_contexts) != len(jobs)):
+        raise ValueError("invalid_timing_contexts")
+    digest = _batch_request_digest(jobs if request_identity is None else request_identity)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.parent.mkdir(mode=0o700, exist_ok=True)
+    # Claim and publish intent before any worker can start. An interrupted
+    # publisher never resumes execution automatically.
+    fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            manifest = json.loads((directory / "manifest.json").read_text())
+            if manifest.get("request_sha256") != digest:
+                raise ValueError("batch_id_conflict")
+            return batch_status(batch_id, limit=page_limit)
+        identifiers = [uuid.uuid4().hex for _ in jobs]
+        _write(directory / "manifest.json", {
+            "contract": "registry.durable-job-batch.v1",
+            "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        os.fsync(fd)
+        manifest_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(manifest_fd)
+        finally:
+            os.close(manifest_fd)
+    finally:
+        os.close(fd)
+    for index, (job_id, job) in enumerate(zip(identifiers, jobs)):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # Cancellation and admission share the batch lock.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if (directory / "cancel-request.json").exists():
+                admission = {"state": "rejected", "error": "batch_cancel_requested"}
+            elif "rejection" in job:
+                admission = {"state": "rejected", "error": job["rejection"]}
+            else:
+                try:
+                    options = {}
+                    if timing_contexts is not None:
+                        options["timing_context"] = timing_contexts[index]
+                    result = _admit_job(**job, job_id=job_id, batch_id=batch_id, **options)
+                    admission = {"state": "rejected" if result.get("state") == "rejected" else "submitted"}
+                    if admission["state"] == "rejected":
+                        admission["error"] = result.get("error", "admission_rejected")
+                except Exception:
+                    admission = {"state": "unknown", "error": "admission_unconfirmed"}
+            _write(directory / (job_id + ".json"), admission)
+        finally:
+            os.close(fd)
+    return batch_status(batch_id, limit=page_limit)
+
+
+def _validate_batch_page(offset, limit):
+    if (type(offset) is not int or offset < 0
+            or (limit is not None and (type(limit) is not int or limit < 1))):
+        raise ValueError("invalid_batch_page")
+
+
+def batch_status(batch_id, *, offset=0, limit=None):
+    """Read a member page and full-batch summary; never replay."""
+    _validate_batch_page(offset, limit)
+    directory = _batch_path(batch_id)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    if (not isinstance(manifest, dict)
+            or manifest.get("contract") != "registry.durable-job-batch.v1"
+            or manifest.get("batch_id") != batch_id
+            or not isinstance(manifest.get("job_ids"), list)
+            or not manifest["job_ids"]
+            or not all(isinstance(value, str) for value in manifest["job_ids"])
+            or len(set(manifest["job_ids"])) != len(manifest["job_ids"])):
+        raise ValueError("invalid_batch_manifest")
+    counts = {"submitted": 0, "rejected": 0, "unknown": 0}
+    items = []
+
+    def observations():
+        for index, job_id in enumerate(manifest["job_ids"]):
+            _path(job_id)
+            try:
+                admission = json.loads((directory / (job_id + ".json")).read_text())
+                if not isinstance(admission, dict) or admission.get("state") not in counts:
+                    raise ValueError("invalid_admission")
+            except (OSError, ValueError):
+                admission = {"state": "unknown"}
+            evidence = None
+            if admission["state"] != "rejected":
+                try:
+                    evidence = status(job_id, include_logs=False)["execution_evidence"]
+                    admission = {"state": "submitted"}
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    evidence = _archived_batch_completion(directory, batch_id, job_id)
+                    if evidence is not None:
+                        admission = {"state": "submitted"}
+            counts[admission["state"]] += 1
+            if index >= offset and (limit is None or index < offset + limit):
+                items.append({"index": index, "job_id": job_id, "admission": admission,
+                              "execution_evidence": evidence})
+            yield evidence
+    summary = summarize_execution_observations(observations())
+    total = len(manifest["job_ids"])
+    next_offset = offset + len(items)
+    return {"contract": "registry.durable-job-batch.v1", "batch_id": batch_id,
+            "items": items, "submission_counts": counts,
+            "summary": summary,
+            "pagination": {"total": total, "offset": offset, "returned": len(items),
+                           "next_offset": next_offset if next_offset < total else None},
+            "automatic_retry": False,
+            "cancellation_requested": (directory / "cancel-request.json").exists()}
+
+
+def cancel_batch(batch_id, *, offset=0, limit=None):
+    """Stop further admissions and delegate cancellation of active members."""
+    _validate_batch_page(offset, limit)
+    directory = _batch_path(batch_id)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        report = batch_status(batch_id)
+        marker = directory / "cancel-request.json"
+        if not marker.exists():
+            _write(marker, {"batch_id": batch_id,
+                            "requested_at": datetime.now(timezone.utc).isoformat()})
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    # Do not hold the admission lock during remote cancellation.
+    results = []
+    attempt_count = 0
+    for item in report["items"]:
+        job_id = item["job_id"]
+        evidence = item["execution_evidence"]
+        if not evidence or evidence.get("execution_state") not in ("ACCEPTED", "RUNNING_REPORTED"):
+            continue
+        attempt_count += 1
+        try:
+            result = cancel(job_id)
+            attempt = {"job_id": job_id,
+                       "execution_evidence": result.get("execution_evidence"),
+                       "cancel_error": result.get("cancel_error")}
+        except (OSError, ValueError, KeyError, TypeError):
+            attempt = {"job_id": job_id, "cancel_error": "cancellation_unconfirmed"}
+        if item["index"] >= offset and (limit is None or item["index"] < offset + limit):
+            results.append(attempt)
+    return {**batch_status(batch_id, offset=offset, limit=limit),
+            "cancellation_attempts": results, "cancellation_attempt_count": attempt_count}
 
 
 if __name__ == "__main__":

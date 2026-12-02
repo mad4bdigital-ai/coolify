@@ -4,6 +4,7 @@ on:
     branches:
       - feat/dynamic-infrastructure-registry
       - feat/registry-ssh-scoped-transport-20261031
+      - feat/registry-execution-evidence-recovery-20261202
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
@@ -49,3 +50,10 @@ jobs:
         run: python -c "from pathlib import Path; assert 'ssh_binding.py' in Path('Dockerfile').read_text(), 'SSH binding module not copied into image'"
       - name: Validate sample JSON and approved fields
         run: INFRA_REGISTRY_FILE=./infrastructure-registry.example.json python -c 'import registry; assert registry.list_targets()["count"] == 4'
+      - name: Build Registry container image
+        run: docker build --tag registry-ci-smoke .
+      - name: Verify installed MCP SDK and tool contracts in isolated image
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/tests/mcp_image_smoke.py:/tmp/mcp_image_smoke.py:ro" \
+            --entrypoint python registry-ci-smoke /tmp/mcp_image_smoke.py

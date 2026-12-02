@@ -205,6 +205,39 @@ require attention. A clean report describes the inspected local records only;
 it does not establish remote readiness, worker identity or application-level
 verification. Concurrent job changes can affect this observational snapshot.
 
+If free-space observation raises an I/O error, local record inspection still
+runs independently where possible. Health remains unavailable with reason
+capacity_unreadable and a null capacity; the reported counts are observations,
+not a complete readiness verdict. An inaccessible record store is reported
+separately. Neither condition changes execution admission or retries.
+
+## SSH reliability scope
+
+The reliability extension builds on the existing direct and durable SSH
+interfaces. It does not require an adaptive dispatcher, distributed resource
+graph, custom scheduler, or a second operating-system resource manager.
+Treat these as out of scope unless a measured operational problem justifies
+a separately reviewed change. Preserve the existing resource bounds,
+immutable receipts, cancellation evidence and independent application readback.
+Offline acceptance and live operational acceptance are distinct.
+
+Bulk work is a separate requirement from transport reliability. Grouping
+requests does not create execution authority: each operation must retain
+its existing operation-specific validation, authorization, resource checks and
+individual result. Denied or uncertain operations must not be automatically
+resubmitted through a different channel. Bulk submission is not implemented
+by this extension; no new general-purpose shell submission or dispatch
+interface is introduced.
+
+The internal summarize_execution_observations helper summarizes evidence
+objects already obtained by a caller. It accepts no job identifiers or
+commands for lookup or execution. It counts observations, not unique jobs;
+duplicates are counted separately. Unknown versions, invalid records and
+contradictory state/receipt combinations are conservatively counted as
+UNKNOWN. Empty input cannot report completion. Reported completion is not
+application verification. This helper does not expose an MCP endpoint,
+submit a batch, retry work or change execution authority.
+
 ## Responsibility boundary
 
 Registry owns transport, existing authorization and target scope enforcement,
@@ -238,3 +271,159 @@ or response error must not be interpreted as permission to use another
 channel. Application-specific postconditions remain the responsibility of
 the authorized application engine. Health and provenance observations are
 diagnostic, not substitutes for authentication or authorization.
+
+### Execution evidence projection
+
+Existing job status includes an additive execution_evidence object using
+registry.execution-evidence.v1. It separates the observed execution state,
+receipt availability, client connectivity, local worker identity and
+application effects. Connectivity is UNOBSERVED because local receipts do
+not establish whether a client is connected. Application effects remain
+UNKNOWN until an independent application-specific verification exists.
+
+Local health aggregation uses the same projection for execution_state_counts
+and receipt_state_counts. Unreadable legacy status records count as UNKNOWN
+execution and UNOBSERVED receipt state. These counts are observational and
+do not change job admission, routing, recovery actions or permissions.
+
+### Worker source observation
+
+New worker records include a SHA-256 observation of the on-disk shell_jobs.py
+module at worker startup when readable. Status reports MATCH, DIFFERENT or
+UNOBSERVED relative to the current on-disk module. DIFFERENT is expected
+across upgrades; this comparison is diagnostic only. Older records remain
+readable. It neither proves the loaded code or container image identity nor
+attests a deployment or modifies any existing authorization policy.
+
+### Evidence integrity and diagnostic coverage
+
+The failure_observation field describes observed conditions, not a proven root
+cause. In particular, SSH_EXIT_AMBIGUOUS does not distinguish a transport fault
+from a remote exit status. RECORD_INTEGRITY takes precedence over an apparent
+successful exit when job identities conflict. Missing or invalid receipts and
+identity conflicts produce UNKNOWN_EXECUTION_STATE in the legacy outcome as
+well as an unknown execution state in the evidence projection. Diagnostic issue
+counts are deduplicated.
+
+Storage accounting retains reservations when status or receipt identity
+conflicts, malformed records, or invalid completion evidence prevent reliable
+local settlement. History pruning retains contradictory records and explicitly
+unsettled completed receipts. The history target is therefore soft. Idle log
+polling does not replace unchanged files; final local drain evidence is still
+recorded after output publication.
+
+### Resource observation acceptance and limits
+
+Offline regression coverage includes fresh free-space readings above, at and
+below the required reservation threshold, complete exhaustion and restoration.
+Across these simulated observations, the existing reservation for an unsettled
+record and its retained evidence remain unchanged. The observation does not
+launch a process or alter admission policy.
+
+Dual-stream fixtures exercise configured retention/response budgets of
+64/4 KiB, 128/16 KiB and 256/256 KiB per stream. Each stream produces sixteen
+times its retention budget plus a final marker. Tests verify exact retained
+tails, response truncation and final local drain evidence. Python allocation
+peaks during worker execution are checked against the total generated fixture
+output using tracemalloc. This is not an RSS, cgroup, child-process or live
+capacity measurement, nor a guarantee for arbitrary workloads.
+
+The current free-space observation is dynamic at each call, but per-job
+reservations and stream limits still derive from operator configuration.
+No continuous memory-pressure observation or adaptive runtime allocation is
+implemented by this extension. Do not infer adaptive scheduling readiness
+from passing these tests.
+
+The offline test suite covers these local behaviors using temporary directories
+and controlled process fixtures. It does not certify live MCP disconnect or
+container restart behavior, deployed image identity, remote process-tree
+termination, distributed write conflict detection, or application effects.
+No adaptive dispatch, automatic replay, new channel authorization, or live
+deployment is supplied by this diagnostic extension.
+
+
+### Internal durable batch admission
+
+`shell_jobs.start_batch(batch_id, jobs)` accepts a nonempty list of already-authorized prepared job arguments (`argv`, `timeout_seconds`, `key_name`). It is an internal API, not an exposed MCP operation. The caller supplies a stable 32-character lowercase hexadecimal batch identifier and must apply the existing operation policy before admission. The same ID and payload return existing evidence without redispatch; a conflicting payload is rejected. Each item is admitted using the existing job capacity checks and receives a distinct preallocated job ID. A storage rejection is recorded independently. An interrupted submission is not replayed: unconfirmed items stay unknown. `batch_status(batch_id)` reads membership and existing job evidence without returning logs; existing history pruning may make old job evidence unavailable. The summary includes rejected items as unknown execution evidence, separately from admission counts. No process exit proves a remote application effect. Batch records live on the existing private job volume; retention and scoped MCP integration are separate follow-up work. No scheduler, worker type, or authorization change is introduced.
+
+
+`cancel_batch(batch_id)` records an explicit cancellation request before further admission and delegates observed active members to existing `cancel(job_id)`. Both admission and cancellation marker publication use the same per-batch lock. Completed, rejected and unconfirmed members are not signaled. Cancellation attempts are reported separately from execution receipts; repeated explicit cancellation may reattempt active members. No automatic retry or remote-tree verification is implied.
+
+
+New batch members carry their batch identifier in the existing job metadata. Before history pruning removes a completed batch job, its minimal projected evidence is archived in the private batch directory. If that publication fails, the job is retained. The archive is consulted only when the live job directory is absent. Logs, input commands and credentials are not archived; application effects remain unverified. Records created by the earlier draft without batch metadata are not retroactively migrated. Batch manifest/archive retention remains operator-managed.
+
+
+### MCP batch lifecycle
+
+`get_job_batch(batch_id)` returns the persisted member IDs, admissions and execution summary without logs. `cancel_job_batch(batch_id)` delegates to the existing batch cancellation function off the async event loop. Both use the existing authenticated Registry MCP boundary and return stable errors for unavailable storage or unknown/invalid batches. This does not add a command submission interface.
+
+
+### Scoped MCP bulk submission
+
+`start_readback_batch(batch_id, operations)` initially supports the existing bounded `site_root`, `wp_cli_version`, and `file_sha256` operations. Each operation is validated independently and must pass the same registered-target, scope, remote identity and pinned SSH checks as the existing readback route. No arbitrary command, absolute path, key selection or write operation is accepted. Scope preflight is synchronous before durable admission; the existing worker executes the prepared readback. The client supplies a stable batch ID; an exact replay returns existing evidence without repeating preflight or dispatch. Rejected items remain in the manifest. Scoped jobs use a private marker directory under the enrolled SSH user's home, preserving compatibility with the legacy root marker path for older jobs. The existing cancellation and startup recovery use the stored marker mode. Remote readback output remains in existing bounded job logs; process completion is not equivalent to the synchronous readback's verified result contract. Live shared-host compatibility and additional operation families require separate verification.
+
+
+### Batch response pagination
+
+The MCP batch tools default to 100 member records per response; the page size can be 1–1000, independent of the number of submitted operations. `get_job_batch(batch_id, offset, limit)` returns stable member ordering, total, returned count and next offset; the summary always covers all members observed during that call. It is not a point-in-time execution snapshot. `start_readback_batch` accepts an optional `page_size`. `cancel_job_batch` accepts `offset` and `limit` only for the returned evidence: cancellation still applies to all observed active members, with a full attempt count. Status scans still read the complete batch for current summary counts, without loading logs. A caller should page through results rather than resubmit the operations.
+
+
+Short-lived remote commands may finish before their process identity is readable. The wrapper now waits for the child even when the identity observation fails, preserving the actual exit status. In that case cancellation evidence remains unavailable; no remote termination or application effect is inferred. Offline tests exercise local durable workers with mixed exit statuses and a simulated missing process identity. No live SSH target is used by these tests.
+
+
+Startup recovery now applies the existing strict job-directory identity validation and skips symbolic links and non-job directories. A conflicting job ID in a status record is counted as uncertain and does not trigger remote cancellation. The existing fail-closed recovery policy for legitimate active jobs is unchanged. Offline tests verify mixed completion/recovery evidence and replay from a fresh Python interpreter after actual local worker completion. These tests do not restart the deployed MCP service or contact a live SSH host.
+
+
+### WordPress readback expansion
+
+The durable readback catalog now includes `core_version` and `template_meta_sha256`, using the same managed scope resolution, argument validation and command construction as the existing `remote_wpcli` operation. Template readbacks require an integer `post_id` in the existing allowed range; core version does not accept a nonzero post ID. The original three simple readbacks retain their readback scope semantics. Multi-fragment inventory operations are not submitted through this single-command adapter, because they require the existing fragment assembly and integrity verification. Durable completion remains process-exit evidence; validated synchronous results and raw bounded job logs are distinct contracts.
+
+
+The inventory adapter internally calls the existing `remote_wpcli` fragment assembler, preserving the complete verified/denied response as a private atomic job artifact rather than relying on bounded stdout tails. It validates operation and cursor using the same inventory catalog and checks available storage before publishing. The existing byte-page reader recognizes the fixed `inventory` stream for this artifact; it is not a path parameter. This increment is the artifact/reader foundation only: durable submission, lifecycle integration, and retention for inventory artifacts are not enabled yet. The original synchronous inventory tool is unchanged.
+
+
+Inventory operations are now admitted through the existing batch and worker lifecycle using a fixed typed inventory request, not a caller-supplied shell command. The canonical reader performs managed-scope validation at execution and observes cooperative stop requests between fragments. Cancellation does not assert remote process-tree termination. Restart records uncertain inventory outcomes and requests stop without replay. Complete inventory artifacts are excluded from automatic successful-log pruning and remain operator-managed; the existing free-space check applies. The inventory operation has the existing 3600-second default job budget, and its full response is available through the inventory byte stream. This is not a new scheduler or worker process type.
+
+
+### Dynamic bulk readback catalog and timeouts
+
+`READBACK_OPERATION_REGISTRY` is the single source of registered native operation families and parameters. `get_readback_operation_catalog` reports the registered capabilities and their effective timing defaults. The operator may update the optional `bulk_readback_timeouts` object in the existing infrastructure registry: `default`, `families`, and `operations`. Policy is read for each new batch, and the chosen timeout is persisted in each durable job's input. Precedence: item timeout > batch default > operation policy > family policy > global policy > compatibility fallback (25 seconds for single-command operations, 3600 for inventory). Exact batch replay does not re-resolve policy. The worker's existing supported range remains 1–86400 seconds. This does not change the per-fragment SSH transport timeout. Timing configuration cannot add commands or grant access; new capabilities must have an implemented native operation. No extra service or scheduler is introduced.
+
+
+Native command builders now register their discovery metadata at their definition; both synchronous and durable command construction dispatch through those registered builders. Inventory registrations use the existing native inventory kinds and canonical reader. Dynamic defaults may use up to ten recent successful retained local duration records for the same target, scope and operation, with at least three samples required. The estimated timeout is twice the longest sample plus ten seconds, with a family floor and the existing worker maximum. Explicit item, batch, operation, family or global policies take precedence. Set `bulk_readback_timeouts.adaptive` to false to disable historical estimation. Catalog defaults without a target/scope use the configured or cold-start baseline. This is a heuristic, not a guarantee of future workload size; older jobs without timing context and pruned receipts do not supply samples. No additional scheduler, worker, or persistence service is introduced.
+
+
+### Volume-aware inventory timing
+
+Verified inventory receipts now include actual payload bytes, fragment count, maximum fragment latency, transfer duration, inventory total and returned items. A new batch can optionally supply a positive integer `expected_payload_bytes` for an inventory operation. It is a timing hint only, never an operation parameter or authorization grant. Without an explicit timeout policy, three comparable measured receipts permit a conservative estimate using the slowest observed duration per byte and either the supplied expected size or largest recent measured payload. The original duration-only heuristic remains for older receipts; if volume is supplied but throughput evidence is absent, the cold-start budget is not reduced. Explicit timeouts always win. Each durable inventory fragment receives a timeout bounded by the remaining monotonic job budget; after the first response, the announced total, received chunk size and observed fragment latency inform the next timeout. The first fragment may use the remaining job budget because its generation cost is unknown. Synchronous calls without a deadline and original scope checks retain the original transport timeout. No automatic retries or extension beyond the admitted job budget are introduced.
+
+
+The durable inventory deadline is now passed through the original site identity probes as well as fragment reads. All probes retain the original path, origin and environment validation. Each uses only the remaining monotonic budget; a stop request is checked between probes. Inventory timing observations distinguish identity-check cost from transfer cost. Extreme positive expected-volume hints saturate at the worker's supported maximum before floating-point multiplication. Final artifact publication checks the deadline before and after persistence; a late but fully written artifact does not imply successful on-budget execution. Synchronous scope calls without a deadline keep their original timing behavior.
+
+
+### Inventory artifact serialization
+
+Inventory artifacts are serialized once into a private temporary file using the existing JSON writer with a dynamic byte budget derived from available disk space. The complete file is published atomically after a second free-space check and cancellation/deadline checks. Partial files are discarded on error. Existing JSON encoding is preserved, including Unicode escaping. This removes the redundant full-size JSON string, not the parsed inventory object; concurrent writers still share the same filesystem and free-space observations are not exclusive reservations. A local synthetic microbenchmark of the serialization stage (4,096 records with 4,096 ASCII text characters each; 16,882,648 encoded bytes; three runs, median, Python tracemalloc) measured the previous dumps-plus-dump path at 16.667 MiB peak additional traced allocation and 0.149 s, versus incremental iterencode-plus-write at 0.027 MiB and 0.126 s. These measurements isolate serialization and do not measure full worker RSS or production SSH throughput.
+
+
+### Volume-aware storage admission
+
+Inventory admission estimates a result's storage requirement from the larger of the optional expected size and the largest comparable retained verified payload observation. The existing job reservation includes normal overhead plus three times the estimated payload to allow for escaped JSON expansion. Unknown sizes retain the existing baseline. The existing root-directory admission lock serializes capacity checks across batches, and each accepted estimate is persisted in its job status. Final inventory serialization/publication shares that lock and subtracts other pending reservations from free space; no remote requests occur inside the publication lock. This serializes local artifact publication, which may briefly delay admission for large results. The estimate is not a hard size cap, an exclusive filesystem allocation, a memory reservation, or a guarantee against external writers. Temporary fragment spool space may be on another filesystem and is not reserved by this policy. Insufficient capacity rejects the individual admission or fails publication without a partial result. No automatic retry or scheduler is introduced.
+
+
+### Local compute awareness
+
+Verified inventory receipts record the Linux worker's peak self RSS. Comparable measured payload and RSS records produce a conservative volume-scaled memory estimate. The existing admission lock checks estimated memory demand plus pending recorded memory estimates against visible Linux MemAvailable and finite cgroup-v2 headroom, taking the smallest available observation. Missing telemetry or cold-start measurements remain unknown. Since available memory already accounts for live usage, pending estimates may conservatively double-count active workers; they are not kernel allocations. CPU affinity, visible cgroup-v2 quota and host load are reported by get_bulk_resource_capacity; CPU does not impose a fixed concurrency limit or rejection rule because local CPU availability is not proof of remote capacity. Peak self RSS excludes SSH subprocesses; cgroup v1 and invisible ancestor limits are not claimed. No scheduler or additional worker is introduced.
+
+
+### Concurrent local worker regression
+
+The offline integration suite includes four simultaneous batch submitters, eight real local durable workers per batch, mixed exit codes, and 256 KiB of stdout per member. It checks independent job identities, full-batch summaries while paginating members, lossless retained stdout and stderr readback, and stable exact replay without redispatch. The fixture bypasses only the remote SSH wrapper and never contacts an external target. The CI log records the elapsed duration and total stdout payload bytes; this is a local regression workload, not a production capacity rating or a benchmark of inventory decoding, remote WP-CLI, or SSH throughput.
+
+
+The offline concurrent inventory integration fixture runs eight independent worker processes across two batches, covers the four registered inventory kinds and uses the real site-identity verifier, fragment assembly, integrity validation, atomic artifact persistence, byte pagination and exact replay. Only the SSH transport and scope lookup are replaced with deterministic fixtures. Six jobs must return verified payloads of approximately 256 KiB each; two deliberately changed snapshots must remain denied with no successful measurement or partial result. The test prints verified bytes, fragment count and elapsed time. It neither contacts real hosts nor executes real remote PHP/WP-CLI, and its measurements are not a production throughput rating.
+
+
+### Image and MCP protocol release check
+
+CI builds the actual Registry Dockerfile and runs an isolated container smoke check using the installed MCP SDK and a real stdio client session. It discovers the registered tools and native operation catalog, reads compute capacity, submits two intentionally rejected items, pages the durable manifest, replays the same request and cancels the empty-execution batch. No SSH keys or real inventory are mounted, the container has no network, and no worker is expected to start. This checks image packaging and the MCP schema/serialization path; it does not verify the deployed HTTP transport, OAuth proxy, shared volume configuration, or live SSH. Before live release, verify the existing deployment source and image digest, ensure no active jobs would be interrupted by startup recovery, preserve the existing job volume and approved inventory, and explicitly approve deployment. After release verify the deployed image identity, tool discovery through the existing OAuth endpoint, then a small scoped readback batch. Roll back to the previous approved image and configuration if readiness fails; do not automatically replay uncertain jobs.

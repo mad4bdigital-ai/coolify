@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import shlex
 import tempfile
+import time
+import math
 import uuid
 
 from providers import registered_target
@@ -118,16 +120,22 @@ def ssh_args(target):
     return opts, destination
 
 
-async def call(argv, *, max_output=8192):
+async def call(argv, *, max_output=8192, timeout_seconds=None):
     proc = await asyncio.create_subprocess_exec(
         *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS if timeout_seconds is None else timeout_seconds)
     except asyncio.TimeoutError:
-        proc.kill()
+        if proc.returncode is None:
+            proc.kill()
         await proc.communicate()
         raise ValueError("remote_timeout")
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise
     if proc.returncode != 0:
         raise ValueError("remote_execution_failed")
     if len(out) > max_output:
@@ -135,19 +143,30 @@ async def call(argv, *, max_output=8192):
     return out.decode("utf-8", "replace").strip()
 
 
-async def ssh(target, cmd, *, max_output=8192):
+async def ssh(target, cmd, *, max_output=8192, timeout_seconds=None):
     opts, destination = ssh_args(target)
+    options = {"max_output": max_output}
+    if timeout_seconds is not None:
+        options["timeout_seconds"] = timeout_seconds
     return await call(["ssh", "-F", "/dev/null", "-T", "-p",
-                       str(target["port"] or 22), *opts, destination, cmd], max_output=max_output)
+                       str(target["port"] or 22), *opts, destination, cmd], **options)
 
 
 def upload_dir(scope):
     return scope["root"] + "/wp-content/uploads/mad4b-central-transport"
 
 
-async def assert_scope(target, scope):
+async def assert_scope(target, scope, *, deadline=None, stop_check=None):
+    async def check(command):
+        if stop_check is not None:
+            stop_check()
+        options = {}
+        if deadline is not None:
+            options["timeout_seconds"] = remaining_readback_budget(deadline)
+        return await ssh(target, command, **options)
+
     root = scope["root"]
-    actual = await ssh(target, "realpath " + shlex.quote(root + "/wp-content/uploads"))
+    actual = await check("realpath " + shlex.quote(root + "/wp-content/uploads"))
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
     expected_origin = scope.get("staging_origin") or scope.get("origin")
@@ -155,8 +174,8 @@ async def assert_scope(target, scope):
     if not expected_origin:
         raise ValueError("site_identity_not_enrolled")
     wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-    origin = await ssh(target, wp + " option get home")
-    environment = await ssh(target, wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
+    origin = await check(wp + " option get home")
+    environment = await check(wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
     if origin.rstrip("/") != expected_origin or environment != expected_environment:
         raise ValueError("site_scope_mismatch")
     return root
@@ -204,6 +223,219 @@ async def save_database_backup(target, wp, scope_id):
             temp_path.unlink(missing_ok=True)
 
 
+# Native readback registrations: command construction and discovery share
+# the same entry. Configuration cannot register executable handlers.
+READBACK_OPERATION_REGISTRY = {}
+
+
+def register_readback(name, family, parameters=(), *, kind=None):
+    def register(handler):
+        if name in READBACK_OPERATION_REGISTRY:
+            raise ValueError("duplicate_readback_operation")
+        READBACK_OPERATION_REGISTRY[name] = {
+            "family": family, "parameters": parameters, "handler": handler, "kind": kind,
+        }
+        return handler
+    return register
+
+
+@register_readback("site_root", "simple")
+def _site_root_command(scope, root, filename):
+    return "realpath " + shlex.quote(root)
+
+
+@register_readback("wp_cli_version", "simple")
+def _wp_cli_version_command(scope, root, filename):
+    return "wp --version"
+
+
+@register_readback("file_sha256", "simple", ("filename",))
+def _file_sha256_command(scope, root, filename):
+    if not FILENAME.fullmatch(filename):
+        raise ValueError("invalid_filename")
+    return "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename)
+
+
+@register_readback("core_version", "wpcli")
+def _core_version_command(wp, post_id):
+    return wp + " core version"
+
+
+@register_readback("template_meta_sha256", "wpcli", ("post_id",))
+def _template_meta_command(wp, post_id):
+    return "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP)
+
+
+# The native inventory kinds use one fragment assembler. Each registered
+# kind derives the public operation name from the native implementation.
+def _inventory_kind(kind):
+    return kind
+
+
+for _operation_name, _kind in (("query", "queries"), ("listing", "listings"),
+                               ("filter", "filters"), ("elementor", "elementor")):
+    register_readback(_operation_name + "_inventory", "inventory", ("post_id",),
+                      kind=_kind)(_inventory_kind)
+
+
+def _simple_readback_command(scope, root, operation, filename):
+    spec = readback_operation_spec(operation)
+    if spec["family"] != "simple":
+        raise ValueError("operation_not_allowed")
+    return spec["handler"](scope, root, filename)
+
+
+SIMPLE_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
+                                      if spec["family"] == "simple")
+WPCLI_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
+                                     if spec["family"] == "wpcli")
+DURABLE_READBACK_OPERATIONS = SIMPLE_READBACK_OPERATIONS | WPCLI_READBACK_OPERATIONS
+INVENTORY_OPERATIONS = {name: spec["kind"] for name, spec in READBACK_OPERATION_REGISTRY.items()
+                        if spec["family"] == "inventory"}
+
+
+def readback_operation_spec(operation):
+    spec = READBACK_OPERATION_REGISTRY.get(operation)
+    if spec is None:
+        raise ValueError("operation_not_allowed")
+    return spec
+
+
+def validate_readback_timeout(value):
+    # Match the current durable worker's supported timeout range, without
+    # silently clamping an explicitly requested or configured value.
+    if type(value) is not int or not 1 <= value <= 86400:
+        raise ValueError("invalid_readback_timeout")
+    return value
+
+
+def readback_timeout_policy():
+    from registry import load_registry
+    policy = load_registry().get("bulk_readback_timeouts", {})
+    if not isinstance(policy, dict) or set(policy) - {"default", "families", "operations", "adaptive"}:
+        raise ValueError("invalid_readback_timeout_policy")
+    if "default" in policy:
+        validate_readback_timeout(policy["default"])
+    if type(policy.get("adaptive", True)) is not bool:
+        raise ValueError("invalid_readback_timeout_policy")
+    families = {spec["family"] for spec in READBACK_OPERATION_REGISTRY.values()}
+    for field, allowed in (("families", families), ("operations", READBACK_OPERATION_REGISTRY)):
+        values = policy.get(field, {})
+        if not isinstance(values, dict) or set(values) - set(allowed):
+            raise ValueError("invalid_readback_timeout_policy")
+        for value in values.values():
+            validate_readback_timeout(value)
+    return policy
+
+
+def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None, observations=(), expected_payload_bytes=None):
+    family = readback_operation_spec(operation)["family"]
+    fallback = 3600 if family == "inventory" else REMOTE_SECONDS
+    for value in (requested, batch_default, policy.get("operations", {}).get(operation),
+                  policy.get("families", {}).get(family), policy.get("default")):
+        if value is not None:
+            return validate_readback_timeout(value)
+    # Only use comparable successful local duration observations. The
+    # compatibility defaults remain the cold-start fallback. A conservative
+    # margin covers ordinary variation; this is not a workload guarantee.
+    if policy.get("adaptive", True) and len(observations) >= 3:
+        floor = 120 if family == "inventory" else REMOTE_SECONDS
+        durations = [sample["elapsed_seconds"] if isinstance(sample, dict) else sample
+                     for sample in observations]
+        estimate = max(durations)
+        if family == "inventory":
+            measured = [sample for sample in observations if isinstance(sample, dict)
+                        and sample.get("payload_bytes", 0) > 0]
+            if len(measured) >= 3:
+                volume = expected_payload_bytes or max(sample["payload_bytes"] for sample in measured)
+                # Conservative empirical cost per byte includes repeated WP-CLI
+                # startup, network transfer and fragment processing.
+                cost_per_byte = max(sample["elapsed_seconds"] / sample["payload_bytes"]
+                                    for sample in measured)
+                # Saturate before multiplying unbounded integer hints by a
+                # float. The admitted worker budget is finite.
+                if cost_per_byte > 0 and volume >= 86400 / cost_per_byte:
+                    return 86400
+                estimate = max(estimate, volume * cost_per_byte)
+            elif expected_payload_bytes is not None:
+                # No verified throughput yet; do not shrink a cold-start budget.
+                estimate = max(estimate, (fallback - 10) / 2)
+        return min(86400, max(floor, math.ceil(estimate * 2 + 10)))
+    return fallback
+
+
+def remaining_readback_budget(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("inventory_deadline_exhausted")
+    return remaining
+
+
+def inventory_fragment_timeout(deadline, *, total=None, offset=0, chunk_bytes=49152, observed_max=0):
+    remaining = remaining_readback_budget(deadline)
+    if total is None:
+        # First response announces the actual payload size. Its server-side
+        # generation cost is not yet known; allow the remaining job budget.
+        return remaining
+    fragments_left = max(1, math.ceil((total - offset) / max(1, chunk_bytes)))
+    return min(remaining, max(REMOTE_SECONDS, observed_max * 2 + 5,
+                              remaining * 2 / fragments_left))
+
+
+def list_readback_operations():
+    policy = readback_timeout_policy()
+    return {"contract": "registry.bulk-readback-operation-catalog.v1",
+            "operations": [{"operation": name, "family": spec["family"],
+                            "parameters": list(spec["parameters"]),
+                            "scope": "readback" if spec["family"] == "simple" else "managed",
+                            "default_timeout_seconds": resolve_readback_timeout(name, policy)}
+                           for name, spec in sorted(READBACK_OPERATION_REGISTRY.items())],
+            "timeout_range_seconds": {"min": 1, "max": 86400},
+            "adaptive_defaults_enabled": policy.get("adaptive", True),
+            "catalog_timeouts_without_scope_history": True,
+            "mutation_performed": False}
+
+
+def _validate_wpcli_readback(operation, post_id):
+    if operation not in WPCLI_READBACK_OPERATIONS:
+        raise ValueError("operation_not_allowed")
+    if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
+        raise ValueError("invalid_post_id")
+
+
+def _wpcli_readback_command(wp, operation, post_id):
+    spec = readback_operation_spec(operation)
+    if spec["family"] != "wpcli":
+        raise ValueError("operation_not_allowed")
+    return spec["handler"](wp, post_id)
+
+
+async def prepare_durable_readback(target_id, scope_id, operation, filename="", post_id=0):
+    """Prepare a fixed readback using its original scope and host-key checks."""
+    if operation not in DURABLE_READBACK_OPERATIONS:
+        raise ValueError("operation_not_allowed")
+    if operation in WPCLI_READBACK_OPERATIONS:
+        if filename:
+            raise ValueError("unexpected_filename")
+        _validate_wpcli_readback(operation, post_id)
+        if operation == "core_version" and (type(post_id) is not int or post_id != 0):
+            raise ValueError("unexpected_post_id")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        root = await assert_scope(target, scope)
+        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        command = _wpcli_readback_command(wp, operation, post_id)
+    else:
+        if type(post_id) is not int or post_id != 0:
+            raise ValueError("unexpected_post_id")
+        target, scope = scope_for(target_id, scope_id, readback=True)
+        root = await assert_scope(target, scope)
+        command = _simple_readback_command(scope, root, operation, filename)
+    opts, destination = ssh_args(target)
+    return {"argv": ["ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
+                     *opts, destination, command],
+            "timeout_seconds": REMOTE_SECONDS, "key_name": target_id, "private_home": True}
+
+
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
     """Run a predefined, site-scoped readback. No arbitrary shell arguments."""
     try:
@@ -248,18 +480,12 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
                     "full_database_isolation_verified": False,
                     "write_authority_evaluated": False, "migration_apply_authorized": False,
                     "mutation_performed": False}
-        if operation == "site_root":
-            result = await ssh(target, "realpath " + shlex.quote(root))
-        elif operation == "database_identity":
+        if operation == "database_identity":
             _, result = await database_identity(target, scope, root)
-        elif operation == "wp_cli_version":
-            result = await ssh(target, "wp --version")
-        elif operation == "file_sha256":
-            if not FILENAME.fullmatch(filename):
-                raise ValueError("invalid_filename")
-            result = (await ssh(target, "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename))).split()[0]
         else:
-            raise ValueError("operation_not_allowed")
+            result = await ssh(target, _simple_readback_command(scope, root, operation, filename))
+            if operation == "file_sha256":
+                result = result.split()[0]
         return {"contract": "mad4b.registry-remote-exec.v1", "state": "VERIFIED",
                 "target": target_id, "scope": scope_id, "operation": operation,
                 "result": result[:4096], "mutation_performed": False}
@@ -454,23 +680,36 @@ echo wp_json_encode(array(
 """
 
 
-async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
+def validate_inventory_operation(operation, post_id):
+    if operation not in INVENTORY_OPERATIONS:
+        raise ValueError("operation_not_allowed")
+    if type(post_id) is not int or not 0 <= post_id <= 2147483647:
+        raise ValueError("invalid_cursor")
+
+
+async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0, *, stop_check=None, deadline=None, measurement=None) -> dict:
     """Read-only, site-scoped WordPress content inventory with cursor pagination."""
     contract = "mad4b.registry-remote-wpcli.v1"
-    kinds = {"query_inventory": "queries", "listing_inventory": "listings",
-             "filter_inventory": "filters", "elementor_inventory": "elementor"}
+    kinds = INVENTORY_OPERATIONS
     try:
         if operation not in ("core_version", "template_meta_sha256", *kinds):
             raise ValueError("operation_not_allowed")
-        if operation in kinds and (type(post_id) is not int or not 0 <= post_id <= 2147483647):
-            raise ValueError("invalid_cursor")
-        if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
-            raise ValueError("invalid_post_id")
+        if operation in kinds:
+            validate_inventory_operation(operation, post_id)
+        if operation in WPCLI_READBACK_OPERATIONS:
+            _validate_wpcli_readback(operation, post_id)
         target, scope = scope_for(target_id, scope_id, managed=True)
-        root = await assert_scope(target, scope)
+        scope_options = {}
+        if deadline is not None:
+            scope_options["deadline"] = deadline
+        if stop_check is not None:
+            scope_options["stop_check"] = stop_check
+        scope_started = time.monotonic()
+        root = await assert_scope(target, scope, **scope_options)
+        scope_seconds = time.monotonic() - scope_started
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         if operation == "core_version":
-            result = await ssh(target, wp + " core version")
+            result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
                 raise ValueError("unexpected_version")
         elif operation in kinds:
@@ -482,12 +721,26 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             offset = 0
             expected_total = None
             expected_hash = None
+            fragment_count = 0
+            fragment_max_seconds = 0.0
+            chunk_bytes = 49152
+            transfer_started = time.monotonic()
             digest = hashlib.sha256()
             with tempfile.TemporaryFile(mode="w+b") as spool:
                 while True:
+                    if stop_check is not None:
+                        stop_check()
                     command = (prefix + " MAD4B_INVENTORY_OFFSET=" + str(offset)
                                + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
-                    fragment = json.loads(await ssh(target, command, max_output=131072))
+                    options = {"max_output": 131072}
+                    if deadline is not None:
+                        options["timeout_seconds"] = inventory_fragment_timeout(
+                            deadline, total=expected_total, offset=offset,
+                            chunk_bytes=chunk_bytes, observed_max=fragment_max_seconds)
+                    fragment_started = time.monotonic()
+                    fragment = json.loads(await ssh(target, command, **options))
+                    fragment_max_seconds = max(fragment_max_seconds, time.monotonic() - fragment_started)
+                    fragment_count += 1
                     if (not isinstance(fragment, dict)
                             or set(fragment) != {"offset", "total", "sha256", "data"}
                             or type(fragment["offset"]) is not int or fragment["offset"] != offset
@@ -508,6 +761,7 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     spool.write(chunk)
                     digest.update(chunk)
                     offset += len(chunk)
+                    chunk_bytes = len(chunk)
                     if offset == expected_total:
                         break
                 if digest.hexdigest() != expected_hash:
@@ -523,8 +777,15 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
                     or (result["next_cursor"] is not None and
                         (type(result["next_cursor"]) is not int or result["next_cursor"] <= post_id))):
                 raise ValueError("invalid_inventory_response:" + str({"kind": result.get("kind"), "count": len(result.get("items", [])) if isinstance(result.get("items"), list) else "invalid", "next_cursor": result.get("next_cursor"), "keys": sorted(result.keys())})[:180])
+            if measurement is not None:
+                measurement.update(payload_bytes=expected_total, fragment_count=fragment_count,
+                                   scope_check_seconds=scope_seconds,
+                                   max_fragment_seconds=fragment_max_seconds,
+                                   transfer_seconds=time.monotonic() - transfer_started,
+                                   inventory_total=result["inventory_total"],
+                                   returned_items=len(result["items"]))
         else:
-            result = await ssh(target, "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP))
+            result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not SHA256.fullmatch(result):
                 raise ValueError("template_digest_unavailable")
         return {"contract": contract, "state": "VERIFIED", "scope": scope_id,
