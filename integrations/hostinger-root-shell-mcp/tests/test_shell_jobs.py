@@ -773,3 +773,28 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["execution_evidence"]["failure_observation"], "RECORD_INTEGRITY")
             self.assertEqual(shell_jobs.local_health_summary()["execution_state_counts"], {"UNKNOWN": 1})
             self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_conflicting_records_retain_storage_reservation(self):
+        for metadata, receipt in (
+            ({"state": "running", "job_id": "wrong"}, {"state": "completed", "exit_code": 0}),
+            ({"state": "running"}, {"state": "completed", "exit_code": False}),
+            ({"state": "running"}, {"state": "completed", "exit_code": 1}),
+            ({"state": "running"}, {"state": "completed", "exit_code": 0, "job_id": "wrong"}),
+            ([], {"state": "completed", "exit_code": 0}),
+        ):
+            with self.subTest(metadata=metadata, receipt=receipt), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("a" * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                (job / "result.json").write_text(json.dumps(receipt))
+                (job / "local-drain.json").write_text(json.dumps({
+                    "contract": "registry.shell-job-local-drain.v1",
+                    "job_id": job.name, "local_streams_drained": True,
+                    "local_process_exit_code": 0, "remote_process_tree_verified": False,
+                }))
+                before = {p.name: p.read_bytes() for p in job.iterdir()}
+                report = shell_jobs.resource_status()
+                self.assertEqual(report["pending_reservation_count"], 1)
+                self.assertEqual(report["reserved_bytes"], 4 * shell_jobs.MAX_LOG_BYTES)
+                self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
