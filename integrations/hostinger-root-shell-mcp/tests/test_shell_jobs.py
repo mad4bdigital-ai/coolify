@@ -593,3 +593,24 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(report["health"], "attention_required")
             self.assertFalse(report["capacity"]["capacity_available"])
             self.assertEqual(report["jobs_seen"], 0)
+
+    def test_worker_identity_observation_does_not_signal_or_authorize(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            (job / "worker.pid").write_text(str(os.getpid()))
+            marker = job / "status.json"
+            marker.write_text(json.dumps({"state": "running", "worker_identity": identity}))
+            with patch.object(shell_jobs.os, "kill") as signal:
+                observed = shell_jobs.status(job.name)
+                self.assertTrue(observed["local_worker_identity_observed"])
+                self.assertNotIn("WORKER_IDENTITY_UNVERIFIED", observed["diagnostics"]["issues"])
+                marker.write_text(json.dumps({"state": "running", "worker_identity": {
+                    **identity, "start_ticks": identity["start_ticks"] + 1,
+                }}))
+                mismatched = shell_jobs.status(job.name)
+                self.assertIn("WORKER_IDENTITY_MISMATCH", mismatched["diagnostics"]["issues"])
+                self.assertFalse(mismatched.get("local_worker_identity_observed", False))
+                self.assertFalse(mismatched["outcome"]["effect_verified"])
+                signal.assert_not_called()
