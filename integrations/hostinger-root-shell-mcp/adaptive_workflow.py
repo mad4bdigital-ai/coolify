@@ -33,7 +33,7 @@ _METRIC_NAMES = frozenset({
     "advance_manual", "advance_autonomous", "dispatch_attempt", "submission_exception",
     "dispatch_unknown_observed", "lock_contention", "scheduler_wakeup",
     "scheduler_idle_scan", "scheduler_active_scan", "scheduler_scan_error",
-    "scheduler_store_wakeup",
+    "scheduler_store_wakeup", "scheduler_no_progress_backoff",
     "defer_capacity", "defer_conflict", "defer_equivalent_readback",
     "defer_adapter", "defer_provider", "defer_observation", "defer_revision",
 })

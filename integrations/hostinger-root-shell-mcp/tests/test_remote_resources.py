@@ -482,3 +482,78 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["state"], "UNAVAILABLE")
                 self.assertFalse(result["dependency_absence_verified"])
             probe.assert_not_awaited()
+
+
+    async def test_concurrent_identical_dependency_observations_share_only_inflight_read(self):
+        import asyncio
+        target = {"id": "fixture", "host": "fixture.invalid", "username": "fixture", "port": 22}
+        group = {"resource_group": rr._host_group(target["host"]), "paths": ["/fixture/tree"],
+                 "volume_names": [], "tasks": {"one": {"target_id": "fixture", "scope_id": "one"}}}
+        started = asyncio.Event()
+        release = asyncio.Event()
+        resolves = []
+        def resolve(target_id, scope_id):
+            resolves.append((target_id, scope_id))
+            return dict(target), "test true; "
+        async def probe(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return self.receipt([])["stdout"]
+        with patch.object(rr, "ssh", side_effect=probe) as ssh:
+            owner = asyncio.create_task(rr.observe_scoped_docker_dependencies(group, resolve=resolve))
+            await started.wait()
+            followers = [asyncio.create_task(rr.observe_scoped_docker_dependencies(group, resolve=resolve)) for _ in range(7)]
+            await asyncio.sleep(0)
+            followers[0].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await followers[0]
+            self.assertEqual(ssh.await_count, 1)
+            release.set()
+            results = await asyncio.gather(owner, *followers[1:])
+            self.assertTrue(all(result["state"] == "OBSERVED" for result in results))
+            self.assertEqual(len(resolves), 8)
+            self.assertFalse(rr._DEPENDENCY_FLIGHTS)
+            await rr.observe_scoped_docker_dependencies(group, resolve=resolve)
+            self.assertEqual(ssh.await_count, 2)
+
+    async def test_dependency_flight_owner_failure_does_not_redispatch_followers(self):
+        import asyncio
+        target = {"id": "fixture", "host": "fixture.invalid", "username": "fixture", "port": 22}
+        group = {"resource_group": rr._host_group(target["host"]), "paths": ["/fixture/tree"],
+                 "volume_names": [], "tasks": {"one": {"target_id": "fixture", "scope_id": "one"}}}
+        started = asyncio.Event()
+        release = asyncio.Event()
+        def resolve(*args):
+            return target, "test true; "
+        async def probe(*args, **kwargs):
+            started.set()
+            await release.wait()
+            raise ValueError("fixture failure")
+        with patch.object(rr, "ssh", side_effect=probe) as ssh:
+            owner = asyncio.create_task(rr.observe_scoped_docker_dependencies(group, resolve=resolve))
+            await started.wait()
+            follower = asyncio.create_task(rr.observe_scoped_docker_dependencies(group, resolve=resolve))
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.gather(owner, follower)
+            self.assertTrue(all(result["state"] == "UNAVAILABLE" for result in results))
+            self.assertEqual(ssh.await_count, 1)
+            self.assertFalse(rr._DEPENDENCY_FLIGHTS)
+
+    async def test_dependency_flights_do_not_cross_scope_or_binding(self):
+        import asyncio
+        target = {"id": "fixture", "host": "fixture.invalid", "username": "fixture", "port": 22}
+        def group(scope):
+            return {"resource_group": rr._host_group(target["host"]), "paths": ["/fixture/tree"],
+                    "volume_names": [], "tasks": {"one": {"target_id": "fixture", "scope_id": scope}}}
+        async def probe(*args, **kwargs):
+            await asyncio.sleep(.01)
+            return self.receipt([])["stdout"]
+        with patch.object(rr, "ssh", side_effect=probe) as ssh:
+            results = await asyncio.gather(
+                rr.observe_scoped_docker_dependencies(group("one"), resolve=lambda *args: (target, "test true; ")),
+                rr.observe_scoped_docker_dependencies(group("two"), resolve=lambda *args: (target, "test true; ")),
+                rr.observe_scoped_docker_dependencies(group("one"), resolve=lambda *args: ({**target, "id": "other"}, "test true; ")))
+            self.assertTrue(all(result["state"] == "OBSERVED" for result in results))
+            self.assertEqual(ssh.await_count, 3)
+            self.assertFalse(rr._DEPENDENCY_FLIGHTS)

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import ipaddress
+import json
 import math
 import os
 import shlex
@@ -14,6 +15,7 @@ from providers import registered_target
 CONTRACT = "registry.remote-resource-observation.v1"
 _CACHE = {}
 _LOCKS = {}
+_DEPENDENCY_FLIGHTS = {}
 
 
 def _setting(name, default):
@@ -89,8 +91,7 @@ async def observe(target_id, scope_id, *, resolve, namespace):
                 or not isinstance(guard, str) or not guard.strip()):
             raise ValueError("invalid_resource_scope")
         group = _host_group(target["host"])
-        key = (namespace, target_id, scope_id, target["host"], target.get("port"),
-               target["username"], root, guard)
+        key = (namespace, target_id, scope_id, _binding_digest(target), root, guard)
     except (ValueError, OSError, KeyError, TypeError, AttributeError):
         return {**base, "state": "UNAVAILABLE", "reason": "scope_or_identity_unavailable"}
     base["resource_group"] = group
@@ -499,6 +500,33 @@ def _parse_docker_projection_pair(raw, base, paths, volume_names):
             "container_count": len(containers), "observation_sha256": digest}
 
 
+def _binding_digest(target):
+    # Full enrolled configuration, not merely the shared host name.
+    # The digest and raw command are never emitted as diagnostics.
+    return hashlib.sha256(json.dumps(target, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+async def _scoped_dependency_read_once(target, command, key):
+    """Share only an in-flight read; never retain a completed dependency snapshot."""
+    loop = asyncio.get_running_loop()
+    key = (loop, key)
+    existing = _DEPENDENCY_FLIGHTS.get(key)
+    if existing is not None:
+        # A cancelled follower must not cancel the owner's SSH read.
+        return await asyncio.shield(existing)
+    future = loop.create_future()
+    _DEPENDENCY_FLIGHTS[key] = future
+    try:
+        raw = await ssh(target, command, max_output=256 * 1024, timeout_seconds=30)
+        future.set_result(raw)
+        return raw
+    finally:
+        # Failed or cancelled owners never trigger a follower retry.
+        if not future.done():
+            future.set_result(None)
+        _DEPENDENCY_FLIGHTS.pop(key, None)
+
+
 async def observe_scoped_docker_dependencies(group, *, resolve):
     """Use only an existing enrolled SSH identity; never elevate or fall back to root."""
     base = {"contract": "registry.docker-inventory.v1", "state": "UNAVAILABLE",
@@ -521,9 +549,13 @@ async def observe_scoped_docker_dependencies(group, *, resolve):
         # Different credentials/endpoints must not inherit another binding's authority.
         if any(item != target for item, _ in bindings):
             raise ValueError("dependency_ssh_binding_mismatch")
-        guards = list(dict.fromkeys(guard for _, guard in bindings))
+        guards = sorted(set(guard for _, guard in bindings))
         command = "bash -c " + shlex.quote("".join(guards) + _DOCKER_INVENTORY_COMMAND)
-        raw = await ssh(target, command, max_output=256 * 1024, timeout_seconds=30)
+        scopes = tuple(sorted({(task["target_id"], task["scope_id"]) for task in group["tasks"].values()}))
+        key = (_binding_digest(target), scopes, tuple(guards), tuple(sorted(paths)), tuple(sorted(volumes)))
+        raw = await _scoped_dependency_read_once(target, command, key)
+        if raw is None:
+            raise ValueError("shared_dependency_observation_unavailable")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, TimeoutError):
         return {**base, "reason": "scoped_docker_observation_unavailable"}
     return _parse_docker_projection_pair(raw, base, paths, volumes)
