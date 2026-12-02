@@ -135,3 +135,16 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
                 await remote_transport.prepare_durable_readback("fixture", "other:site", "core_version")
         scope.assert_called_once_with("fixture", "other:site", managed=True)
         args.assert_not_called()
+
+    async def test_all_inventory_operations_use_native_job_payload(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        items = [{"target_id": "fixture", "scope_id": "fixture:site", "operation": op, "post_id": 0}
+                 for op in remote_transport.INVENTORY_OPERATIONS]
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                remote_transport, "prepare_durable_readback", new=AsyncMock()) as prepare, patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            result = await handler("start_readback_batch")("a" * 32, items)
+        self.assertEqual(result["batch_id"], "a" * 32)
+        prepare.assert_not_awaited()
+        self.assertEqual([job["inventory"] for job in start.call_args.args[1]], items)

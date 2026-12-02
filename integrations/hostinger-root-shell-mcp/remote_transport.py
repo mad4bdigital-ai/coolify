@@ -125,9 +125,15 @@ async def call(argv, *, max_output=8192):
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS)
     except asyncio.TimeoutError:
-        proc.kill()
+        if proc.returncode is None:
+            proc.kill()
         await proc.communicate()
         raise ValueError("remote_timeout")
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise
     if proc.returncode != 0:
         raise ValueError("remote_execution_failed")
     if len(out) > max_output:
@@ -518,7 +524,7 @@ def validate_inventory_operation(operation, post_id):
         raise ValueError("invalid_cursor")
 
 
-async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
+async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0, *, stop_check=None) -> dict:
     """Read-only, site-scoped WordPress content inventory with cursor pagination."""
     contract = "mad4b.registry-remote-wpcli.v1"
     kinds = INVENTORY_OPERATIONS
@@ -548,6 +554,8 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
             digest = hashlib.sha256()
             with tempfile.TemporaryFile(mode="w+b") as spool:
                 while True:
+                    if stop_check is not None:
+                        stop_check()
                     command = (prefix + " MAD4B_INVENTORY_OFFSET=" + str(offset)
                                + " " + wp + " eval " + shlex.quote(CONTENT_INVENTORY_PHP))
                     fragment = json.loads(await ssh(target, command, max_output=131072))

@@ -1,4 +1,5 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
+import asyncio
 import json
 import codecs
 import hashlib
@@ -198,6 +199,9 @@ def _prune():
             if (not isinstance(metadata, dict)
                     or metadata.get("job_id", directory.name) != directory.name):
                 continue
+            # Complete inventory artifacts are not disposable log history.
+            if metadata.get("job_kind") == "inventory":
+                continue
             if "batch_id" in metadata and not _archive_batch_completion(metadata["batch_id"], directory.name):
                 # A batch's reported completion must survive history pruning.
                 continue
@@ -275,19 +279,19 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False):
+def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None):
     _prune()
     capacity = resource_status()
     if not capacity["capacity_available"]:
@@ -296,16 +300,21 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
-    wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
-               if private_home else _remote_wrapper(argv[-1], job_id, timeout))
-    argv = argv[:-1] + [wrapped]
-    payload = {"argv": argv, "timeout": timeout}
-    if private_home:
-        payload["private_home"] = True
+    if inventory is not None:
+        payload = {"inventory": inventory, "timeout": timeout}
+    else:
+        wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
+                   if private_home else _remote_wrapper(argv[-1], job_id, timeout))
+        argv = argv[:-1] + [wrapped]
+        payload = {"argv": argv, "timeout": timeout}
+        if private_home:
+            payload["private_home"] = True
     (directory / "input.json").write_text(json.dumps(payload))
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
+    if inventory is not None:
+        metadata["job_kind"] = "inventory"
     if batch_id is not None:
         metadata["batch_id"] = batch_id
     _write(directory / "status.json", metadata)
@@ -696,22 +705,37 @@ def status(job_id, *, include_logs=True):
         data.get("worker_source_observation"), _worker_source_observation())
     return data
 
-async def execute_inventory_readback(job_id, request):
-    """Internal adapter for the canonical, fragment-verified inventory reader.
-
-    Store the complete response separately from bounded worker logs. No
-    arbitrary operation or local path is accepted from the request.
-    """
-    from remote_transport import remote_wpcli, validate_inventory_operation
-    directory = _path(job_id)
-    if (directory.is_symlink() or not directory.is_dir()
-            or not isinstance(request, dict)
+def _validate_inventory_request(request):
+    from remote_transport import validate_inventory_operation
+    if (not isinstance(request, dict)
             or set(request) != {"target_id", "scope_id", "operation", "post_id"}
             or any(not isinstance(request[key], str) or not request[key]
                    for key in ("target_id", "scope_id", "operation"))):
         raise ValueError("invalid_inventory_job")
     validate_inventory_operation(request["operation"], request["post_id"])
-    result = await remote_wpcli(**request)
+
+
+class InventoryStopRequested(Exception):
+    pass
+
+
+async def execute_inventory_readback(job_id, request, *, stop_check=None):
+    """Internal adapter for the canonical, fragment-verified inventory reader.
+
+    Store the complete response separately from bounded worker logs. No
+    arbitrary operation or local path is accepted from the request.
+    """
+    from remote_transport import remote_wpcli
+    directory = _path(job_id)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("invalid_inventory_job")
+    _validate_inventory_request(request)
+    if stop_check is None:
+        result = await remote_wpcli(**request)
+    else:
+        stop_check()
+        result = await remote_wpcli(**request, stop_check=stop_check)
+        stop_check()
     if (not isinstance(result, dict)
             or result.get("contract") != "mad4b.registry-remote-wpcli.v1"
             or result.get("state") not in ("VERIFIED", "DENIED")
@@ -813,12 +837,42 @@ def _remote_cancel_evidence(returncode):
     }
 
 
+def _request_inventory_stop(directory):
+    _write(directory / "inventory-stop.json", {"requested_at": datetime.now(timezone.utc).isoformat()})
+
+
+def _run_inventory_worker(directory, payload):
+    def stop_check():
+        if (directory / "inventory-stop.json").exists():
+            raise InventoryStopRequested()
+    try:
+        verified = asyncio.run(asyncio.wait_for(
+            execute_inventory_readback(directory.name, payload["inventory"], stop_check=stop_check),
+            timeout=payload["timeout"]))
+        result = {"state": "completed" if verified else "failed",
+                  "exit_code": 0 if verified else 1,
+                  "inventory_result_state": "VERIFIED" if verified else "DENIED"}
+    except InventoryStopRequested:
+        result = {"state": "interrupted", "inventory_stop_observed": True,
+                  "remote_process_tree_verified": False}
+    except TimeoutError:
+        result = {"state": "timed_out", "remote_process_tree_verified": False}
+    except Exception as exc:
+        result = {"state": "failed", "error": type(exc).__name__,
+                  "failure_stage": "worker_runtime", "local_worker_exit_verified": False}
+    _publish_result(directory, result)
+
+
 def cancel(job_id):
     directory = _path(job_id)
     state = status(job_id)
     if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
         return state
     payload = json.loads((directory / "input.json").read_text())
+    if "inventory" in payload:
+        _request_inventory_stop(directory)
+        return {**status(job_id), "inventory_stop_requested": True,
+                "remote_process_tree_verified": False}
     try:
         remote = subprocess.run(_cancel_argv(payload, job_id), capture_output=True, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
@@ -862,6 +916,9 @@ def run_worker(job_id):
         # Identity evidence is diagnostic only; its absence is reported on read.
         pass
     _write(directory / "status.json", metadata)
+    if "inventory" in payload:
+        _run_inventory_worker(directory, payload)
+        return
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
@@ -960,6 +1017,15 @@ def recover_active_jobs():
                 continue
             scanned += 1
             payload = json.loads(input_file.read_text())
+            if "inventory" in payload:
+                _request_inventory_stop(directory)
+                # Never replay or infer remote termination from local restart.
+                _publish_result(directory, {"state": "recovery_required",
+                                            "recovery_error": "inventory_interrupted",
+                                            "local_worker_exit_verified": False,
+                                            "remote_process_tree_verified": False})
+                uncertain += 1
+                continue
             remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
             if remote.returncode == 0:
@@ -1066,6 +1132,11 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None):
         raise ValueError("empty_or_invalid_batch")
     for job in jobs:
         if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
+            continue
+        if isinstance(job, dict) and set(job) == {"inventory", "timeout_seconds", "key_name"}:
+            _validate_inventory_request(job["inventory"])
+            if type(job["timeout_seconds"]) is not int or not isinstance(job["key_name"], str):
+                raise ValueError("invalid_prepared_job")
             continue
         if (not isinstance(job, dict)
                 or set(job) not in ({"argv", "timeout_seconds", "key_name"},

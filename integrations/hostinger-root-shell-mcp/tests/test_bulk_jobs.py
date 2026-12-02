@@ -335,3 +335,47 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
         self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
         self.assertFalse(report["summary"]["application_effect_verified"])
+
+    def test_inventory_member_uses_existing_worker_and_complete_artifact(self):
+        from unittest.mock import AsyncMock
+        request = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory", "post_id": 0}
+        prepared = {"inventory": request, "timeout_seconds": 10, "key_name": "fixture"}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, [prepared])
+        job_id = report["items"][0]["job_id"]
+        self.assertEqual(spawn.call_count, 1)
+        import remote_transport
+        response = {"contract": "mad4b.registry-remote-wpcli.v1", "state": "VERIFIED",
+                    "scope": request["scope_id"], "operation": request["operation"],
+                    "result": {"kind": "queries", "items": [], "inventory_total": 0, "next_cursor": None},
+                    "mutation_performed": False}
+        with patch.object(remote_transport, "remote_wpcli", new=AsyncMock(return_value=response)) as reader:
+            shell_jobs.run_worker(job_id)
+        reader.assert_awaited_once()
+        self.assertTrue(shell_jobs.batch_status(self.batch_id)["summary"]["all_reported_completed"])
+        page = shell_jobs.read_log_page(job_id, "inventory", limit=4096)
+        self.assertEqual(json.loads(page["text"]), response)
+
+    def test_inventory_cancel_is_cooperative_and_not_remote_termination(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory", "post_id": 0}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, [{"inventory": request, "timeout_seconds": 10, "key_name": "fixture"}])
+        job_id = report["items"][0]["job_id"]
+        with patch.object(shell_jobs.subprocess, "run") as remote:
+            result = shell_jobs.cancel(job_id)
+            shell_jobs.run_worker(job_id)
+        remote.assert_not_called()
+        self.assertTrue(result["inventory_stop_requested"])
+        self.assertFalse(result["remote_process_tree_verified"])
+        self.assertEqual(shell_jobs.status(job_id)["state"], "interrupted")
+
+    def test_inventory_recovery_does_not_dispatch_remote_cancel(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "query_inventory", "post_id": 0}
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            report = shell_jobs.start_batch(self.batch_id, [{"inventory": request, "timeout_seconds": 10, "key_name": "fixture"}])
+        job_id = report["items"][0]["job_id"]
+        with patch.object(shell_jobs.subprocess, "run") as remote:
+            recovered = shell_jobs.recover_active_jobs()
+        remote.assert_not_called()
+        self.assertEqual(recovered["uncertain"], 1)
+        self.assertEqual(shell_jobs.status(job_id)["state"], "recovery_required")

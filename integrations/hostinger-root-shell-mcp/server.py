@@ -328,13 +328,14 @@ def cancel_shell_job(job_id: str) -> dict:
 @server.tool()
 async def start_readback_batch(batch_id: str, operations: list[dict[str, str | int]], page_size: int = 100) -> dict:
     """Submit existing scoped readbacks: site_root, wp_cli_version, file_sha256,
-    core_version and template_meta_sha256.
+    core_version, template_meta_sha256 and the four WordPress inventory operations.
 
     Each item has target_id, scope_id, operation, and optional filename or integer post_id.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
     from shell_jobs import replay_batch, start_batch
-    from remote_transport import DURABLE_READBACK_OPERATIONS, prepare_durable_readback
+    from remote_transport import (DURABLE_READBACK_OPERATIONS, INVENTORY_OPERATIONS,
+                                  prepare_durable_readback, validate_inventory_operation)
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
     if not isinstance(operations, list) or not operations:
@@ -354,11 +355,23 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
             if not required <= set(item) <= required | {"filename", "post_id"}:
                 jobs.append({"rejection": "invalid_readback_item"})
                 continue
-            if item["operation"] not in DURABLE_READBACK_OPERATIONS:
+            if item["operation"] not in DURABLE_READBACK_OPERATIONS and item["operation"] not in INVENTORY_OPERATIONS:
                 jobs.append({"rejection": "operation_not_allowed"})
                 continue
             try:
-                jobs.append(await prepare_durable_readback(**item))
+                if item["operation"] in INVENTORY_OPERATIONS:
+                    if "filename" in item:
+                        raise ValueError("unexpected_filename")
+                    request = {"post_id": 0, **item}
+                    validate_inventory_operation(request["operation"], request["post_id"])
+                    # The existing managed scope and SSH checks run inside the
+                    # canonical inventory reader at execution, not just admission.
+                    if not request["target_id"] or not request["scope_id"]:
+                        raise ValueError("invalid_inventory_job")
+                    jobs.append({"inventory": request, "timeout_seconds": 3600,
+                                 "key_name": request["target_id"]})
+                else:
+                    jobs.append(await prepare_durable_readback(**item))
             except (OSError, ValueError, KeyError, IndexError):
                 jobs.append({"rejection": "readback_preflight_denied"})
         return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity, page_limit=page_size)
