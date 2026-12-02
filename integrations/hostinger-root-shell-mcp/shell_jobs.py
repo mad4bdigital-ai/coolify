@@ -375,7 +375,11 @@ def project_execution_evidence(data, receipt_present, issues):
     """Describe existing observations without dispatch, replay or authorization."""
     state = data.get("state")
     category = classify_job_outcome(data)["category"]
-    if "FINAL_RECEIPT_UNREADABLE" in issues or "RECEIPT_STATE_CONFLICT" in issues:
+    invalid_receipt_issues = (
+        "FINAL_RECEIPT_UNREADABLE", "RECEIPT_STATE_CONFLICT",
+        "COMPLETION_EXIT_CODE_INVALID", "UNKNOWN_JOB_STATE",
+    )
+    if receipt_present and any(issue in issues for issue in invalid_receipt_issues):
         receipt_state = "INVALID"
     elif receipt_present:
         receipt_state = "AVAILABLE"
