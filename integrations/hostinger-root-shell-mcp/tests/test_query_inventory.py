@@ -71,7 +71,10 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("MAD4B_INVENTORY_OFFSET", __import__("inspect").getsource(remote_wpcli))
         self.assertIn("base64_encode($fragment)", CONTENT_INVENTORY_PHP)
         self.assertIn("hash('sha256', $payload)", CONTENT_INVENTORY_PHP)
-        self.assertNotIn("INVENTORY_ROW_TOO_LARGE", CONTENT_INVENTORY_PHP)\n        self.assertIn("COUNT(*)", CONTENT_INVENTORY_PHP)\n        self.assertIn("ceil($inventory_total / 3)", CONTENT_INVENTORY_PHP)\n        self.assertIn("array_slice($rows, 0, $page_size)", CONTENT_INVENTORY_PHP)
+        self.assertNotIn("INVENTORY_ROW_TOO_LARGE", CONTENT_INVENTORY_PHP)
+        self.assertIn("COUNT(*)", CONTENT_INVENTORY_PHP)
+        self.assertIn("ceil($inventory_total / 3)", CONTENT_INVENTORY_PHP)
+        self.assertIn("array_slice($rows, 0, $page_size)", CONTENT_INVENTORY_PHP)
 
 
 if __name__ == "__main__":
