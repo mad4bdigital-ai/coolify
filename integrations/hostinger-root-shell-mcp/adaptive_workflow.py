@@ -1039,6 +1039,7 @@ _TELEMETRY_REASONS = frozenset({
     "no_available_dispatch_slot", "coordinated_execution_conflict", "opaque_write_claim",
     "equivalent_readback_inflight", "native_adapter_unavailable", "resource_observation_required",
     "remote_resource_pressure", "remote_capacity_unverified", "external_durable_execution_conflict",
+    "native_dependency_changed",
     "revision_changed_during_observation", "revision_changed_during_submission",
     "provider_rate_limited", "provider_unavailable", "provider_authentication_or_access_denied",
     "provider_session_busy", "provider_backpressure_state_invalid", "provider_transport_unavailable",
@@ -1159,6 +1160,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
     observations = {}
     dependency_plan = {"groups": [], "unresolved": {}, "dependency_absence_verified": False, "dispatch_authorized": False}
     dependency_reports = []
+    dependency_states = {}
     snapshot_revision = None
     if observe_remote:
         # Only local checkpoint work is protected by this first lock.
@@ -1172,6 +1174,8 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
         dependency_plan = _dependency_observation_plan(native_requests)
         if observe_dependencies is not None:
             dependency_reports = await _execute_dependency_observation_plan(dependency_plan, observe_dependencies)
+            dependency_states = {name: state for report in dependency_reports
+                                 for name, state in report["tasks"].items()}
         from remote_resources import dispatch_limit
         for target_id, scope_id in keys:
             try:
@@ -1289,6 +1293,13 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                     _count("defer_capacity")
                     deferred[name] = "remote_resource_pressure" if observation.get("state") == "OBSERVED" else "remote_capacity_unverified"
                     continue
+            # Positive evidence of a changed dependency delays only that pending
+            # intent. Missing or stable observations do not grant independence
+            # or replace any existing admission, identity or receipt checks.
+            if kind == "native" and dependency_states.get(name) == "CHANGED":
+                _count("defer_observation")
+                deferred[name] = "native_dependency_changed"
+                continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
                        "state": "dispatching"}
