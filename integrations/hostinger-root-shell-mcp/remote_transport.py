@@ -148,6 +148,17 @@ async def observe_site_resources(target_id, scope_id):
                          namespace="wordpress_site")
 
 
+async def observe_site_dependencies(group):
+    """Resolve each managed site using its existing enrolled SSH binding."""
+    from remote_resources import observe_scoped_docker_dependencies
+
+    def resolve(target_id, scope_id):
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        return target, scope_identity_guard(scope)
+
+    return await observe_scoped_docker_dependencies(group, resolve=resolve)
+
+
 async def assert_scope(target, scope, *, deadline=None, stop_check=None):
     async def check(command):
         if stop_check is not None:
