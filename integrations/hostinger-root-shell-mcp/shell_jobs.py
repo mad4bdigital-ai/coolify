@@ -401,6 +401,17 @@ def local_health_summary():
     return report
 
 
+def _worker_identity(pid):
+    """Collect local process identity metadata, not authorization evidence."""
+    fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(") ", 1)[1].split()
+    return {
+        "pid": pid,
+        "start_ticks": int(fields[19]),
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "pid_namespace": os.readlink("/proc/self/ns/pid"),
+    }, fields[0]
+
+
 def status(job_id):
     directory = _path(job_id)
     data = json.loads((directory / "status.json").read_text())
@@ -413,12 +424,16 @@ def status(job_id):
                 if pid <= 0:
                     raise ValueError("invalid_worker_pid")
                 # Inspect only local process metadata; do not signal a PID.
-                process_stat = (Path("/proc") / str(pid) / "stat").read_text()
-                fields = process_stat.rsplit(") ", 1)[1].split()
-                if fields[0] in ("Z", "X"):
+                identity, process_state = _worker_identity(pid)
+                recorded = data.get("worker_identity")
+                if process_state in ("Z", "X"):
                     data["state"] = "interrupted"
-                else:
+                elif recorded is None:
                     record_issues.append("WORKER_IDENTITY_UNVERIFIED")
+                elif recorded != identity:
+                    record_issues.append("WORKER_IDENTITY_MISMATCH")
+                else:
+                    data["local_worker_identity_observed"] = True
             except FileNotFoundError:
                 data["state"] = "interrupted"
             except (OSError, ValueError, IndexError):
@@ -566,6 +581,11 @@ def run_worker(job_id):
     payload = json.loads((directory / "input.json").read_text())
     metadata = json.loads((directory / "status.json").read_text())
     metadata.update(state="running", started_at=datetime.now(timezone.utc).isoformat())
+    try:
+        metadata["worker_identity"], _ = _worker_identity(os.getpid())
+    except (OSError, ValueError, IndexError):
+        # Identity evidence is diagnostic only; its absence is reported on read.
+        pass
     _write(directory / "status.json", metadata)
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
