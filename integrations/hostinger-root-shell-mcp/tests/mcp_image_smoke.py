@@ -115,7 +115,8 @@ async def root_shell_lifecycle():
                 assert [item["job_id"] for item in replay["items"]] == ids
                 conflict = response(await session.call_tool("start_shell_batch",
                     {**request, "jobs": [{"command": "printf changed"}]}))
-                assert conflict == {"error": "batch_id_conflict"}, conflict
+                assert conflict == {"error": "batch_id_conflict", "batch_id": batch_id,
+                                    "automatic_retry": False}, conflict
                 deadline = time.monotonic() + 12
                 while True:
                     report = response(await session.call_tool("get_job_batch", {"batch_id": batch_id}))

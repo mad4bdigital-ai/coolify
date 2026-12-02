@@ -343,9 +343,10 @@ class RootShellBatchMCPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_request_and_conflicting_replay_do_not_dispatch(self):
         call = self.root_handler("start_shell_batch")
-        with patch.object(shell_jobs, "replay_batch", side_effect=ValueError("batch_id_conflict")), patch.object(
+        with patch.object(shell_jobs, "replay_batch", side_effect=shell_jobs.BatchError("batch_id_conflict")), patch.object(
                 shell_jobs, "start_batch") as start:
-            self.assertEqual(await call("a"*32, [{"command": "true"}]), {"error": "batch_id_conflict"})
+            self.assertEqual(await call("a"*32, [{"command": "true"}]),
+                             {"error": "batch_id_conflict", "batch_id": "a"*32, "automatic_retry": False})
             self.assertEqual(await call("a"*32, [], page_size=0), {"error": "invalid_batch_page"})
             self.assertEqual(await call("a"*32, [{"command": "true"}], default_timeout_seconds=0),
                              {"error": "invalid_readback_timeout"})
