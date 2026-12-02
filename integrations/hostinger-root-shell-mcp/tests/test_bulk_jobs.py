@@ -610,7 +610,9 @@ class BulkJobTests(unittest.TestCase):
         with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (), {"returncode": 9})()) as remote:
             recovered = shell_jobs.recover_active_jobs()
         self.assertEqual(recovered["uncertain"], 1)
-        self.assertEqual(remote.call_count, 1)
+        remote.assert_not_called()
+        self.assertFalse((active / "result.json").exists())
+        self.assertFalse((active / "cancel-observation.json").exists())
         report = shell_jobs.batch_status(self.batch_id)
         self.assertEqual(report["summary"]["execution_state_counts"]["COMPLETED"], 1)
         self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)

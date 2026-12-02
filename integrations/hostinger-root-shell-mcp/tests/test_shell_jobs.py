@@ -1112,6 +1112,8 @@ class DurableJobTests(unittest.TestCase):
                 job.mkdir()
                 if receipt is not None:
                     (job / "result.json").write_text(json.dumps(receipt))
+                if name == "c" * 32:
+                    (job / "status.json").write_text(json.dumps({"state": "running", "job_id": name}))
                 os.utime(job, (stamp, stamp))
             shell_jobs._prune()
             self.assertFalse((Path(tmp) / ("c" * 32)).exists())
@@ -2025,19 +2027,24 @@ class DurableJobTests(unittest.TestCase):
                 ("c", [], completed),
                 ("d", {"state": "running"}, {**completed, "local_worker_exit_verified": False}),
                 ("e", {"state": "running"}, completed),
+                ("f", {"state": "running"}, completed),
+                ("1", None, completed),
             )
             for name, metadata, receipt in fixtures:
                 job = Path(tmp) / (name * 32)
                 job.mkdir()
-                (job / "status.json").write_text(json.dumps(metadata))
+                if metadata is not None:
+                    (job / "status.json").write_text(json.dumps(metadata))
                 (job / "result.json").write_text(json.dumps(receipt))
+                if name == "f":
+                    (job / "local-drain.json").write_text("{}")
             before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
             shell_jobs._prune()
             self.assertFalse((Path(tmp) / ("e" * 32)).exists())
-            for name in "abcd":
+            for name in "abcdf1":
                 job = Path(tmp) / (name * 32)
-                for record in ("status.json", "result.json"):
-                    path = job / record
+                self.assertTrue(job.is_dir())
+                for path in job.iterdir():
                     self.assertEqual(path.read_bytes(), before[str(path)])
 
     def test_legacy_outcome_agrees_with_conflicting_receipt_diagnostics(self):

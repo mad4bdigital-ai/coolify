@@ -413,10 +413,20 @@ def _prune():
             try:
                 metadata = json.loads((directory / "status.json").read_text())
             except FileNotFoundError:
-                # Older completed receipts may lack a separate status record.
-                metadata = {}
+                # A receipt without its status/intent cannot establish
+                # consistent identity. Keep the historical record.
+                continue
             if (not isinstance(metadata, dict)
                     or metadata.get("job_id", directory.name) != directory.name):
+                continue
+            # Reuse the same evidence projection as recovery and reporting.
+            # A completed local receipt must not hide invalid drain or other
+            # evidence gaps. Never prune from exit code alone.
+            projected = status(directory.name, include_logs=False)
+            evidence = projected["execution_evidence"]
+            if (projected["diagnostics"]["issues"]
+                    or evidence.get("execution_state") != "COMPLETED"
+                    or evidence.get("receipt_state") != "AVAILABLE"):
                 continue
             # Complete inventory artifacts are not disposable log history.
             kind = metadata.get("job_kind")
@@ -1157,6 +1167,7 @@ def cleanup_remote_output(job_id, stream="stdout", apply=False, expected_sha256=
     drain = data.get("local_drain") or {}
     streams = drain.get("streams")
     if (data.get("state") != "completed" or data.get("exit_code") != 0
+            or data["diagnostics"]["issues"]
             or data.get("containment_backend") != "systemd"
             or evidence.get("local_execution_state") != "COMPLETED"
             or evidence.get("execution_state") != "COMPLETED"
@@ -1373,6 +1384,7 @@ def remote_retention_candidates(min_age_seconds):
             evidence = data["execution_evidence"]
             streams = (data.get("local_drain") or {}).get("streams")
             if (data.get("state") != "completed" or data.get("exit_code") != 0
+                    or data["diagnostics"]["issues"]
                     or evidence.get("local_execution_state") != "COMPLETED"
                     or evidence.get("execution_state") != "COMPLETED"
                     or evidence.get("remote_receipt_state") != "AVAILABLE"
@@ -2201,7 +2213,10 @@ def status(job_id, *, include_logs=True):
         try:
             marker = json.loads((directory / "remote-recovery-required.json").read_text())
             if (isinstance(marker, dict) and marker.get("job_id") == job_id
-                    and marker.get("reason") == "local_worker_not_observed"):
+                    and (marker.get("reason") == "local_worker_not_observed"
+                         or ("reason" not in marker and
+                             (data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data))))):
+                # Retain compatibility with receipt-enabled historical markers.
                 data["state"] = "recovery_required"
         except FileNotFoundError:
             pass
