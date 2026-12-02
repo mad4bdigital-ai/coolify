@@ -285,7 +285,7 @@ class DurableJobTests(unittest.TestCase):
             before = (job / "result.json").read_bytes()
             raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\\n").encode()
             with patch.object(shell_jobs.subprocess, "run",
-                              return_value=type("R", (), {"returncode": 0, "stdout": raw.replace(b"1"*32, b"2"*32)})()):
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw.replace(b" " + b"1"*32 + b" ", b" " + b"2"*32 + b" ")})()):
                 self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["reason"], "remote_invocation_conflict")
             with patch.object(shell_jobs.subprocess, "run",
                               return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as remote:

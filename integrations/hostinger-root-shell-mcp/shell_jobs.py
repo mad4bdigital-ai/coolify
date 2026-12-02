@@ -1182,10 +1182,12 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     else:
         if proof_id is not None:
             wrapped = _systemd_job_wrapper(argv[-1], job_id, timeout)
+        elif private_home:
+            wrapped = _remote_wrapper(argv[-1], job_id, timeout, private_home=True)
+        elif legacy_invocation is not None:
+            wrapped = _remote_wrapper(argv[-1], job_id, timeout, receipt_invocation=legacy_invocation)
         else:
-            wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
-                       if private_home else _remote_wrapper(argv[-1], job_id, timeout,
-                                                            receipt_invocation=legacy_invocation))
+            wrapped = _remote_wrapper(argv[-1], job_id, timeout)
         argv = argv[:-1] + [wrapped]
         payload = {"argv": argv, "timeout": timeout}
         if proof_id is not None:
