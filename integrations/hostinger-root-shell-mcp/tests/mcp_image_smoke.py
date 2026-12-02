@@ -429,7 +429,7 @@ from pathlib import Path
 import server
 from shell_jobs import recover_active_jobs
 def fixture(command, key_path):
-    code = "from pathlib import Path; import time,sys; p=Path(sys.argv[1]); f=p.open('a'); f.write('started\\n'); f.close(); time.sleep(4); print('restart_result')"
+    code = "from pathlib import Path; import time,sys; p=Path(sys.argv[1]); f=p.open('a'); f.write('started'+chr(10)); f.close(); time.sleep(4); print('restart_result')"
     return [sys.executable, "-c", code, sys.argv[1]]
 server._root_shell_argv = fixture
 server.available_keys = lambda: {"fixture": Path("/fixture/key")}
@@ -481,7 +481,9 @@ asyncio.run(server.run_registry_service())
                     job_id = initial["items"][0]["job_id"]
                     deadline = time.monotonic() + 3
                     while not marker.exists():
-                        assert time.monotonic() < deadline
+                        status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
+                        assert status["state"] in ("queued", "running"), status
+                        assert time.monotonic() < deadline, status
                         await asyncio.sleep(.05)
                     status = response(await session.call_tool("get_shell_job", {"job_id": job_id}))
                     assert status["state"] == "running", status
