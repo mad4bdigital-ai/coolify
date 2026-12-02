@@ -74,6 +74,41 @@ class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
                 with cp._session_gate():
                     self.fail("invalid record")
 
+    async def test_transport_timeout_persists_cooldown_without_http_status(self):
+        import tempfile
+        import json
+        from pathlib import Path
+        import shell_jobs
+        import httpx
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), patch.object(cp.time, "time", return_value=1000):
+            with cp._session_gate():
+                failure = ExceptionGroup("transport", [httpx.ConnectError("private"), TimeoutError()])
+                self.assertTrue(cp._defer_transport_failure(failure, httpx.TransportError))
+            state = json.loads((cp._gate_directory() / "backpressure.json").read_text())
+            self.assertIsNone(state["http_status"])
+            self.assertEqual(state["retry_not_before"], 1030)
+            self.assertNotIn("private", str(state))
+            with self.assertRaisesRegex(cp.ProviderDeferred, "provider_unavailable"):
+                with cp._session_gate():
+                    self.fail("must not open another session")
+            with patch.object(cp.time, "time", return_value=1030):
+                self.assertIsNone(cp.admission_block())
+
+    async def test_transport_failure_preserves_access_denial_and_rejects_mixed_errors(self):
+        import tempfile
+        from pathlib import Path
+        import shell_jobs
+        import httpx
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            with cp._session_gate():
+                mixed = ExceptionGroup("mixed", [httpx.ConnectError("fixture"), ValueError("schema")])
+                self.assertFalse(cp._defer_transport_failure(mixed, httpx.TransportError))
+                self.assertIsNone(cp.admission_block())
+                with self.assertRaises(cp.ProviderDeferred):
+                    await cp._response_gate(SimpleNamespace(status_code=403, headers={}))
+                self.assertTrue(cp._defer_transport_failure(TimeoutError(), httpx.TransportError))
+                self.assertEqual(cp.admission_block(), "provider_authentication_or_access_denied")
+
     async def test_schema_discovery_and_pagination(self):
         tool = SimpleNamespace(name="get_deployment", inputSchema={"type": "object",
             "properties": {"uuid": {"type": "string"}}, "required": ["uuid"]})

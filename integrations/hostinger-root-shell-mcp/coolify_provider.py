@@ -156,6 +156,11 @@ async def _response_gate(response):
     else:
         reason = "provider_rate_limited" if status == 429 else "provider_unavailable"
         until = _retry_not_before(response.headers.get("Retry-After"), now, 60 if status == 429 else 30)
+    _persist_backpressure(reason, until, now, status)
+    raise ProviderDeferred(reason)
+
+
+def _persist_backpressure(reason, until, now, status=None):
     from shell_jobs import _write
     directory = _gate_directory()
     _write(directory / "backpressure.json", {
@@ -167,7 +172,28 @@ async def _response_gate(response):
         os.fsync(fd)
     finally:
         os.close(fd)
-    raise ProviderDeferred(reason)
+
+
+
+def _transport_failure(exc, transport_error):
+    # Task groups may wrap transport failures. Only classify groups whose
+    # leaves are all transport/timeout failures; mixed application errors
+    # must not be mistaken for provider availability evidence.
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(
+            _transport_failure(child, transport_error) for child in exc.exceptions)
+    return isinstance(exc, (TimeoutError, transport_error))
+
+
+def _defer_transport_failure(exc, transport_error):
+    # Called while the exclusive session gate is held. Never overwrite a
+    # stronger HTTP access denial, rate limit, or corrupt state.
+    if not _transport_failure(exc, transport_error):
+        return False
+    if admission_block() is None:
+        now = time.time()
+        _persist_backpressure("provider_unavailable", now + 30, now)
+    return True
 
 
 async def with_session(action):
@@ -189,12 +215,17 @@ async def with_session(action):
         raise ValueError("invalid_provider_timeout")
     url, token = details
     with _session_gate():
-        async with asyncio.timeout(timeout):
-            async with streamablehttp_client(url, headers={"Authorization": "Bearer " + token},
-                    timeout=timedelta(seconds=timeout), httpx_client_factory=client_factory) as (read, write, _):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    return await action(session)
+        try:
+            async with asyncio.timeout(timeout):
+                async with streamablehttp_client(url, headers={"Authorization": "Bearer " + token},
+                        timeout=timedelta(seconds=timeout), httpx_client_factory=client_factory) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        return await action(session)
+        except Exception as exc:
+            if _defer_transport_failure(exc, httpx.TransportError):
+                raise ProviderDeferred(admission_block() or "provider_unavailable") from None
+            raise
 
 
 async def discover():
