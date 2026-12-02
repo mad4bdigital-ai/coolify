@@ -979,10 +979,11 @@ def set_autorun(plan_id, enabled):
             record["autorun"] = control
             record["revision"] += 1
             _save(directory, record)
+            _wake_scheduler()
         return _view(record)
 
 
-async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None):
+async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None, report_scan_errors=False):
     """One service-owned scan; only explicitly enabled immutable plans dispatch."""
     base = jobs.ROOT / "_workflows"
     if not base.is_dir():
@@ -1002,19 +1003,55 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, 
             reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("adaptive workflow tick deferred exception_type=%s", type(exc).__name__)
+            if report_scan_errors:
+                reports.append({"scan_deferred": True})
     return reports
 
 
+# Notifications are local to the service; periodic scans remain authoritative
+# for cross-process changes and durable worker receipts.
+_scheduler_events = set()
+
+
+def _wake_scheduler():
+    for loop, event in tuple(_scheduler_events):
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            # A service loop may close concurrently with a notification.
+            continue
+
+
+def _next_poll_delay(base, current, reports):
+    if reports is None or reports:
+        return base
+    return min(max(base, 30.0), current * 2)
+
+
 async def autonomous_loop(submit_shell, submit_readback, poll_seconds=2.0, *, submit_native=None, observe_remote=None, identify_readback=None):
-    """Run in the existing MCP service lifetime, never in the request lifetime."""
+    """Service-owned scheduling with wakeup and bounded idle fallback."""
     if not isinstance(poll_seconds, (int, float)) or not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
-    while True:
-        try:
-            await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
-        await asyncio.sleep(poll_seconds)
+    event = asyncio.Event()
+    registration = (asyncio.get_running_loop(), event)
+    _scheduler_events.add(registration)
+    delay = poll_seconds
+    try:
+        while True:
+            event.clear()
+            reports = None
+            try:
+                reports = await autonomous_tick(submit_shell, submit_readback, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, report_scan_errors=True)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                logging.getLogger(__name__).warning("adaptive workflow scan deferred exception_type=%s", type(exc).__name__)
+            delay = _next_poll_delay(poll_seconds, delay, reports)
+            try:
+                await asyncio.wait_for(event.wait(), timeout=delay)
+                delay = poll_seconds
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        _scheduler_events.discard(registration)
 
 
 def recheck(plan_id, task_id):

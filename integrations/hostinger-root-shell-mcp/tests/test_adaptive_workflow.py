@@ -144,6 +144,47 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(w._active_target_counts(lambda target: target, [], records), expected_counts)
                 w._external_activity(records)
 
+    async def test_scheduler_idle_backoff_and_active_reset(self):
+        self.assertEqual(w._next_poll_delay(2, 2, []), 4)
+        self.assertEqual(w._next_poll_delay(2, 16, []), 30)
+        self.assertEqual(w._next_poll_delay(2, 30, [{}]), 2)
+        self.assertEqual(w._next_poll_delay(2, 30, None), 2)
+        self.assertEqual(w._next_poll_delay(60, 60, []), 60)
+
+    async def test_scheduler_wakeup_on_autorun_and_cancellation_cleanup(self):
+        import asyncio
+        self.create([read("one")])
+        entered = asyncio.Event()
+        dispatched = asyncio.Event()
+        original = w.autonomous_tick
+
+        async def tick(*args, **kwargs):
+            report = await original(*args, **kwargs)
+            entered.set()
+            if self.calls:
+                dispatched.set()
+            return report
+
+        with patch.object(w, "autonomous_tick", side_effect=tick):
+            task = asyncio.create_task(w.autonomous_loop(self.submit, self.submit, 30))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                w.set_autorun(self.id, True)
+                await asyncio.wait_for(dispatched.wait(), timeout=2)
+                self.assertEqual(len(self.calls), 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(w._scheduler_events)
+
+    async def test_scheduler_does_not_treat_scan_failure_as_idle(self):
+        self.create([read("one")])
+        w.set_autorun(self.id, True)
+        with patch.object(w, "advance", side_effect=ValueError("fixture")):
+            reports = await w.autonomous_tick(self.submit, self.submit, report_scan_errors=True)
+        self.assertEqual(reports, [{"scan_deferred": True}])
+        self.assertEqual(w._next_poll_delay(2, 30, reports), 2)
+
     async def test_dag_and_checkpoint_replay(self):
         self.create([read("one"), read("two", ["one"])])
         first = await self.advance()
