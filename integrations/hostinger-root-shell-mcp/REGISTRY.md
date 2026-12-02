@@ -229,6 +229,15 @@ resubmitted through a different channel. Bulk submission is not implemented
 by this extension; no new general-purpose shell submission or dispatch
 interface is introduced.
 
+The internal summarize_execution_observations helper summarizes evidence
+objects already obtained by a caller. It accepts no job identifiers or
+commands for lookup or execution. It counts observations, not unique jobs;
+duplicates are counted separately. Unknown versions, invalid records and
+contradictory state/receipt combinations are conservatively counted as
+UNKNOWN. Empty input cannot report completion. Reported completion is not
+application verification. This helper does not expose an MCP endpoint,
+submit a batch, retry work or change execution authority.
+
 ## Responsibility boundary
 
 Registry owns transport, existing authorization and target scope enforcement,
