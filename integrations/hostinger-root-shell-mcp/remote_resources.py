@@ -405,8 +405,13 @@ async def observe_root_docker_inventory(execute, key_name="", request_id="", *, 
             or result.get("stdout_truncated") is not False
             or (result.get("execution_evidence") or {}).get("execution_state") != "COMPLETED"):
         return {**base, "reason": "probe_execution_unconfirmed"}
+    return _parse_docker_projection_pair(result.get("stdout"), base, paths, volume_names)
+
+
+def _parse_docker_projection_pair(raw, base, paths, volume_names):
+    import json
     try:
-        pair = json.loads(result.get("stdout"))
+        pair = json.loads(raw)
         if (not isinstance(pair, dict) or pair.get("contract") != "registry.docker-projection-pair.v1"
                 or not isinstance(pair.get("first"), list) or not isinstance(pair.get("second"), list)):
             raise ValueError("invalid_docker_projection_pair")
@@ -423,3 +428,33 @@ async def observe_root_docker_inventory(execute, key_name="", request_id="", *, 
     digest = hashlib.sha256(json.dumps(containers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {**base, "state": "OBSERVED", "snapshot_consistent": True, "containers": containers,
             "container_count": len(containers), "observation_sha256": digest}
+
+
+async def observe_scoped_docker_dependencies(group, *, resolve):
+    """Use only an existing enrolled SSH identity; never elevate or fall back to root."""
+    base = {"contract": "registry.docker-inventory.v1", "state": "UNAVAILABLE",
+            "resource_group": group["resource_group"], "containers": [],
+            "snapshot_consistent": False, "dependency_absence_verified": False,
+            "mutation_performed": False, "automatic_retry": False,
+            "observation_transport": "enrolled_scoped_ssh"}
+    try:
+        paths, volumes = _dependency_selectors(group["paths"], group["volume_names"])
+        if not group["tasks"] or not (paths or volumes):
+            raise ValueError("empty_dependency_group")
+        bindings = []
+        for task in group["tasks"].values():
+            target, guard = resolve(task["target_id"], task["scope_id"])
+            if (_host_group(target["host"]) != group["resource_group"]
+                    or not isinstance(guard, str) or not guard.strip()):
+                raise ValueError("dependency_host_identity_mismatch")
+            bindings.append((target, guard))
+        target = bindings[0][0]
+        # Different credentials/endpoints must not inherit another binding's authority.
+        if any(item != target for item, _ in bindings):
+            raise ValueError("dependency_ssh_binding_mismatch")
+        guards = list(dict.fromkeys(guard for _, guard in bindings))
+        command = "bash -c " + shlex.quote("".join(guards) + _DOCKER_INVENTORY_COMMAND)
+        raw = await ssh(target, command, max_output=256 * 1024, timeout_seconds=30)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, TimeoutError):
+        return {**base, "reason": "scoped_docker_observation_unavailable"}
+    return _parse_docker_projection_pair(raw, base, paths, volumes)
