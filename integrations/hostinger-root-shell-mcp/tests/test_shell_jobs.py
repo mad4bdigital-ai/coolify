@@ -303,7 +303,7 @@ class DurableJobTests(unittest.TestCase):
             shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
             shell_jobs._write(job / "input.json", {**identity,
                 "argv": ["ssh", "root@example.invalid", "private command"]})
-            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\\n").encode()
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
             with patch.object(shell_jobs.subprocess, "run",
                               return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as remote:
                 self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["state"], "REMOTE_EXIT_RECORDED")
@@ -328,7 +328,7 @@ class DurableJobTests(unittest.TestCase):
                 "argv": ["ssh", "root@example.invalid", "private command"]})
             shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
             before = (job / "result.json").read_bytes()
-            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\\n").encode()
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
             with patch.object(shell_jobs.subprocess, "run",
                               return_value=type("R", (), {"returncode": 0, "stdout": raw.replace(b" " + b"1"*32 + b" ", b" " + b"2"*32 + b" ")})()):
                 self.assertEqual(shell_jobs.recover_remote_receipt(job.name)["reason"], "remote_invocation_conflict")
