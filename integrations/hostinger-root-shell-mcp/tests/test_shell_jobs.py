@@ -623,6 +623,57 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(report["reason"], "job_store_missing")
             self.assertFalse(report["remote_effect_verified"])
 
+    def test_local_health_retains_record_observations_when_capacity_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char, metadata, receipt in (
+                ("a", {"state": "running"}, {"state": "completed", "exit_code": 0}),
+                ("b", {"state": "running"}, []),
+                ("c", [], None),
+            ):
+                job = Path(tmp) / (char * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                if receipt is not None:
+                    (job / "result.json").write_text(json.dumps(receipt))
+            before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
+            with patch.object(shell_jobs.os, "statvfs", side_effect=OSError("fixture")), \
+                 patch.object(shell_jobs.subprocess, "run") as remote, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["health"], "unavailable")
+            self.assertEqual(report["reason"], "capacity_unreadable")
+            self.assertIsNone(report["capacity"])
+            self.assertEqual(report["jobs_seen"], 3)
+            self.assertEqual(report["jobs_with_evidence_gaps"], 2)
+            self.assertEqual(report["execution_state_counts"], {"COMPLETED": 1, "UNKNOWN": 2})
+            self.assertEqual(report["receipt_state_counts"], {"AVAILABLE": 1, "INVALID": 1, "UNOBSERVED": 1})
+            self.assertFalse(report["mutation_performed"])
+            remote.assert_not_called()
+            spawn.assert_not_called()
+            self.assertEqual({str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}, before)
+
+    def test_local_health_empty_store_does_not_certify_unreadable_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", side_effect=OSError("fixture")):
+            report = shell_jobs.local_health_summary()
+            self.assertEqual(report["health"], "unavailable")
+            self.assertEqual(report["reason"], "capacity_unreadable")
+            self.assertEqual(report["jobs_seen"], 0)
+            self.assertIsNone(report["capacity"])
+
+    def test_local_health_distinguishes_missing_and_unreadable_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "absent"
+            with patch.object(shell_jobs, "ROOT", missing):
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["reason"], "job_store_missing")
+            self.assertEqual(report["health"], "unavailable")
+            with patch.object(shell_jobs, "ROOT", Path(tmp)), \
+                 patch.object(Path, "is_dir", side_effect=PermissionError("fixture")):
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["reason"], "job_store_unreadable")
+            self.assertEqual(report["health"], "unavailable")
+
     def test_local_health_reports_capacity_shortage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()):
