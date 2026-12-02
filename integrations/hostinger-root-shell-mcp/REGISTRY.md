@@ -279,6 +279,28 @@ unsettled completed receipts. The history target is therefore soft. Idle log
 polling does not replace unchanged files; final local drain evidence is still
 recorded after output publication.
 
+### Resource observation acceptance and limits
+
+Offline regression coverage includes fresh free-space readings above, at and
+below the required reservation threshold, complete exhaustion and restoration.
+Across these simulated observations, the existing reservation for an unsettled
+record and its retained evidence remain unchanged. The observation does not
+launch a process or alter admission policy.
+
+Dual-stream fixtures exercise configured retention/response budgets of
+64/4 KiB, 128/16 KiB and 256/256 KiB per stream. Each stream produces sixteen
+times its retention budget plus a final marker. Tests verify exact retained
+tails, response truncation and final local drain evidence. Python allocation
+peaks during worker execution are checked against the total generated fixture
+output using tracemalloc. This is not an RSS, cgroup, child-process or live
+capacity measurement, nor a guarantee for arbitrary workloads.
+
+The current free-space observation is dynamic at each call, but per-job
+reservations and stream limits still derive from operator configuration.
+No continuous memory-pressure observation or adaptive runtime allocation is
+implemented by this extension. Do not infer adaptive scheduling readiness
+from passing these tests.
+
 The offline test suite covers these local behaviors using temporary directories
 and controlled process fixtures. It does not certify live MCP disconnect or
 container restart behavior, deployed image identity, remote process-tree
