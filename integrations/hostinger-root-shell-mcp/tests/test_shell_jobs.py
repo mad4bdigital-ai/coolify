@@ -695,3 +695,47 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
             remote.assert_not_called()
             spawn.assert_not_called()
+
+    def test_versioned_source_observations_preserve_legacy_receipts(self):
+        current = shell_jobs._worker_source_observation()
+        for observation, expected in (
+            (None, "UNOBSERVED"),
+            ({**current, "contract": "registry.worker-source-observation.v2"}, "UNOBSERVED"),
+            ({**current, "source_sha256": "a" * 64}, "DIFFERENT"),
+            (current, "MATCH"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("a" * 32)
+                job.mkdir()
+                metadata = {"state": "running", "future_extension": {"version": 2}}
+                if observation is not None:
+                    metadata["worker_source_observation"] = observation
+                (job / "status.json").write_text(json.dumps(metadata))
+                (job / "result.json").write_text(json.dumps({"state": "completed", "exit_code": 0}))
+                before = {p.name: p.read_bytes() for p in job.iterdir()}
+                result = shell_jobs.status(job.name)
+                self.assertEqual(result["worker_source_comparison"], expected)
+                self.assertEqual(result["execution_evidence"]["execution_state"], "COMPLETED")
+                self.assertEqual(result["execution_evidence"]["application_effect_state"], "UNKNOWN")
+                self.assertFalse(result["execution_evidence"]["automatic_retry"])
+                self.assertEqual(result["future_extension"], {"version": 2})
+                self.assertEqual({p.name: p.read_bytes() for p in job.iterdir()}, before)
+
+    def test_semantically_invalid_receipts_remain_unknown_in_projection(self):
+        for receipt, issue in (
+            ({"state": "completed", "exit_code": False}, "COMPLETION_EXIT_CODE_INVALID"),
+            ({"state": "future_state"}, "UNKNOWN_JOB_STATE"),
+        ):
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(shell_jobs, "ROOT", Path(tmp)):
+                job = Path(tmp) / ("b" * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps({"state": "running"}))
+                (job / "result.json").write_text(json.dumps(receipt))
+                result = shell_jobs.status(job.name)
+                self.assertIn(issue, result["diagnostics"]["issues"])
+                self.assertEqual(result["execution_evidence"]["receipt_state"], "INVALID")
+                self.assertEqual(result["execution_evidence"]["execution_state"], "UNKNOWN")
+                self.assertFalse(result["execution_evidence"]["automatic_retry"])
+                self.assertEqual(shell_jobs.local_health_summary()["receipt_state_counts"], {"INVALID": 1})
