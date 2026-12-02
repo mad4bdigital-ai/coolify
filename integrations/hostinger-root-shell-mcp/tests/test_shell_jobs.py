@@ -820,3 +820,28 @@ class DurableJobTests(unittest.TestCase):
             result = shell_jobs.status(job.name)
             self.assertEqual(result["state"], "completed")
             self.assertTrue(result["local_drain"]["local_streams_drained"])
+
+    def test_prune_retains_completed_receipts_with_contradictory_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_JOBS", 1):
+            completed = {"state": "completed", "exit_code": 0}
+            fixtures = (
+                ("a", {"state": "running", "job_id": "wrong"}, completed),
+                ("b", {"state": "running"}, {**completed, "job_id": "wrong"}),
+                ("c", [], completed),
+                ("d", {"state": "running"}, {**completed, "local_worker_exit_verified": False}),
+                ("e", {"state": "running"}, completed),
+            )
+            for name, metadata, receipt in fixtures:
+                job = Path(tmp) / (name * 32)
+                job.mkdir()
+                (job / "status.json").write_text(json.dumps(metadata))
+                (job / "result.json").write_text(json.dumps(receipt))
+            before = {str(p): p.read_bytes() for p in Path(tmp).rglob("*") if p.is_file()}
+            shell_jobs._prune()
+            self.assertFalse((Path(tmp) / ("e" * 32)).exists())
+            for name in "abcd":
+                job = Path(tmp) / (name * 32)
+                for record in ("status.json", "result.json"):
+                    path = job / record
+                    self.assertEqual(path.read_bytes(), before[str(path)])
