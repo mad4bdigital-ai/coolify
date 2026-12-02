@@ -1031,7 +1031,13 @@ async def run_registry_service(transport="streamable-http"):
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
+    from shell_jobs import remote_retention_loop, _resource_setting
+    retention_interval = _resource_setting("SHELL_REMOTE_RETENTION_INTERVAL_SECONDS", 0, 0, 86400)
+    retention_age = _resource_setting("SHELL_REMOTE_RETENTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
+    retention_streams = _resource_setting("SHELL_REMOTE_RETENTION_STREAMS_PER_TICK", 4, 1, 1000)
     coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe))
+    maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams))
+                   if retention_interval else None)
     try:
         if transport == "stdio":
             await server.run_stdio_async()
@@ -1040,8 +1046,10 @@ async def run_registry_service(transport="streamable-http"):
         else:
             raise ValueError("invalid_registry_transport")
     finally:
-        coordinator.cancel()
-        await asyncio.gather(coordinator, return_exceptions=True)
+        running = [coordinator] + ([maintenance] if maintenance is not None else [])
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
 
 
 if __name__ == "__main__":

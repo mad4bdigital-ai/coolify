@@ -1,5 +1,6 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import asyncio
+import logging
 import json
 import codecs
 import base64
@@ -891,6 +892,91 @@ def cleanup_remote_output(job_id, stream="stdout", apply=False, expected_sha256=
     return {**base, "state": "REMOVAL_REPORTED" if apply else "ELIGIBLE",
             "sha256": digest, "bytes": size, "receipt_preserved": True,
             "local_copy_verified": True}
+
+
+def remote_retention_candidates(min_age_seconds):
+    """Local-only candidate discovery; the existing cleanup verifies eligibility."""
+    candidates = []
+    now = time.time()
+    for directory in ROOT.iterdir():
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            result = directory / "result.json"
+            if result.is_symlink() or not result.is_file() or now - result.stat().st_mtime < min_age_seconds:
+                continue
+            metadata = json.loads((directory / "status.json").read_text())
+            if metadata.get("containment_backend") != "systemd":
+                continue
+            data = status(directory.name, include_logs=False)
+            evidence = data["execution_evidence"]
+            streams = (data.get("local_drain") or {}).get("streams")
+            if (data.get("state") != "completed" or data.get("exit_code") != 0
+                    or evidence.get("local_execution_state") != "COMPLETED"
+                    or evidence.get("execution_state") != "COMPLETED"
+                    or evidence.get("remote_receipt_state") != "AVAILABLE"
+                    or evidence.get("remote_command_exit_code") != 0
+                    or not _valid_stream_evidence(streams)):
+                continue
+            for stream, item in streams.items():
+                marker = directory / ("retention-" + stream + ".json")
+                path = directory / (stream + ".log")
+                if (item["bytes"] > 0 and not marker.exists() and not marker.is_symlink()
+                        and not path.is_symlink() and path.is_file()
+                        and path.stat().st_size == item["bytes"]):
+                    candidates.append({"job_id": directory.name, "stream": stream,
+                                       "sha256": item["sha256"], "bytes": item["bytes"],
+                                       "finished_at": result.stat().st_mtime})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return sorted(candidates, key=lambda item: (-item["bytes"], item["finished_at"],
+                                               item["job_id"], item["stream"]))
+
+
+def remote_retention_tick(min_age_seconds, max_streams):
+    """Bounded opt-in maintenance. Persist claims before remote side effects."""
+    if type(min_age_seconds) is not int or min_age_seconds < 1 or type(max_streams) is not int or max_streams < 1:
+        raise ValueError("invalid_remote_retention_settings")
+    reports = []
+    for item in remote_retention_candidates(min_age_seconds):
+        if len(reports) >= max_streams:
+            break
+        directory = _path(item["job_id"])
+        marker = directory / ("retention-" + item["stream"] + ".json")
+        claim = {"contract": "registry.remote-retention-attempt.v1", **item,
+                 "state": "CLAIMED", "automatic_retry": False}
+        temp = _prepare_json_record(directory, claim)
+        try:
+            try:
+                os.link(temp, marker)
+            except FileExistsError:
+                continue
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+        try:
+            result = cleanup_remote_output(item["job_id"], item["stream"], apply=True,
+                                           expected_sha256=item["sha256"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            result = {"state": "UNCONFIRMED", "reason": "cleanup_outcome_unconfirmed"}
+        report = {**claim, "state": result.get("state", "UNCONFIRMED"), "result": result}
+        _write(marker, report)
+        reports.append(report)
+    return reports
+
+
+async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams):
+    """Service-owned, serial, explicitly enabled maintenance; no retry of claims."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await asyncio.to_thread(remote_retention_tick, min_age_seconds, max_streams)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("remote retention deferred exception_type=%s", type(exc).__name__)
 
 
 def _resolve_systemd_backend(argv, key_name):

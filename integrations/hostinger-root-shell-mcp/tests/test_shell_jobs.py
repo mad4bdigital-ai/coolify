@@ -501,6 +501,62 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(local.read_bytes(), data)
                 self.assertNotIn("private command", str(ssh.call_args))
 
+    def test_retention_tick_claims_once_and_bounds_remote_requests(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            candidates = []
+            for rid, size in (("a"*32, 32), ("b"*32, 16)):
+                (root / rid).mkdir()
+                candidates.append({"job_id": rid, "stream": "stdout", "bytes": size,
+                                   "sha256": hashlib.sha256(b"x"*size).hexdigest(), "finished_at": 1})
+            def discover(age):
+                return [item for item in candidates
+                        if not (root / item["job_id"] / "retention-stdout.json").exists()]
+            def cleanup(job_id, stream, **kwargs):
+                marker = root / job_id / "retention-stdout.json"
+                self.assertEqual(json.loads(marker.read_text())["state"], "CLAIMED")
+                self.assertTrue(kwargs["apply"])
+                return {"state": "UNCONFIRMED"}
+            with patch.object(shell_jobs, "remote_retention_candidates", side_effect=discover), \
+                 patch.object(shell_jobs, "cleanup_remote_output", side_effect=cleanup) as clean:
+                self.assertEqual(len(shell_jobs.remote_retention_tick(60, 1)), 1)
+                self.assertEqual(len(shell_jobs.remote_retention_tick(60, 1)), 1)
+                self.assertEqual(shell_jobs.remote_retention_tick(60, 1), [])
+                self.assertEqual(clean.call_count, 2)
+                self.assertEqual(json.loads((root / ("a"*32) / "retention-stdout.json").read_text())["state"],
+                                 "UNCONFIRMED")
+
+    def test_retention_candidates_preserve_unknown_recent_and_claimed_streams(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            def fixture(rid, size, age, state="COMPLETED"):
+                directory = root / rid
+                directory.mkdir()
+                shell_jobs._write(directory / "status.json", {"containment_backend": "systemd"})
+                shell_jobs._write(directory / "result.json", {"state": "completed"})
+                os.utime(directory / "result.json", (time.time()-age, time.time()-age))
+                data = b"x"*size
+                (directory / "stdout.log").write_bytes(data)
+                return {"state": "completed", "exit_code": 0,
+                        "execution_evidence": {"local_execution_state": "COMPLETED",
+                            "execution_state": state, "remote_receipt_state": "AVAILABLE",
+                            "remote_command_exit_code": 0},
+                        "local_drain": {"streams": {
+                            "stdout": {"bytes": size, "sha256": hashlib.sha256(data).hexdigest()},
+                            "stderr": {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()}}}}
+            records = {"a"*32: fixture("a"*32, 20, 120), "b"*32: fixture("b"*32, 40, 120),
+                       "c"*32: fixture("c"*32, 80, 0),
+                       "d"*32: fixture("d"*32, 90, 120, "UNKNOWN"),
+                       "e"*32: fixture("e"*32, 100, 120)}
+            shell_jobs._write(root / ("e"*32) / "retention-stdout.json", {"state": "CLAIMED"})
+            with patch.object(shell_jobs, "status", side_effect=lambda rid, **kw: records[rid]), \
+                 patch.object(shell_jobs, "cleanup_remote_output") as cleanup:
+                candidates = shell_jobs.remote_retention_candidates(60)
+                self.assertEqual([item["job_id"] for item in candidates], ["b"*32, "a"*32])
+                cleanup.assert_not_called()
+
     def test_remote_cancel_uses_identity_marker(self):
         argv = ["ssh", "root@example.invalid", "bash -lc true"]
         command = shell_jobs._remote_cancel(argv, "a" * 32)[-1]
