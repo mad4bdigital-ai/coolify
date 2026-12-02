@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Isolated container replacement; no enrolled credentials, network or live data.
+set -euo pipefail
+image="${1:-registry-ci-smoke}"
+work=$(mktemp -d)
+name="registry-replacement-fixture-$(basename "$work" | tr -cd 'a-zA-Z0-9')"
+cleanup() {
+  docker rm -f "$name" >/dev/null 2>&1 || :
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+cat > "$work/fixture.py" <<'PY'
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+from unittest.mock import patch
+import shell_jobs as j
+
+root = Path("/fixture/jobs")
+job_id = "a"*32
+job = root / job_id
+ident = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64,
+         "legacy_receipt_store": "private_home"}
+if sys.argv[1] == "start":
+    job.mkdir(parents=True)
+    j._write(job / "status.json", {"job_id": job_id, "state": "queued", **ident})
+    j._write(job / "input.json", {**ident, "timeout": 120,
+             "argv": [sys.executable, "-c", "from pathlib import Path; import time; Path('/fixture/starts').open('a').write('1'); time.sleep(90)"]})
+    child = subprocess.Popen([sys.executable, "/app/shell_jobs.py", job_id],
+                             start_new_session=True)
+    (job / "worker.pid").write_text(str(child.pid))
+    deadline = time.monotonic() + 10
+    while not Path("/fixture/starts").exists():
+        assert child.poll() is None and time.monotonic() < deadline
+        time.sleep(.05)
+    Path("/fixture/ready").write_text("ready")
+    child.wait()
+elif sys.argv[1] == "recover":
+    before = (job / "input.json").read_bytes()
+    with patch.object(j.subprocess, "run") as remote:
+        report = j.recover_active_jobs()
+        remote.assert_not_called()
+    assert report["uncertain"] == 1, report
+    assert not (job / "result.json").exists()
+    assert j.status(job_id, include_logs=False)["execution_evidence"]["execution_state"] == "UNKNOWN"
+    # Inject a separate, exact receipt fixture, not an actual remote SSH exit.
+    # Verify the replacement can consume evidence without dispatching a command.
+    payload = json.loads(before)
+    payload["argv"] = ["ssh", "root@example.invalid", "never replay"]
+    j._write(job / "input.json", payload)
+    raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job_id + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+    with patch.object(j.subprocess, "run",
+                      return_value=subprocess.CompletedProcess([], 0, raw, b"")) as read:
+        assert j.recover_remote_receipt(job_id)["state"] == "REMOTE_EXIT_RECORDED"
+        assert read.call_count == 1
+        assert "never replay" not in str(read.call_args)
+    evidence = j.status(job_id, include_logs=False)["execution_evidence"]
+    assert evidence["execution_state"] == "COMPLETED", evidence
+    assert evidence["application_effect_state"] == "UNKNOWN"
+    assert evidence["local_streams_drained"] is False
+    assert not (job / "result.json").exists()
+    assert Path("/fixture/starts").read_text() == "1"
+    print("container_replacement: orphan_preserved=true receipt_fixture_reconciled=true execution_count=1 remote_calls=0")
+PY
+docker run -d --name "$name" --network none -v "$work:/fixture" \
+  -e SHELL_JOB_DIRECTORY=/fixture/jobs -e PYTHONPATH=/app \
+  --entrypoint python "$image" /fixture/fixture.py start >/dev/null
+for i in $(seq 1 100); do
+  [ ! -f "$work/ready" ] || break
+  sleep .1
+done
+test -f "$work/ready"
+docker kill "$name" >/dev/null
+docker rm "$name" >/dev/null
+docker run --rm --network none -v "$work:/fixture" \
+  -e SHELL_JOB_DIRECTORY=/fixture/jobs -e PYTHONPATH=/app \
+  --entrypoint python "$image" /fixture/fixture.py recover

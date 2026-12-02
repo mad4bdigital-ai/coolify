@@ -68,3 +68,6 @@ jobs:
           docker run --rm --network none \
             -v "$PWD/tests/mcp_image_smoke.py:/tmp/mcp_image_smoke.py:ro" \
             --entrypoint python registry-ci-smoke /tmp/mcp_image_smoke.py
+
+      - name: Verify isolated container replacement evidence continuity
+        run: bash tests/container_replacement_smoke.sh registry-ci-smoke

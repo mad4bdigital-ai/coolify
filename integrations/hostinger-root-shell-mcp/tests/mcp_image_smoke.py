@@ -417,8 +417,8 @@ async def autonomous_workflow_smoke():
                 print("adaptive_autorun_mcp: explicit_opt_in=true autonomous_dispatch=true attention_stop=true remote_calls=0")
 
 
-async def active_job_service_restart():
-    """Restart the MCP process, not the container; preserve the durable worker."""
+async def active_job_service_restart(grace=0):
+    """Distinguish a surviving worker from successful graceful drainage."""
     import socket
     import subprocess
     import sys
@@ -430,7 +430,8 @@ async def active_job_service_restart():
         env = {**os.environ, "SHELL_SSH_HOST": "example.invalid",
                "SHELL_JOB_DIRECTORY": str(root / "jobs"),
                "INFRA_REGISTRY_FILE": "/app/infrastructure-registry.json",
-               "SHELL_REMOTE_RETENTION_INTERVAL_SECONDS": "0"}
+               "SHELL_REMOTE_RETENTION_INTERVAL_SECONDS": "0",
+               "SHELL_SHUTDOWN_WORKER_GRACE_SECONDS": str(grace)}
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -476,7 +477,7 @@ asyncio.run(server.run_registry_service())
             if process.poll() is None:
                 process.terminate()
                 try:
-                    await asyncio.to_thread(process.wait, timeout=5)
+                    await asyncio.to_thread(process.wait, timeout=grace + 5)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     await asyncio.to_thread(process.wait)
@@ -502,7 +503,8 @@ asyncio.run(server.run_registry_service())
                     assert status["state"] == "running", status
             await stop(first)
             await launch()
-            assert recovery.read_text() == "1", recovery.read_text()
+            expected = "0" if grace else "1"
+            assert recovery.read_text() == expected, recovery.read_text()
             async with streamablehttp_client(url) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
@@ -519,7 +521,7 @@ asyncio.run(server.run_registry_service())
                     assert marker.read_text() == "started\n", marker.read_text()
                     assert status["local_drain"]["local_streams_drained"] is True
                     assert len(list((root / "jobs").glob("[0-9a-f]" * 32))) == 1
-            print("active_job_service_restart: preserved_active=1 original_job_id=true execution_count=1 complete_drain=true remote_calls=0")
+            print(f"active_job_service_restart: grace={grace} preserved_active={expected} original_job_id=true execution_count=1 complete_drain=true remote_calls=0")
         finally:
             for process in reversed(processes):
                 await stop(process)
@@ -530,7 +532,8 @@ async def main():
     await autonomous_workflow_smoke()
     await root_shell_lifecycle()
     await streamable_http_header_deadline()
-    await active_job_service_restart()
+    await active_job_service_restart(0)
+    await active_job_service_restart(5)
 
 
 if __name__ == "__main__":

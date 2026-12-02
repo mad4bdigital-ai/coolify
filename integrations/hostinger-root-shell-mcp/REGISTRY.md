@@ -728,3 +728,7 @@ The Registry service now schedules exact-copy local compaction every 300 seconds
 ### Bounded shutdown drainage during container replacement
 
 The HTTP ASGI lifespan shutdown hook stops service-owned workflow, receipt recovery and retention scheduling, then waits up to `SHELL_SHUTDOWN_WORKER_GRACE_SECONDS` (default 5, 0 observes without waiting) for the current service's existing owned workers to exit. It records aggregate remaining counts without commands or job IDs. It never cancels remote work, replays a command or asserts remote settlement. Cancelled thread work may still finish and an orchestrator can force-kill the container before the grace expires. Set the external Coolify/Docker stop grace to accommodate HTTP shutdown and worker drainage; the code does not change global Compose deployment order. This is best-effort task continuity, not rolling deployment or zero downtime. Existing Redis/OAuth configuration is unchanged.
+
+### Replacement acceptance coverage
+
+The installed SDK smoke independently tests zero-grace process restart and graceful five-second shutdown, requiring the same job ID and a single execution in both modes. The separate Docker replacement fixture uses a fresh isolated shared directory and no network or enrolled credentials. It force-stops a container with a running local worker, confirms the next container preserves the orphan without cancellation/replay, then reconciles an injected exact remote receipt fixture. This does not attest actual remote SSH survival or OAuth continuity; those require independent live evidence.
