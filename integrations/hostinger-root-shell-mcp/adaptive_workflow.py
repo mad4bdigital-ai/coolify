@@ -297,7 +297,7 @@ def discover_dependencies(tasks, max_parallel, readback_retries, catalog):
     Never guess a database or filesystem alias, a SQL artifact relationship,
     or an ordering between competing writers. Explicit dependencies remain.
     """
-    from native_operations import effect_footprint
+    from native_operations import effect_footprint, readback_effect_key
     _validate(tasks, max_parallel, readback_retries, catalog)
     producers = {}
     for task in tasks:
@@ -312,10 +312,8 @@ def discover_dependencies(tasks, max_parallel, readback_retries, catalog):
         if task["kind"] == "readback":
             args = task["args"]
             op = args["operation"]
-            # Readback identity follows the registered parameter contracts.
-            parameter = {"file_sha256": "filename", "template_meta_sha256": "post_id"}.get(op)
-            if parameter and parameter in args:
-                key = (op, args["target_id"], args["scope_id"], args[parameter])
+            key = readback_effect_key(args)
+            if key is not None:
                 matches = producers.get(key, [])
                 if len(matches) > 1:
                     raise ValueError("ambiguous_readback_producer:" + task["id"])

@@ -660,3 +660,7 @@ get_adaptive_workflow_telemetry answers: how many plans and tasks are pending/ru
 ### Local workflow retention
 
 `maintain_adaptive_workflow_retention(min_age_seconds=86400, apply=False)` previews or explicitly reclaims successful dispatch fence files on the private volume. Both the node and attempt must be successful. The coordinator lock and nonblocking per-fence lock protect active dispatch. Invalid checkpoints, unsettled attempts and foreign files are retained. It does not delete any plan, batch manifest, receipt, or remote output, and never dispatches work. The age is configurable. Legacy scoped-readback jobs without validated complete stream evidence retain their live logs rather than losing the bytes needed for digest acceptance. This may retain more than the configured history target until a separate evidence migration is available.
+
+### Native application adapter boundary
+
+The native operation dispatcher owns registered operation lookup, common scope and argument admission, and routing to adapter execution and receipt verification. Database row, SQL artifact and WordPress template mutation/acceptance implementations live in `application_operations.py`. The coordinator derives exact readback dependency keys from trusted adapter declarations rather than WordPress-specific operation names. Existing operation names, receipt contracts, scope enforcement and no-replay semantics are unchanged. No runtime registration or client-selected callable is introduced.

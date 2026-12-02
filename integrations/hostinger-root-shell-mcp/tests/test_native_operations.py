@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from chunk_transport import put_chunk
 import native_operations as native
+import application_operations as application
 
 DATA = b"fixture"
 DIGEST = hashlib.sha256(DATA).hexdigest()
@@ -96,7 +97,7 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_row_cas_uses_independent_readback_and_binds_intent(self):
         request = self.row_request()
-        with patch.object(native, "reconcile_row", new=AsyncMock(side_effect=[
+        with patch.object(application, "reconcile_row", new=AsyncMock(side_effect=[
                 self.row_result(request, "update"), self.row_result(request, "inspect")])) as transport:
             receipt = await native.execute(request)
         self.assertTrue(native.verified_receipt(request, receipt))
@@ -109,7 +110,7 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
         request = self.row_request()
         for responses in ([{"state": "OUTCOME_UNKNOWN"}], [
                 self.row_result(request, "update"), self.row_result(request, "inspect", "0" * 64)]):
-            with patch.object(native, "reconcile_row", new=AsyncMock(side_effect=responses)) as transport:
+            with patch.object(application, "reconcile_row", new=AsyncMock(side_effect=responses)) as transport:
                 receipt = await native.execute(request)
             self.assertFalse(native.verified_receipt(request, receipt))
             self.assertEqual(transport.await_count, len(responses))
@@ -121,15 +122,15 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
                                   {"table": "wp_posts", "key": {"ID": "8"}, "row_digest": DIGEST}]}
         result = {"contract": "mad4b.registry-sql-artifact.v1", "state": "EXECUTED_REQUIRES_READBACK",
                   "scope": request["scope_id"], "operation": request["operation"], "sha256": DIGEST}
-        with patch.object(native, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
-                native, "reconcile_row", new=AsyncMock(side_effect=[
+        with patch.object(application, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
+                application, "reconcile_row", new=AsyncMock(side_effect=[
                     self.row_result(request, "inspect"), self.row_result(request, "inspect", "0" * 64)])):
             receipt = await native.execute(request)
         self.assertEqual(run.await_count, 1)
         self.assertEqual(receipt["verified_predicates"], 1)
         self.assertFalse(native.verified_receipt(request, receipt))
-        with patch.object(native, "execute_sql_artifact", new=AsyncMock(return_value=result)), patch.object(
-                native, "reconcile_row", new=AsyncMock(return_value=self.row_result(request, "inspect"))):
+        with patch.object(application, "execute_sql_artifact", new=AsyncMock(return_value=result)), patch.object(
+                application, "reconcile_row", new=AsyncMock(return_value=self.row_result(request, "inspect"))):
             self.assertTrue(native.verified_receipt(request, await native.execute(request)))
         with self.assertRaisesRegex(ValueError, "sql_requires_independent_acceptance"):
             native.validate({**request, "acceptance": []})
@@ -156,7 +157,7 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
 
     def predicate(self, op, params, value):
         return {"kind": "registered_readback", "operation": op, "parameters": params,
-                "expected_sha256": native._digest(value)}
+                "expected_sha256": application._digest(value)}
 
     async def test_mixed_registered_acceptance_uses_existing_scoped_readers(self):
         page = {"kind": "queries", "inventory_total": 1, "items": [{"id": 7}], "next_cursor": None}
@@ -166,9 +167,9 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
             self.predicate("query_inventory", {"post_id": 0}, page)])
         result = {"contract": "mad4b.registry-sql-artifact.v1", "state": "EXECUTED_REQUIRES_READBACK",
                   "scope": request["scope_id"], "operation": request["operation"], "sha256": DIGEST}
-        with patch.object(native, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
-                native, "remote_exec", new=AsyncMock(return_value=self.registered_result("file_sha256", DIGEST, "simple"))) as file_read, patch.object(
-                native, "remote_wpcli", new=AsyncMock(side_effect=[
+        with patch.object(application, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
+                application, "remote_exec", new=AsyncMock(return_value=self.registered_result("file_sha256", DIGEST, "simple"))) as file_read, patch.object(
+                application, "remote_wpcli", new=AsyncMock(side_effect=[
                     self.registered_result("core_version", "6.9"), self.registered_result("query_inventory", page)])) as wp:
             receipt = await native.execute(request)
         self.assertTrue(native.verified_receipt(request, receipt))
@@ -183,8 +184,8 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
         for result in (self.registered_result("site_root", "x" * 4096, "simple"),
                        {**self.registered_result("site_root", "x", "simple"), "mutation_performed": True},
                        {**self.registered_result("site_root", "x", "simple"), "target": "other"}):
-            with patch.object(native, "remote_exec", new=AsyncMock(return_value=result)):
-                self.assertFalse(await native._readback(request, predicate))
+            with patch.object(application, "remote_exec", new=AsyncMock(return_value=result)):
+                self.assertFalse(await application._readback(request, predicate))
         for bad in (self.predicate("database_backup", {}, "ok"),
                     self.predicate("file_sha256", {"filename": "../fixture.zip"}, DIGEST),
                     self.predicate("core_version", {"post_id": 1}, "6.9")):
@@ -198,8 +199,8 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
         result = {"contract": "mad4b.registry-remote-database-write.v1", "state": "APPLIED_VERIFIED",
                   "scope": request["scope_id"], "post_id": 7, "sha256": DIGEST, "readback_verified": True}
         for observed, accepted in ((DIGEST, True), ("0" * 64, False)):
-            with patch.object(native, "remote_database_write", new=AsyncMock(return_value=result)) as write, patch.object(
-                    native, "remote_wpcli", new=AsyncMock(return_value=self.registered_result("template_meta_sha256", observed))) as read:
+            with patch.object(application, "remote_database_write", new=AsyncMock(return_value=result)) as write, patch.object(
+                    application, "remote_wpcli", new=AsyncMock(return_value=self.registered_result("template_meta_sha256", observed))) as read:
                 receipt = await native.execute(request)
             self.assertEqual(native.verified_receipt(request, receipt), accepted)
             write.assert_awaited_once()
@@ -209,3 +210,16 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
         available = native.acceptance_catalog()["registered_readback"]["operations"]
         self.assertIn("elementor_inventory", {spec["operation"] for spec in available})
         self.assertNotIn("database_backup", {spec["operation"] for spec in available})
+
+    async def test_application_adapter_registry_keeps_exact_receipt_contracts(self):
+        self.assertEqual(native.NATIVE_CONTRACT, application.NATIVE_CONTRACT)
+        self.assertEqual(native.readback_effect_key({"operation": "template_meta_sha256",
+            "target_id": "fixture", "scope_id": "fixture:site", "post_id": 7}),
+            ("template_meta_sha256", "fixture", "fixture:site", 7))
+        self.assertIsNone(native.readback_effect_key({"operation": "unregistered",
+            "target_id": "fixture", "scope_id": "fixture:site", "post_id": 7}))
+        with patch.dict(native._ADAPTERS, {"fixture_adapter": {
+                "readback_identity": ("fixture_readback", "identifier")}}):
+            self.assertEqual(native.readback_effect_key({"operation": "fixture_readback",
+                "target_id": "fixture", "scope_id": "fixture:site", "identifier": "item"}),
+                ("fixture_readback", "fixture", "fixture:site", "item"))
