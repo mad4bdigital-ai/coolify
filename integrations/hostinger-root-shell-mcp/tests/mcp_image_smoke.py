@@ -47,6 +47,12 @@ async def smoke():
                 discovery = response(await session.call_tool("get_coolify_provider_capabilities", {}))
                 assert discovery["state"] == "UNAVAILABLE" and discovery["capabilities"] == []
                 assert "registered_readback" in adapters["acceptance"]
+                semantic = response(await session.call_tool("discover_cross_site_semantic_identities", {
+                    "source_target_id": "source", "source_scope_id": "source:site", "source_table": "src_items",
+                    "target_id": "fixture", "scope_id": "fixture:site", "target_table": "dst_items",
+                    "identity_fields": {}}))
+                assert semantic["error"] == "invalid_semantic_identity_fields"
+                assert semantic["remote_mutation_performed"] is False
                 cross = response(await session.call_tool("discover_cross_site_row_reconciliation", {
                     "source_target_id": "source", "source_scope_id": "source:site", "source_table": "src_items",
                     "target_id": "fixture", "scope_id": "fixture:site", "target_table": "dst_items",

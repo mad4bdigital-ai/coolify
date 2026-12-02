@@ -211,3 +211,115 @@ async def discover_cross_site_row_gaps(source_target_id, source_scope_id, source
     if report["state"] == "ALREADY_MATCHED" and next_key is not None:
         report["state"] = "PAGE_MATCHED"
     return report
+
+
+async def discover_semantic_row_identities(source_target_id, source_scope_id, source_table,
+                                           target_id, scope_id, target_table,
+                                           identity_fields, page_size=100, page_budget=25):
+    """Match complete observed inventories by explicit composite semantic keys.
+
+    No assumption of shared local primary keys, uniqueness, schema equivalence,
+    or snapshot isolation across pages. Return mappings, never mutation tasks.
+    """
+    import re
+    from collections import defaultdict
+    from remote_transport import read_row_page
+
+    def identifier(value):
+        return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value)
+
+    if (not identifier(source_table) or not identifier(target_table)
+            or not isinstance(identity_fields, dict) or not identity_fields
+            or not all(identifier(k) and identifier(v) for k, v in identity_fields.items())
+            or len({k.lower() for k in identity_fields}) != len(identity_fields)
+            or len({v.lower() for v in identity_fields.values()}) != len(identity_fields)):
+        raise ValueError("invalid_semantic_identity_fields")
+    if (type(page_size) is not int or not 1 <= page_size <= 100
+            or type(page_budget) is not int or page_budget < 1):
+        raise ValueError("invalid_semantic_inventory_budget")
+    if (source_target_id, source_scope_id, source_table.lower()) == (target_id, scope_id, target_table.lower()):
+        raise ValueError("identical_cross_site_scope")
+
+    fields = sorted(identity_fields.items())
+
+    async def inventory(target, scope, table, columns):
+        index, missing, seen, after, key_fields = defaultdict(list), [], set(), {}, None
+        for page_number in range(1, page_budget + 1):
+            try:
+                page = await read_row_page(target, scope, table, after, page_size, True)
+            except Exception:
+                return None, "inventory_read_unconfirmed", page_number
+            if (not isinstance(page, dict) or page.get("state") != "VERIFIED"
+                    or page.get("table") != table or not isinstance(page.get("rows"), list)
+                    or "next_key" not in page or len(page["rows"]) > page_size):
+                return None, "inventory_read_unconfirmed", page_number
+            for row in page["rows"]:
+                if (not isinstance(row, dict) or set(row) != {"key", "values", "digest"}
+                        or not isinstance(row["key"], dict) or not row["key"]
+                        or not all(identifier(k) and isinstance(v, str) for k, v in row["key"].items())
+                        or not isinstance(row["values"], dict)
+                        or not all(identifier(k) and (v is None or isinstance(v, str)) for k, v in row["values"].items())
+                        or len({k.lower() for k in (*row["key"], *row["values"])}) != len(row["key"]) + len(row["values"])
+                        or not isinstance(row["digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", row["digest"])):
+                    return None, "invalid_inventory_row", page_number
+                key = row["key"]
+                if key_fields is None:
+                    key_fields = set(key)
+                token = tuple(sorted(key.items()))
+                if set(key) != key_fields or token in seen:
+                    return None, "inventory_key_conflict", page_number
+                seen.add(token)
+                values = {**row["values"], **key}
+                identity = tuple(values.get(column) for column in columns)
+                if any(value is None or not value.strip() for value in identity):
+                    missing.append(key)
+                else:
+                    index[identity].append({"key": key, "digest": row["digest"]})
+            next_key = page["next_key"]
+            if next_key is None:
+                return (index, missing), None, page_number
+            if not page["rows"] or next_key != page["rows"][-1]["key"] or next_key == after:
+                return None, "invalid_inventory_cursor", page_number
+            after = next_key
+        return None, "inventory_budget_exhausted", page_budget
+
+    report = {"contract": "registry.semantic-row-identity-preview.v1",
+              "remote_mutation_performed": False, "workflow_saved": False,
+              "snapshot_isolation_verified": False}
+    source, reason, pages = await inventory(source_target_id, source_scope_id, source_table,
+                                             [pair[0] for pair in fields])
+    report["source_pages"] = pages
+    if reason:
+        return {**report, "state": "UNRESOLVED", "side": "source", "reason": reason,
+                "inventory_complete": False, "matches": []}
+    destination, reason, pages = await inventory(target_id, scope_id, target_table,
+                                                  [pair[1] for pair in fields])
+    report["target_pages"] = pages
+    if reason:
+        return {**report, "state": "UNRESOLVED", "side": "target", "reason": reason,
+                "inventory_complete": False, "matches": []}
+
+    source_index, source_missing = source
+    target_index, target_missing = destination
+    matches, gaps = [], []
+    for identity, rows in source_index.items():
+        candidates = target_index.get(identity, [])
+        if len(rows) != 1 or len(candidates) > 1:
+            gaps.append({"state": "AMBIGUOUS", "source_keys": [r["key"] for r in rows],
+                         "target_keys": [r["key"] for r in candidates]})
+        elif not candidates:
+            gaps.append({"state": "UNMATCHED", "source_keys": [rows[0]["key"]]})
+        else:
+            matches.append({"source_key": rows[0]["key"], "target_key": candidates[0]["key"],
+                            "source_digest": rows[0]["digest"], "target_digest": candidates[0]["digest"]})
+    gaps.extend({"state": "MISSING_IDENTITY", "source_keys": [key]} for key in source_missing)
+    # An unclassified destination row may conceal a competing identity.
+    # Do not advertise an authoritative mapping if the destination is incomplete.
+    gaps.extend({"state": "MISSING_TARGET_IDENTITY", "target_keys": [key]} for key in target_missing)
+    for identity, rows in target_index.items():
+        if identity not in source_index and len(rows) > 1:
+            gaps.append({"state": "TARGET_AMBIGUOUS", "target_keys": [r["key"] for r in rows]})
+    return {**report, "state": "UNRESOLVED" if gaps else "OBSERVED_MATCHES",
+            "inventory_complete": True, "matches": matches, "gaps": gaps,
+            "matched_count": len(matches), "gap_count": len(gaps),
+            "target_only_count": sum(len(rows) for identity, rows in target_index.items() if identity not in source_index)}

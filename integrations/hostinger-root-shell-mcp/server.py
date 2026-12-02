@@ -187,6 +187,28 @@ async def discover_cross_site_row_reconciliation(source_target_id: str, source_s
 
 
 @server.tool()
+async def discover_cross_site_semantic_identities(source_target_id: str, source_scope_id: str,
+                                                   source_table: str, target_id: str, scope_id: str,
+                                                   target_table: str, identity_fields: dict[str, str],
+                                                   page_size: int = 100, page_budget: int = 25) -> dict:
+    """Preview source-to-destination local key mappings from semantic columns.
+
+    identity_fields maps source column names to destination column names.
+    Scan both admitted inventories; never infer a match from partial pages or
+    ambiguous keys. Budget is per inventory. No writes or workflow persistence.
+    """
+    from batch_reconciliation import discover_semantic_row_identities
+    try:
+        return await discover_semantic_row_identities(
+            source_target_id, source_scope_id, source_table, target_id, scope_id,
+            target_table, identity_fields, page_size, page_budget)
+    except ValueError as exc:
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-zA-Z0-9_:.\\-]{1,160}", code) else "semantic_identity_validation_failed",
+                "remote_mutation_performed": False, "workflow_saved": False}
+
+
+@server.tool()
 async def remote_wordpress_operation(target_id: str, scope_id: str,
                                      operation: str) -> dict:
     """Execute native maintenance operations via the site's enrolled SSH identity."""

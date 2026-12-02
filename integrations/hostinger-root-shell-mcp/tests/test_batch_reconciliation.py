@@ -183,5 +183,71 @@ class CrossSiteGapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["candidate_task_count"], 0)
 
 
+class SemanticIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def preview(self, pages, **overrides):
+        from batch_reconciliation import discover_semantic_row_identities
+        from unittest.mock import AsyncMock
+        args = dict(source_target_id="source", source_scope_id="source:site", source_table="src_items",
+                    target_id="fixture", scope_id="fixture:site", target_table="dst_items",
+                    identity_fields={"slug": "name", "lang": "language"}, page_size=2)
+        with patch("remote_transport.read_row_page", new=AsyncMock(side_effect=pages)) as read:
+            result = await discover_semantic_row_identities(**{**args, **overrides})
+        return result, read
+
+    def row(self, key, slug, lang, target=False):
+        return {"key": {"ID": key}, "digest": "a" * 64,
+                "values": {"name" if target else "slug": slug, "language" if target else "lang": lang}}
+
+    def page(self, rows, target=False, more=False):
+        return {"state": "VERIFIED", "table": "dst_items" if target else "src_items",
+                "rows": rows, "next_key": rows[-1]["key"] if more else None}
+
+    async def test_maps_different_local_keys_and_languages_across_pages(self):
+        result, read = await self.preview([
+            self.page([self.row("1", "cairo", "en"), self.row("2", "cairo", "ar")]),
+            self.page([self.row("90", "cairo", "ar", True)], True, True),
+            self.page([self.row("91", "cairo", "en", True)], True)])
+        self.assertEqual(result["state"], "OBSERVED_MATCHES")
+        self.assertEqual([(m["source_key"], m["target_key"]) for m in result["matches"]],
+                         [({"ID": "1"}, {"ID": "91"}), ({"ID": "2"}, {"ID": "90"})])
+        self.assertEqual(read.await_args_list[-1].args[3], {"ID": "90"})
+        self.assertNotIn("cairo", str(result))
+        self.assertFalse(result["snapshot_isolation_verified"])
+
+    async def test_duplicate_identity_on_later_page_is_ambiguous(self):
+        result, _ = await self.preview([
+            self.page([self.row("1", "cairo", "en")]),
+            self.page([self.row("90", "cairo", "en", True)], True, True),
+            self.page([self.row("91", "cairo", "en", True)], True)])
+        self.assertEqual(result["state"], "UNRESOLVED")
+        self.assertEqual(result["matches"], [])
+        self.assertEqual(result["gaps"][0]["state"], "AMBIGUOUS")
+
+    async def test_budget_exhaustion_does_not_claim_identity(self):
+        result, read = await self.preview([
+            self.page([self.row("1", "cairo", "en")]),
+            self.page([self.row("90", "cairo", "en", True)], True, True)], page_budget=1)
+        self.assertEqual(result["reason"], "inventory_budget_exhausted")
+        self.assertEqual(result["side"], "target")
+        self.assertFalse(result["inventory_complete"])
+        self.assertEqual(result["matches"], [])
+        self.assertEqual(read.await_count, 2)
+
+    async def test_missing_identity_and_unmatched_are_not_inserts(self):
+        result, _ = await self.preview([
+            self.page([self.row("1", "cairo", "en"), self.row("2", "", "ar")]),
+            self.page([self.row("90", "aswan", "en", True)], True)])
+        self.assertEqual([g["state"] for g in result["gaps"]], ["UNMATCHED", "MISSING_IDENTITY"])
+        self.assertFalse(result["workflow_saved"])
+        self.assertFalse(result["remote_mutation_performed"])
+
+    async def test_repeated_primary_key_invalidates_inventory(self):
+        result, _ = await self.preview([
+            self.page([self.row("1", "cairo", "en")], more=True),
+            self.page([self.row("1", "aswan", "en")])])
+        self.assertEqual(result["reason"], "inventory_key_conflict")
+        self.assertEqual(result["matches"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
