@@ -32,12 +32,16 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         cancel.assert_called_once_with("a" * 32, offset=0, limit=100)
 
     async def test_errors_are_consistent_and_do_not_expose_paths(self):
-        for failure, error in [(FileNotFoundError("private path"), "batch_not_found_or_invalid"),
-                               (ValueError("private path"), "batch_not_found_or_invalid"),
+        for failure, error in [(shell_jobs.BatchError("invalid_batch_id"), "invalid_batch_id"),
+                               (shell_jobs.BatchError("batch_not_found"), "batch_not_found"),
+                               (shell_jobs.BatchError("batch_manifest_missing"), "batch_manifest_missing"),
+                               (shell_jobs.BatchError("invalid_batch_manifest"), "invalid_batch_manifest"),
+                               (ValueError("private path"), "job_storage_unavailable"),
                                (OSError("private path"), "job_storage_unavailable")]:
             with patch.object(shell_jobs, "batch_status", side_effect=failure), patch.object(shell_jobs, "cancel_batch", side_effect=failure):
-                self.assertEqual(handler("get_job_batch")("bad"), {"error": error})
-                self.assertEqual(await handler("cancel_job_batch")("bad"), {"error": error})
+                expected = {"error": error, "batch_id": "bad", "automatic_retry": False}
+                self.assertEqual(handler("get_job_batch")("bad"), expected)
+                self.assertEqual(await handler("cancel_job_batch")("bad"), expected)
 
     async def test_scoped_submission_rejects_unknown_operation_independently(self):
         from unittest.mock import AsyncMock
@@ -339,9 +343,10 @@ class RootShellBatchMCPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_request_and_conflicting_replay_do_not_dispatch(self):
         call = self.root_handler("start_shell_batch")
-        with patch.object(shell_jobs, "replay_batch", side_effect=ValueError("batch_id_conflict")), patch.object(
+        with patch.object(shell_jobs, "replay_batch", side_effect=shell_jobs.BatchError("batch_id_conflict")), patch.object(
                 shell_jobs, "start_batch") as start:
-            self.assertEqual(await call("a"*32, [{"command": "true"}]), {"error": "batch_id_conflict"})
+            self.assertEqual(await call("a"*32, [{"command": "true"}]),
+                             {"error": "batch_id_conflict", "batch_id": "a"*32, "automatic_retry": False})
             self.assertEqual(await call("a"*32, [], page_size=0), {"error": "invalid_batch_page"})
             self.assertEqual(await call("a"*32, [{"command": "true"}], default_timeout_seconds=0),
                              {"error": "invalid_readback_timeout"})
