@@ -518,3 +518,31 @@ class DurableJobTests(unittest.TestCase):
             job.mkdir()
             (job / "status.json").write_text(json.dumps({"state": "running"}))
             self.assertIn("WORKER_MARKER_MISSING", shell_jobs.status(job.name)["diagnostics"]["issues"])
+
+    def test_unreadable_final_receipt_preserves_diagnostic_state(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            for content in ("{", "[]"):
+                with self.subTest(content=content):
+                    (job / "result.json").write_text(content)
+                    result = shell_jobs.status(job.name)
+                    self.assertEqual(result["state"], "recovery_required")
+                    self.assertIn("FINAL_RECEIPT_UNREADABLE", result["diagnostics"]["issues"])
+                    self.assertFalse(result["outcome"]["automatic_retry"])
+                    self.assertEqual((job / "result.json").read_text(), content)
+
+    def test_worker_marker_never_signals_pid(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}))
+            with patch.object(shell_jobs.os, "kill") as signal:
+                for marker in ("invalid", "0", "-1"):
+                    with self.subTest(marker=marker):
+                        (job / "worker.pid").write_text(marker)
+                        self.assertIn("WORKER_MARKER_UNREADABLE", shell_jobs.status(job.name)["diagnostics"]["issues"])
+                (job / "worker.pid").write_text(str(os.getpid()))
+                self.assertIn("WORKER_IDENTITY_UNVERIFIED", shell_jobs.status(job.name)["diagnostics"]["issues"])
+                signal.assert_not_called()
