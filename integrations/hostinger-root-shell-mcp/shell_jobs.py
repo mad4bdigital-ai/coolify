@@ -263,11 +263,11 @@ def classify_job_outcome(data):
     code = data.get("exit_code")
     if state in ("queued", "running"):
         category = "IN_PROGRESS"
-    elif state == "completed" and code == 0:
+    elif state == "completed" and type(code) is int and code == 0:
         category = "PROCESS_EXIT_SUCCESS"
-    elif state == "failed" and code == 255:
+    elif state == "failed" and type(code) is int and code == 255:
         category = "SSH_EXIT_UNCERTAIN"
-    elif state == "failed" and isinstance(code, int) and not isinstance(code, bool) and 0 < code < 255:
+    elif state == "failed" and type(code) is int and 0 < code < 255:
         category = "PROCESS_EXIT_FAILURE"
     elif state == "timed_out":
         category = "EXECUTION_TIMEOUT"
