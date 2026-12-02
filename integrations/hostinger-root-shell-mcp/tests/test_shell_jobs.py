@@ -882,6 +882,8 @@ class DurableJobTests(unittest.TestCase):
                 self._assert_dual_stream_budget(limit, response_limit)
 
     def _assert_dual_stream_budget(self, limit, response_limit):
+        import tracemalloc
+
         block = 8192
         repetitions = (16 * limit + block - 1) // block
         script = (
@@ -904,7 +906,17 @@ class DurableJobTests(unittest.TestCase):
                 "argv": [sys.executable, "-c", script],
                 "timeout": 5,
             }))
-            shell_jobs.run_worker(job.name)
+            # Measure Python allocations in the local worker, not child RSS
+            # or total container memory. The bound scales with retained bytes.
+            tracemalloc.start()
+            try:
+                shell_jobs.run_worker(job.name)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            produced_bytes = 2 * repetitions * block
+            self.assertLess(peak, produced_bytes,
+                            "worker Python allocation peak exceeded fixture output")
             result = shell_jobs.status(job.name)
             self.assertEqual(result["state"], "completed")
             self.assertTrue(result["local_drain"]["local_streams_drained"])
