@@ -167,3 +167,57 @@ class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
             tool.inputSchema["required"].append("extra")
             self.assertFalse(native.verified_receipt(request, await native.execute(request)))
             self.assertEqual(session.call_tool.await_count, 1)
+
+
+class ManagedResourceObservationTests(unittest.IsolatedAsyncioTestCase):
+    def session(self, data):
+        tool = SimpleNamespace(name="get_server_resources", inputSchema={"type": "object",
+            "properties": {"uuid": {"type": "string"}}, "required": ["uuid"]})
+        return SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(
+            tools=[tool], nextCursor=None)), call_tool=AsyncMock(return_value=SimpleNamespace(
+                isError=False, structuredContent=data, content=[])))
+
+    async def observe(self, session, identity="server"):
+        async def use(action):
+            return await action(session)
+        with patch.object(cp, "with_session", side_effect=use), patch.object(cp, "admission_block", return_value=None):
+            return await cp.observe_server_resources(identity)
+
+    async def test_projection_and_stable_identity(self):
+        a = {"uuid": "a", "type": "application", "status": "running", "private": "hidden"}
+        b = {"uuid": "b", "type": "service", "status": "exited"}
+        first = await self.observe(self.session({"data": {"server_uuid": "server", "resources": [b, a]}}))
+        second = await self.observe(self.session({"data": {"server_uuid": "server", "resources": [a, b]}}))
+        self.assertEqual(first["state"], "OBSERVED")
+        self.assertEqual(first["observation_sha256"], second["observation_sha256"])
+        self.assertEqual(first["resources"], [{k: a[k] for k in ("uuid", "type", "status")}, b])
+        self.assertFalse(first["snapshot_consistent"])
+        self.assertFalse(first["mutation_performed"])
+        self.assertFalse(first["automatic_retry"])
+
+    async def test_invalid_inventory_never_returns_partial_resources(self):
+        row = {"uuid": "a", "type": "service", "status": "running"}
+        for payload in (
+            {"data": {"server_uuid": "other", "resources": [row]}},
+            {"data": {"server_uuid": "server", "resources": [row, row]}},
+            {"data": {"server_uuid": "server", "resources": [row, {"uuid": "b"}]}},
+            {"data": {"server_uuid": "server", "resources": [row]}, "_pagination": {}},
+            {"data": {"server_uuid": "server", "resources": None}},
+        ):
+            result = await self.observe(self.session(payload))
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            self.assertEqual(result["resources"], [])
+            self.assertNotIn("observation_sha256", result)
+
+    async def test_invalid_identity_and_unavailable_schema_do_not_dispatch(self):
+        session = self.session({})
+        self.assertEqual((await self.observe(session, "../server"))["reason"], "invalid_server_uuid")
+        session.list_tools.return_value.tools = []
+        self.assertEqual((await self.observe(session))["state"], "UNAVAILABLE")
+        session.call_tool.assert_not_awaited()
+
+    async def test_native_operation_exact_arguments(self):
+        session = self.session({"data": {"server_uuid": "server", "resources": []}})
+        result = await self.observe(session)
+        self.assertEqual(result["resource_count"], 0)
+        session.call_tool.assert_awaited_once_with("get_server_resources", {"uuid": "server"})
