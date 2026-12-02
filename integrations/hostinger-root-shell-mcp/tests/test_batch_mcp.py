@@ -38,3 +38,42 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(shell_jobs, "batch_status", side_effect=failure), patch.object(shell_jobs, "cancel_batch", side_effect=failure):
                 self.assertEqual(handler("get_job_batch")("bad"), {"error": error})
                 self.assertEqual(await handler("cancel_job_batch")("bad"), {"error": error})
+
+    async def test_scoped_submission_rejects_unknown_operation_independently(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        fixture = {"argv": ["ssh", "fixture", "wp --version"], "timeout_seconds": 25,
+                   "key_name": "fixture", "private_home": True}
+        items = [{"target_id": "fixture", "scope_id": "fixture:site", "operation": "wp_cli_version"},
+                 {"target_id": "fixture", "scope_id": "fixture:site", "operation": "arbitrary_shell"}]
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                remote_transport, "prepare_durable_readback", new=AsyncMock(return_value=fixture)) as prepare, patch.object(
+                shell_jobs, "start_batch", return_value={"batch_id": "a" * 32}) as start:
+            result = await handler("start_readback_batch")("a" * 32, items)
+        self.assertEqual(result["batch_id"], "a" * 32)
+        prepare.assert_awaited_once_with(**items[0])
+        self.assertEqual(start.call_args.args[1], [fixture, {"rejection": "operation_not_allowed"}])
+
+    async def test_replay_does_not_repeat_preflight(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        expected = {"batch_id": "a" * 32}
+        with patch.object(shell_jobs, "replay_batch", return_value=expected), patch.object(
+                remote_transport, "prepare_durable_readback", new=AsyncMock()) as prepare:
+            self.assertEqual(await handler("start_readback_batch")("a" * 32, [{"operation": "site_root"}]), expected)
+        prepare.assert_not_awaited()
+
+    async def test_scoped_preparation_uses_existing_pinned_identity_and_command(self):
+        from unittest.mock import AsyncMock
+        import remote_transport
+        target = {"port": 22}
+        scope = {"root": "/fixture/site"}
+        with patch.object(remote_transport, "scope_for", return_value=(target, scope)) as scoped, patch.object(
+                remote_transport, "assert_scope", new=AsyncMock(return_value=scope["root"])) as check, patch.object(
+                remote_transport, "ssh_args", return_value=(["-o", "StrictHostKeyChecking=yes"], "fixture@example.invalid")):
+            job = await remote_transport.prepare_durable_readback("fixture", "fixture:site", "site_root")
+        scoped.assert_called_once_with("fixture", "fixture:site", readback=True)
+        check.assert_awaited_once_with(target, scope)
+        self.assertTrue(job["private_home"])
+        self.assertEqual(job["argv"][-1], "realpath /fixture/site")
+        self.assertIn("StrictHostKeyChecking=yes", job["argv"])

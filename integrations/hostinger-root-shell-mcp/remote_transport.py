@@ -204,6 +204,32 @@ async def save_database_backup(target, wp, scope_id):
             temp_path.unlink(missing_ok=True)
 
 
+def _simple_readback_command(scope, root, operation, filename):
+    """Build only the existing bounded readback operations."""
+    if operation == "site_root":
+        return "realpath " + shlex.quote(root)
+    if operation == "wp_cli_version":
+        return "wp --version"
+    if operation == "file_sha256":
+        if not FILENAME.fullmatch(filename):
+            raise ValueError("invalid_filename")
+        return "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename)
+    raise ValueError("operation_not_allowed")
+
+
+async def prepare_durable_readback(target_id, scope_id, operation, filename=""):
+    """Prepare a fixed readback using the existing scope and host-key checks."""
+    if operation not in ("site_root", "wp_cli_version", "file_sha256"):
+        raise ValueError("operation_not_allowed")
+    target, scope = scope_for(target_id, scope_id, readback=True)
+    root = await assert_scope(target, scope)
+    command = _simple_readback_command(scope, root, operation, filename)
+    opts, destination = ssh_args(target)
+    return {"argv": ["ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
+                     *opts, destination, command],
+            "timeout_seconds": REMOTE_SECONDS, "key_name": target_id, "private_home": True}
+
+
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
     """Run a predefined, site-scoped readback. No arbitrary shell arguments."""
     try:
@@ -248,18 +274,12 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
                     "full_database_isolation_verified": False,
                     "write_authority_evaluated": False, "migration_apply_authorized": False,
                     "mutation_performed": False}
-        if operation == "site_root":
-            result = await ssh(target, "realpath " + shlex.quote(root))
-        elif operation == "database_identity":
+        if operation == "database_identity":
             _, result = await database_identity(target, scope, root)
-        elif operation == "wp_cli_version":
-            result = await ssh(target, "wp --version")
-        elif operation == "file_sha256":
-            if not FILENAME.fullmatch(filename):
-                raise ValueError("invalid_filename")
-            result = (await ssh(target, "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename))).split()[0]
         else:
-            raise ValueError("operation_not_allowed")
+            result = await ssh(target, _simple_readback_command(scope, root, operation, filename))
+            if operation == "file_sha256":
+                result = result.split()[0]
         return {"contract": "mad4b.registry-remote-exec.v1", "state": "VERIFIED",
                 "target": target_id, "scope": scope_id, "operation": operation,
                 "result": result[:4096], "mutation_performed": False}

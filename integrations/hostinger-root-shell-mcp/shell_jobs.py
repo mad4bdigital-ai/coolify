@@ -210,7 +210,28 @@ def _prune():
             continue
 
 
-def _remote_wrapper(command, job_id, timeout):
+def _private_marker_setup(create=False):
+    """Use the enrolled SSH account's own private directory, not shared /tmp."""
+    return (
+        'case "$HOME" in /*) ;; *) exit 7;; esac; '
+        'base="$HOME/.mad4b-shell-jobs"; '
+        + ('mkdir -m 700 "$base" 2>/dev/null || :; ' if create else '')
+        + 'test -d "$base" && test ! -L "$base" && test -O "$base" '
+          '&& test "$(stat -c %a "$base")" = 700 || exit 7; '
+    )
+
+
+def _remote_wrapper(command, job_id, timeout, *, private_home=False):
+    if private_home:
+        _path(job_id)
+        script = (
+            "set -eu; umask 077; " + _private_marker_setup(create=True)
+            + 'root="$base/' + job_id + '"; mkdir -m 700 "$root"; '
+            + "setsid timeout -k 5 " + str(timeout) + " bash -lc " + shlex.quote(command) + " & "
+            + "pid=$!; start=$(awk '{print $22}' /proc/$pid/stat); "
+            + "printf '%s %s\\n' \"$pid\" \"$start\" > \"$root/process\"; wait \"$pid\""
+        )
+        return "bash -lc " + shlex.quote(script)
     root = "/tmp/mad4b-shell-jobs/" + job_id
     script = (
         "set -eu; umask 077; mkdir -p /tmp/mad4b-shell-jobs; "
@@ -224,10 +245,15 @@ def _remote_wrapper(command, job_id, timeout):
     return "bash -lc " + shlex.quote(script)
 
 
-def _remote_cancel(argv, job_id):
-    marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
+def _remote_cancel(argv, job_id, *, private_home=False):
+    if private_home:
+        _path(job_id)
+        prefix = "set -eu; " + _private_marker_setup() + 'f="$base/' + job_id + '/process"; '
+    else:
+        marker = "/tmp/mad4b-shell-jobs/" + job_id + "/process"
+        prefix = "set -eu; f=" + shlex.quote(marker) + "; "
     script = (
-        "set -eu; f=" + shlex.quote(marker) + "; "
+        prefix +
         "test -f \"$f\" || exit 4; read pid expected < \"$f\"; "
         "case \"$pid:$expected\" in *[!0-9:]*|'') exit 5;; esac; "
         "actual=$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || true); "
@@ -239,23 +265,29 @@ def _remote_cancel(argv, job_id):
     return argv[:-1] + ["bash -lc " + shlex.quote(script)]
 
 
+def _cancel_argv(payload, job_id):
+    if payload.get("private_home") is True:
+        return _remote_cancel(payload["argv"], job_id, private_home=True)
+    return _remote_cancel(payload["argv"], job_id)
+
+
 def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
-def _admit_job(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None):
+def _admit_job(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id)
+        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home)
     finally:
         os.close(fd)
 
 
-def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None):
+def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False):
     _prune()
     capacity = resource_status()
     if not capacity["capacity_available"]:
@@ -264,8 +296,12 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
-    argv = argv[:-1] + [_remote_wrapper(argv[-1], job_id, timeout)]
+    wrapped = (_remote_wrapper(argv[-1], job_id, timeout, private_home=True)
+               if private_home else _remote_wrapper(argv[-1], job_id, timeout))
+    argv = argv[:-1] + [wrapped]
     payload = {"argv": argv, "timeout": timeout}
+    if private_home:
+        payload["private_home"] = True
     (directory / "input.json").write_text(json.dumps(payload))
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -749,7 +785,7 @@ def cancel(job_id):
         return state
     payload = json.loads((directory / "input.json").read_text())
     try:
-        remote = subprocess.run(_remote_cancel(payload["argv"], job_id), capture_output=True, timeout=20)
+        remote = subprocess.run(_cancel_argv(payload, job_id), capture_output=True, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
         current = status(job_id)
         if (directory / "result.json").exists():
@@ -881,7 +917,7 @@ def recover_active_jobs():
                 continue
             scanned += 1
             payload = json.loads(input_file.read_text())
-            remote = subprocess.run(_remote_cancel(payload["argv"], directory.name),
+            remote = subprocess.run(_cancel_argv(payload, directory.name),
                                     capture_output=True, timeout=20)
             if remote.returncode == 0:
                 outcome = {"state": "interrupted", "remote_cancel_reported": True}
@@ -959,7 +995,22 @@ def _archived_batch_completion(directory, batch_id, job_id):
     return None
 
 
-def start_batch(batch_id, jobs):
+def _batch_request_digest(request):
+    return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def replay_batch(batch_id, request_identity):
+    """Return an existing batch for the same request without dispatch or preflight."""
+    directory = _batch_path(batch_id)
+    if not directory.exists():
+        return None
+    manifest = json.loads((directory / "manifest.json").read_text())
+    if not isinstance(manifest, dict) or manifest.get("request_sha256") != _batch_request_digest(request_identity):
+        raise ValueError("batch_id_conflict")
+    return batch_status(batch_id)
+
+
+def start_batch(batch_id, jobs, *, request_identity=None):
     """Internal admission for already-authorized, prepared job arguments.
 
     A caller must apply the existing operation authorization before calling.
@@ -970,14 +1021,18 @@ def start_batch(batch_id, jobs):
     if not isinstance(jobs, list) or not jobs:
         raise ValueError("empty_or_invalid_batch")
     for job in jobs:
+        if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
+            continue
         if (not isinstance(job, dict)
-                or set(job) != {"argv", "timeout_seconds", "key_name"}
+                or set(job) not in ({"argv", "timeout_seconds", "key_name"},
+                                    {"argv", "timeout_seconds", "key_name", "private_home"})
                 or not isinstance(job["argv"], list) or not job["argv"]
                 or not all(isinstance(arg, str) and arg for arg in job["argv"])
                 or type(job["timeout_seconds"]) is not int
-                or not isinstance(job["key_name"], str)):
+                or not isinstance(job["key_name"], str)
+                or type(job.get("private_home", False)) is not bool):
             raise ValueError("invalid_prepared_job")
-    digest = hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    digest = _batch_request_digest(jobs if request_identity is None else request_identity)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.parent.mkdir(mode=0o700, exist_ok=True)
     # Claim and publish intent before any worker can start. An interrupted
@@ -1013,6 +1068,8 @@ def start_batch(batch_id, jobs):
             fcntl.flock(fd, fcntl.LOCK_EX)
             if (directory / "cancel-request.json").exists():
                 admission = {"state": "rejected", "error": "batch_cancel_requested"}
+            elif "rejection" in job:
+                admission = {"state": "rejected", "error": job["rejection"]}
             else:
                 try:
                     result = _admit_job(**job, job_id=job_id, batch_id=batch_id)

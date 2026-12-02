@@ -326,6 +326,45 @@ def cancel_shell_job(job_id: str) -> dict:
 
 
 @server.tool()
+async def start_readback_batch(batch_id: str, operations: list[dict[str, str]]) -> dict:
+    """Submit existing scoped readbacks only: site_root, wp_cli_version, file_sha256.
+
+    Each item has target_id, scope_id, operation, and optional filename.
+    No shell commands, arbitrary paths, keys or write operations are accepted.
+    """
+    from shell_jobs import replay_batch, start_batch
+    from remote_transport import prepare_durable_readback
+    if not isinstance(operations, list) or not operations:
+        return {"error": "empty_or_invalid_batch"}
+    if any(not isinstance(item, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                               for k, v in item.items()) for item in operations):
+        return {"error": "invalid_batch_shape"}
+    identity = {"contract": "registry.scoped-readback-batch.v1", "operations": operations}
+    try:
+        existing = await asyncio.to_thread(replay_batch, batch_id, identity)
+        if existing is not None:
+            return existing
+        jobs = []
+        required = {"target_id", "scope_id", "operation"}
+        for item in operations:
+            if not required <= set(item) <= required | {"filename"}:
+                jobs.append({"rejection": "invalid_readback_item"})
+                continue
+            if item["operation"] not in ("site_root", "wp_cli_version", "file_sha256"):
+                jobs.append({"rejection": "operation_not_allowed"})
+                continue
+            try:
+                jobs.append(await prepare_durable_readback(**item))
+            except (OSError, ValueError, KeyError, IndexError):
+                jobs.append({"rejection": "readback_preflight_denied"})
+        return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity)
+    except ValueError as exc:
+        return {"error": "batch_id_conflict" if str(exc) == "batch_id_conflict" else "batch_not_found_or_invalid"}
+    except OSError:
+        return {"error": "job_storage_unavailable"}
+
+
+@server.tool()
 def get_job_batch(batch_id: str) -> dict:
     """Return a durable batch's member identifiers and execution evidence, without logs."""
     from shell_jobs import batch_status

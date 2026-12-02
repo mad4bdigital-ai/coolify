@@ -356,3 +356,8 @@ New batch members carry their batch identifier in the existing job metadata. Bef
 ### MCP batch lifecycle
 
 `get_job_batch(batch_id)` returns the persisted member IDs, admissions and execution summary without logs. `cancel_job_batch(batch_id)` delegates to the existing batch cancellation function off the async event loop. Both use the existing authenticated Registry MCP boundary and return stable errors for unavailable storage or unknown/invalid batches. This does not add a command submission interface.
+
+
+### Scoped MCP bulk submission
+
+`start_readback_batch(batch_id, operations)` initially supports the existing bounded `site_root`, `wp_cli_version`, and `file_sha256` operations. Each operation is validated independently and must pass the same registered-target, scope, remote identity and pinned SSH checks as the existing readback route. No arbitrary command, absolute path, key selection or write operation is accepted. Scope preflight is synchronous before durable admission; the existing worker executes the prepared readback. The client supplies a stable batch ID; an exact replay returns existing evidence without repeating preflight or dispatch. Rejected items remain in the manifest. Scoped jobs use a private marker directory under the enrolled SSH user's home, preserving compatibility with the legacy root marker path for older jobs. The existing cancellation and startup recovery use the stored marker mode. Remote readback output remains in existing bounded job logs; process completion is not equivalent to the synchronous readback's verified result contract. Live shared-host compatibility and additional operation families require separate verification.

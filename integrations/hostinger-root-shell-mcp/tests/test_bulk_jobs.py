@@ -169,3 +169,28 @@ class BulkJobTests(unittest.TestCase):
         (job / "status.json").write_text("invalid json")
         report = shell_jobs.batch_status(self.batch_id)
         self.assertEqual(report["summary"]["execution_state_counts"]["UNKNOWN"], 1)
+
+    def test_private_marker_is_compatible_with_existing_cancel_and_recovery(self):
+        import shlex
+        import subprocess
+        job_id = "b" * 32
+        wrapper = shell_jobs._remote_wrapper("printf fixture", job_id, 10, private_home=True)
+        cancel = shell_jobs._cancel_argv({"argv": ["ssh", "fixture", wrapper], "private_home": True}, job_id)[-1]
+        for command in (wrapper, cancel):
+            script = shlex.split(command)[2]
+            self.assertIn('$HOME/.mad4b-shell-jobs', script)
+            self.assertNotIn('/tmp/mad4b-shell-jobs', script)
+            subprocess.run(["bash", "-n", "-c", script], check=True)
+        legacy = shell_jobs._cancel_argv({"argv": ["ssh", "fixture", "command"]}, job_id)[-1]
+        self.assertIn("/tmp/mad4b-shell-jobs", legacy)
+
+    def test_preflight_rejection_and_stable_request_identity(self):
+        identity = {"contract": "fixture", "operations": ["one", "two"]}
+        jobs = [self.jobs[0], {"rejection": "readback_preflight_denied"}]
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            report = shell_jobs.start_batch(self.batch_id, jobs, request_identity=identity)
+            self.assertEqual(shell_jobs.replay_batch(self.batch_id, identity)["batch_id"], self.batch_id)
+            again = shell_jobs.start_batch(self.batch_id, [{"rejection": "changed"}, self.jobs[1]], request_identity=identity)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(report["submission_counts"]["rejected"], 1)
+        self.assertEqual(again["items"][1]["admission"]["error"], "readback_preflight_denied")
