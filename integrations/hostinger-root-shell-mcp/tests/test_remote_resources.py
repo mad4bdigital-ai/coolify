@@ -380,3 +380,29 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observed["state"], "UNAVAILABLE")
             self.assertFalse(observed["dependency_absence_verified"])
             execute.assert_awaited_once()
+
+
+    async def test_selective_delta_preserves_both_sides_and_ignores_unchanged(self):
+        import json
+        bind = {"Type": "bind", "Source": "/fixture/old", "Destination": "/app"}
+        volume = {"Type": "volume", "Source": "/fixture/volume", "Destination": "/data",
+                  "Name": "native-volume"}
+        unchanged = self.row("d", [{**bind, "Source": "/fixture/unrelated"}])
+        first = [self.row("a", [bind]), self.row("b", [volume]), unchanged]
+        second = [dict(self.row("a", [{**bind, "Source": "/fixture/new"}]), State="exited"),
+                  self.row("c"), unchanged]
+        receipt = self.receipt(first)
+        receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+                                        "first": first, "second": second})
+        observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt))
+        self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+        self.assertEqual(observed["containers"], [])
+        delta = observed["delta"]
+        self.assertEqual(delta["added"], ["c"*64])
+        self.assertEqual(delta["removed"], ["b"*64])
+        self.assertEqual(delta["changed"], [{"id": "a"*64, "state_changed": True,
+                                             "mounts_changed": True}])
+        self.assertEqual(delta["affected_mount_sources"],
+                         ["/fixture/new", "/fixture/old", "/fixture/volume"])
+        self.assertEqual(delta["affected_volume_names"], ["native-volume"])
+        self.assertFalse(delta["dependency_absence_verified"])
