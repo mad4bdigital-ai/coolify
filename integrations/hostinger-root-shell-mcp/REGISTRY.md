@@ -20,6 +20,29 @@ Acceptance:
 
 **No deployment is included in this PR.** Create a separate test resource or explicitly approve the new branch as a deployment source after validation.
 
+## Advisory request contract inspection
+
+The native, shell and shell-batch inspectors describe the technical shape of a
+newly proposed request. They do not execute, reserve a request identity, rewrite
+commands, inspect credentials or establish authorization.
+
+| Tool | Inspection scope |
+| --- | --- |
+| `inspect_native_request_contract` | Registered native adapter arguments |
+| `inspect_shell_request_contract` | Existing single-shell identity contract |
+| `inspect_shell_batch_contract` | Batch member input shape and explicit timeout values |
+
+A validated contract is not an admission decision. For shell requests, the
+reported effective direct timeout follows the existing bounded identity contract;
+the inspector does not establish that a key is mounted or that a command is safe.
+For scoped readbacks, the registered assessment validator checks request shape
+and timeout/payload fields; it does not replace provider-specific admission.
+
+After an uncertain submission, preserve the original identifier and use the
+existing read-only recovery API. Missing records do not prove non-execution.
+Access denials must remain subject to their original authorization decision.
+Transport classifications are observations, not retry permissions.
+
 ## Completed development checks (source)
 
 - Added offline tests for missing inventory, filtering, duplicate/invalid IDs, host and port validation, IPv6, and secret-field exclusion.
