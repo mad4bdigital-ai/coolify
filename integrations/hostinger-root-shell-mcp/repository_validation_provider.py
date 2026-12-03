@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
+from credential_broker import CredentialError, read_private_token, observe_binding
 
 OPERATION = "repository_validation_readback"
 CONTRACT = "registry.repository-validation-readback.v1"
@@ -42,16 +42,16 @@ def scopes():
 
 
 def _token():
-    fd = os.open(TOKEN_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="utf-8") as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
-                or info.st_mode & 0o077 or not 0 < info.st_size <= 4096):
-            raise ValueError("invalid_repository_validation_token_file")
-        token = stream.read(4097).strip()
-    if not token or any(c.isspace() or ord(c) < 33 or ord(c) > 126 for c in token):
-        raise ValueError("invalid_repository_validation_token")
-    return token
+    try:
+        return read_private_token(TOKEN_PATH)
+    except CredentialError as exc:
+        reason = ("invalid_repository_validation_token" if str(exc) == "invalid_token"
+                  else "invalid_repository_validation_token_file")
+        raise ValueError(reason) from None
+
+
+def credential_observation():
+    return observe_binding("repository_validation", lambda: bool(scopes()) and bool(_token()))
 
 
 def configured():

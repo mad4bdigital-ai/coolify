@@ -983,7 +983,10 @@ def get_adaptive_workflow_operation_catalog() -> dict:
     """Discover executable workflow kinds and native adapter readiness."""
     from native_operations import catalog, acceptance_catalog, ready
     from remote_transport import list_readback_operations
+    from coolify_provider import credential_observation as coolify_binding
+    from repository_validation_provider import credential_observation as repository_binding
     return {"contract": "registry.workflow-operation-catalog.v1",
+            "credential_bindings": [coolify_binding(), repository_binding()],
             "native_adapters": [{**spec, "workflow_dispatch_supported": ready(spec["operation"])}
                                 for spec in catalog().values()],
             "readback": list_readback_operations(),

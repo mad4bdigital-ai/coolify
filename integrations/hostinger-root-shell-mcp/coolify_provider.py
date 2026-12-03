@@ -12,6 +12,7 @@ import re
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from credential_broker import CredentialError, read_private_token, observe_binding
 
 TOKEN_PATH = Path("/run/secrets/coolify-provider/token")
 CANDIDATES = {"get_deployment": "uuid", "get_server": "uuid", "get_server_metrics": "server_uuid", "get_server_resources": "uuid"}
@@ -25,17 +26,13 @@ def binding():
     if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
             or parts.query or parts.fragment or parts.path in ("", "/")):
         raise ValueError("invalid_provider_endpoint")
-    if TOKEN_PATH.is_symlink():
-        raise ValueError("provider_token_permissions_invalid")
     try:
-        info = TOKEN_PATH.stat()
-    except FileNotFoundError:
-        raise ValueError("provider_token_missing") from None
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-        raise ValueError("provider_token_permissions_invalid")
-    token = TOKEN_PATH.read_text(encoding="utf-8").strip()
-    if not token or any(c.isspace() for c in token):
-        raise ValueError("invalid_provider_token")
+        token = read_private_token(TOKEN_PATH)
+    except CredentialError as exc:
+        reasons = {"missing": "provider_token_missing",
+                   "invalid_file": "provider_token_permissions_invalid",
+                   "invalid_token": "invalid_provider_token"}
+        raise ValueError(reasons.get(str(exc), "provider_binding_unavailable")) from None
     return url, token
 
 
@@ -64,6 +61,10 @@ async def discover_session(session):
         if cursor in seen:
             raise ValueError("provider_cursor_cycle")
         seen.add(cursor)
+
+
+def credential_observation():
+    return observe_binding("coolify", binding)
 
 
 def configured():
@@ -273,7 +274,8 @@ def authentication_contract():
 async def discover():
     base = {"provider": "coolify", "configured": False, "capabilities": [],
             "mutation_supported": False, "workflow_dispatch_supported": False,
-            "authentication": authentication_contract()}
+            "authentication": authentication_contract(),
+            "credential_binding": credential_observation()}
     try:
         details = binding()
     except (OSError, ValueError) as exc:
