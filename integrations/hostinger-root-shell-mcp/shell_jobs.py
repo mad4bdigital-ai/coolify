@@ -633,9 +633,20 @@ class EvidenceReadScope:
         self.pair_cold = {}
         self.adaptive = adaptive
         self.direct_only = set()
-        self.entries = {}
+        from cache_budget import JSON_PROJECTION_BUDGET
+        from weakref import finalize
+        self._budget = JSON_PROJECTION_BUDGET
+        self._owner = object()
+        self._release = finalize(self, self._budget.release, self._owner)
         self.reads = 0
         self.hits = 0
+
+    @property
+    def entries(self):
+        return self._budget.names(self._owner)
+
+    def close(self):
+        self._release()
 
     def signature(self, path):
         try:
@@ -676,7 +687,10 @@ class EvidenceReadScope:
         # Its result is never used as execution evidence or a policy grant.
         self.pair_done = True
         try:
-            signature, _ = self.entries[path.name]
+            entry = self._budget.lookup(self._owner, path.name)
+            if entry is None:
+                return
+            signature, _ = entry
             first_ns, first_digest = self.pair_first[path.name]
             if self.signature(path) != signature:
                 return
@@ -699,11 +713,11 @@ class EvidenceReadScope:
             self.reads += 1
             return json.loads(path.read_text())
         before = self.signature(path)
-        entry = self.entries.get(path.name)
+        entry = self._budget.lookup(self._owner, path.name)
         if before is not None and entry is not None and entry[0] == before:
             self.hits += 1
             return copy.deepcopy(entry[1])
-        self.entries.pop(path.name, None)
+        self._budget.discard(self._owner, path.name)
         self.reads += 1
         measure_first = self.pair_review and not self.pair_done
         if measure_first:
@@ -720,8 +734,9 @@ class EvidenceReadScope:
                 or sum(raw.count(c) for c in ('{', '[')) > self.MAX_ADAPTIVE_CONTAINER_MARKERS):
             self.direct_only.add(path.name)
             return value
-        if before is not None and self.signature(path) == before:
-            self.entries[path.name] = (before, copy.deepcopy(value))
+        if (before is not None and self.signature(path) == before
+                and self._release.alive
+                and self._budget.retain(self._owner, path.name, before, value)):
             if measure_first:
                 self.pair_first[path.name] = (direct_first_ns, hashlib.sha256(raw.encode()).hexdigest())
         return value
@@ -1871,6 +1886,7 @@ def _receipt_recovery_candidates(now):
     if not ROOT.is_dir():
         return candidates
     for directory in ROOT.iterdir():
+        read_scope = None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
@@ -1912,6 +1928,9 @@ def _receipt_recovery_candidates(now):
                 candidates.append((priority, directory.name, progress["attempts"]))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
+        finally:
+            if read_scope is not None:
+                read_scope.close()
     return sorted(candidates)
 
 
@@ -2327,6 +2346,7 @@ def local_compaction_candidates(min_age_seconds):
     candidates = []
     now = time.time()
     for directory in ROOT.iterdir():
+        read_scope = None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
@@ -2356,6 +2376,9 @@ def local_compaction_candidates(min_age_seconds):
                     continue
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
+        finally:
+            if read_scope is not None:
+                read_scope.close()
     return sorted(candidates, key=lambda item: (-item["duplicate_bytes"], item["job_id"], item["stream"]))
 
 
@@ -2420,8 +2443,10 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                     compute_before = await asyncio.to_thread(local_compute_capacity)
                 except (OSError, ValueError, TypeError, AttributeError):
                     compute_before = {}
-                from cache_budget import SOURCE_MEMO, cache_budget_plan
-                SOURCE_MEMO.configure(cache_budget_plan(compute_before)["source_bytes"])
+                from cache_budget import SOURCE_MEMO, JSON_PROJECTION_BUDGET, cache_budget_plan
+                budget = cache_budget_plan(compute_before)
+                SOURCE_MEMO.configure(budget["source_bytes"])
+                JSON_PROJECTION_BUDGET.configure(budget["json_projection_bytes"])
                 discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery)
@@ -2458,6 +2483,7 @@ def remote_retention_candidates(min_age_seconds):
     candidates = []
     now = time.time()
     for directory in ROOT.iterdir():
+        read_scope = None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
@@ -2490,6 +2516,9 @@ def remote_retention_candidates(min_age_seconds):
                                        "finished_at": result.stat().st_mtime})
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
+        finally:
+            if read_scope is not None:
+                read_scope.close()
     return sorted(candidates, key=lambda item: (-item["bytes"], item["finished_at"],
                                                item["job_id"], item["stream"]))
 
@@ -3312,65 +3341,68 @@ def _historical_evidence_rows():
             continue
         read_scope = EvidenceReadScope(directory, adaptive=True, route="historical")
         try:
-            data = status(directory.name, include_logs=False, _read_scope=read_scope)
-            evidence = data["execution_evidence"]
-            issues = data["diagnostics"]["issues"]
-        except FileNotFoundError:
-            if not directory.exists():
+            try:
+                data = status(directory.name, include_logs=False, _read_scope=read_scope)
+                evidence = data["execution_evidence"]
+                issues = data["diagnostics"]["issues"]
+            except FileNotFoundError:
+                if not directory.exists():
+                    continue
+                data, evidence, issues = {}, {}, ["STATUS_RECORD_UNREADABLE"]
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                data, evidence, issues = {}, {}, ["STATUS_RECORD_UNREADABLE"]
+            execution = evidence.get("execution_state", "UNKNOWN")
+            if execution != "UNKNOWN" and not issues:
                 continue
-            data, evidence, issues = {}, {}, ["STATUS_RECORD_UNREADABLE"]
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            data, evidence, issues = {}, {}, ["STATUS_RECORD_UNREADABLE"]
-        execution = evidence.get("execution_state", "UNKNOWN")
-        if execution != "UNKNOWN" and not issues:
-            continue
-        observation = data.get("latest_remote_cancel_observation")
-        if not isinstance(observation, dict):
-            observation = data.get("remote_cancel_observation")
-        code = observation.get("remote_exit_code") if isinstance(observation, dict) else None
-        if type(code) is int and observation == _remote_cancel_evidence(code):
-            tracking = observation["observation"]
-        elif data.get("remote_process_gone") is True:
-            tracking = "LEGACY_TRACKED_IDENTITY_ABSENCE_REPORTED"
-        elif data.get("remote_cancel_reported") is True:
-            tracking = "LEGACY_SIGNAL_SEQUENCE_REPORTED"
-        else:
-            tracking = "UNOBSERVED"
-        receipt = evidence.get("receipt_state", "UNOBSERVED")
-        remote_receipt = evidence.get("remote_receipt_state", "UNOBSERVED")
-        effect = evidence.get("application_effect_state", "UNKNOWN")
-        receipt_capable = bool((data.get("containment_backend") == "systemd"
-                                or _legacy_receipt_enabled(data)) and data.get("remote_intent_sha256"))
-        if (receipt == "INVALID" or remote_receipt == "INVALID"
-                or evidence.get("failure_observation") == "LOCAL_REMOTE_RECEIPT_CONFLICT"
-                or "JOB_ID_MISMATCH" in issues or "STATUS_RECORD_UNREADABLE" in issues):
-            route = "record_integrity_review"
-        elif execution != "UNKNOWN":
-            route = "evidence_gap_review"
-        elif receipt_capable and remote_receipt != "AVAILABLE":
-            route = "existing_remote_receipt_readback"
-        else:
-            route = "independent_effect_readback_required"
-        binding = _historical_batch_binding(directory.name, data)
-        if binding["state"] == "BATCH_MEMBER_CONFLICT":
-            route = "record_integrity_review"
-        rows.append({"job_id": directory.name, "execution_state": execution,
-                     "receipt_state": receipt, "issues": issues,
-                     "historical_batch_binding": binding,
-                     "remote_receipt_state": remote_receipt,
-                     "application_effect_state": effect,
-                     "local_receipt_state": evidence.get("local_receipt_state", receipt),
-                     "remote_receipt_capable": receipt_capable,
-                     "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
-                     "worker_failure_observation": _project_worker_failure(data),
-                     "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
-                     "local_reservation_accounting": _historical_reservation_accounting(directory, read_scope=read_scope),
-                     "local_streams_drained": evidence.get("local_streams_drained") is True,
-                     "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
-                     "tracked_process_observation": tracking,
-                     "latest_remote_state": (data.get("latest_remote_state_observation") or {}).get("state", "UNOBSERVED"),
-                     "remote_process_tree_verified": False,
-                     "next_evidence_route": route, "automatic_retry": False})
+            observation = data.get("latest_remote_cancel_observation")
+            if not isinstance(observation, dict):
+                observation = data.get("remote_cancel_observation")
+            code = observation.get("remote_exit_code") if isinstance(observation, dict) else None
+            if type(code) is int and observation == _remote_cancel_evidence(code):
+                tracking = observation["observation"]
+            elif data.get("remote_process_gone") is True:
+                tracking = "LEGACY_TRACKED_IDENTITY_ABSENCE_REPORTED"
+            elif data.get("remote_cancel_reported") is True:
+                tracking = "LEGACY_SIGNAL_SEQUENCE_REPORTED"
+            else:
+                tracking = "UNOBSERVED"
+            receipt = evidence.get("receipt_state", "UNOBSERVED")
+            remote_receipt = evidence.get("remote_receipt_state", "UNOBSERVED")
+            effect = evidence.get("application_effect_state", "UNKNOWN")
+            receipt_capable = bool((data.get("containment_backend") == "systemd"
+                                    or _legacy_receipt_enabled(data)) and data.get("remote_intent_sha256"))
+            if (receipt == "INVALID" or remote_receipt == "INVALID"
+                    or evidence.get("failure_observation") == "LOCAL_REMOTE_RECEIPT_CONFLICT"
+                    or "JOB_ID_MISMATCH" in issues or "STATUS_RECORD_UNREADABLE" in issues):
+                route = "record_integrity_review"
+            elif execution != "UNKNOWN":
+                route = "evidence_gap_review"
+            elif receipt_capable and remote_receipt != "AVAILABLE":
+                route = "existing_remote_receipt_readback"
+            else:
+                route = "independent_effect_readback_required"
+            binding = _historical_batch_binding(directory.name, data)
+            if binding["state"] == "BATCH_MEMBER_CONFLICT":
+                route = "record_integrity_review"
+            rows.append({"job_id": directory.name, "execution_state": execution,
+                         "receipt_state": receipt, "issues": issues,
+                         "historical_batch_binding": binding,
+                         "remote_receipt_state": remote_receipt,
+                         "application_effect_state": effect,
+                         "local_receipt_state": evidence.get("local_receipt_state", receipt),
+                         "remote_receipt_capable": receipt_capable,
+                         "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
+                         "worker_failure_observation": _project_worker_failure(data),
+                         "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
+                         "local_reservation_accounting": _historical_reservation_accounting(directory, read_scope=read_scope),
+                         "local_streams_drained": evidence.get("local_streams_drained") is True,
+                         "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
+                         "tracked_process_observation": tracking,
+                         "latest_remote_state": (data.get("latest_remote_state_observation") or {}).get("state", "UNOBSERVED"),
+                         "remote_process_tree_verified": False,
+                         "next_evidence_route": route, "automatic_retry": False})
+        finally:
+            read_scope.close()
     # Reuse validated Adaptive Workflow intents, without exposing commands,
     # creating plans or opening a verifier. Standalone jobs have no implied
     # expected effect merely because a batch digest exists.
