@@ -176,6 +176,41 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(report["remote_execution_verified"])
             self.assertFalse(report["automatic_retry"])
 
+    def test_settlement_publication_metrics_persist_and_remain_advisory(self):
+        import errno
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            shell_jobs._write(job / "status.json", metadata)
+            shell_jobs._publish_result(job, {"state": "failed", "failure_stage": "worker_runtime",
+                "local_worker_exit_verified": False, "worker_failure_observation":
+                shell_jobs._worker_failure_observation(OSError(errno.EMFILE, "fixture"),
+                                                       "spawn_ssh_child", False)})
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_NOT_MATCHED"}):
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True, job_id=job.name)["persisted"], 1)
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "DIFFERENT_PROCESS_CONTEXT"}):
+                result = shell_jobs.resource_status(include_compute=True)
+                observation = result["settlement_observability"]
+                self.assertEqual(observation["publication_route_counts"], {"worker_exit": 1})
+                self.assertEqual(result["pending_reservation_count"], 0)
+                self.assertFalse(observation["worker_exit_latency_verified"])
+                self.assertFalse(observation["remote_execution_verified"])
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True, trigger="periodic")["already_persisted"], 1)
+                self.assertEqual(shell_jobs.resource_status(include_compute=True)["settlement_observability"]["publication_route_counts"], {"worker_exit": 1})
+
+    def test_settlement_telemetry_legacy_and_clock_skew(self):
+        self.assertEqual(shell_jobs._settlement_publication_metrics({}),
+                         {"route": "historical_unclassified", "receipt_age_seconds": None})
+        with patch.object(shell_jobs.time, "time", return_value=1):
+            self.assertIsNone(shell_jobs._settlement_publication_observation(
+                {"finished_at": "2026-01-01T00:00:00+00:00"}, "periodic")["receipt_age_seconds"])
+        with patch.object(shell_jobs.time, "time", return_value=10):
+            self.assertEqual(shell_jobs._settlement_publication_observation(
+                {"finished_at": "1970-01-01T00:00:02+00:00"}, "shutdown")["receipt_age_seconds"], 8)
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
