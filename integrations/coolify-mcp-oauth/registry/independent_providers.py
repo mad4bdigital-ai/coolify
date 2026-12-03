@@ -18,6 +18,7 @@ NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 SUBJECT = re.compile(r"[A-Za-z0-9@._:-]{1,200}\Z")
 MAX_FILE = 256 * 1024
 MAX_REPLY = 1024 * 1024
+PROTOCOL_VERSION = "2025-03-26"
 
 
 @dataclass(frozen=True)
@@ -42,12 +43,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def call_independent(url, request, bearer):
     # Never forward the primary Coolify bearer or follow redirects.
     req = urllib.request.Request(url, data=json.dumps(request).encode(),
-        headers={"Content-Type": "application/json", "Accept": "application/json",
-                 "Authorization": bearer}, method="POST")
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                 "MCP-Protocol-Version": PROTOCOL_VERSION, "Authorization": bearer}, method="POST")
     opener = urllib.request.build_opener(NoRedirect())
     with opener.open(req, timeout=8) as response:
         if response.status != 200:
             raise ValueError("provider_unavailable")
+        if response.headers.get_content_type() != "application/json":
+            raise ValueError("unsupported_provider_response_type")
         raw = response.read(MAX_REPLY + 1)
         if len(raw) > MAX_REPLY:
             raise ValueError("provider_response_too_large")

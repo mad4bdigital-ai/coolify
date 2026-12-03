@@ -77,5 +77,39 @@ class IndependentProviderTests(unittest.TestCase):
             "https://other.example.invalid/mcp"))
 
 
+
+    def test_stateless_json_mcp_transport_contract(self):
+        import io
+        import json
+        from email.message import Message
+        class Response(io.BytesIO):
+            status = 200
+            headers = Message()
+        Response.headers["Content-Type"] = "application/json"
+        request = {"jsonrpc":"2.0","id":"catalog","method":"tools/list","params":{}}
+        body = Response(json.dumps(response()).encode())
+        with patch.object(providers.urllib.request,"build_opener") as factory:
+            factory.return_value.open.return_value = body
+            self.assertEqual(providers.call_independent("https://provider.example.invalid/mcp",
+                             request,"Bearer fixture"),response())
+            outbound = factory.return_value.open.call_args.args[0]
+            self.assertEqual(outbound.get_header("Accept"),"application/json, text/event-stream")
+            self.assertEqual(outbound.get_header("Mcp-protocol-version"),providers.PROTOCOL_VERSION)
+            self.assertEqual(outbound.get_header("Authorization"),"Bearer fixture")
+
+    def test_streaming_response_is_not_mistaken_for_json(self):
+        import io
+        from email.message import Message
+        class Response(io.BytesIO):
+            status = 200
+            headers = Message()
+        Response.headers["Content-Type"] = "text/event-stream"
+        with patch.object(providers.urllib.request,"build_opener") as factory:
+            factory.return_value.open.return_value = Response(b"event: message\n")
+            with self.assertRaisesRegex(ValueError,"unsupported_provider_response_type"):
+                providers.call_independent("https://provider.example.invalid/mcp",
+                    {"jsonrpc":"2.0","id":1,"method":"tools/list"},"Bearer fixture")
+
+
 if __name__=="__main__":
     unittest.main()
