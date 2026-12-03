@@ -27,29 +27,48 @@ from contextlib import contextmanager
 # It never signals a worker or claims that its remote effects settled.
 _REAL_POPEN = subprocess.Popen
 _owned_workers = set()
+_owned_worker_jobs = {}
 _worker_condition = threading.Condition()
 _worker_reaper = None
 
 
 def _reap_owned_workers():
     global _worker_reaper
-    with _worker_condition:
-        while _owned_workers:
-            for worker in tuple(_owned_workers):
-                if worker.poll() is not None:
-                    _owned_workers.discard(worker)
-            if _owned_workers:
+    while True:
+        with _worker_condition:
+            if not _owned_workers:
+                _worker_reaper = None
+                return
+            completed = [(worker, _owned_worker_jobs.get(worker))
+                         for worker in tuple(_owned_workers) if worker.poll() is not None]
+            if not completed:
                 _worker_condition.wait(timeout=0.25)
-        _worker_reaper = None
+                continue
+        # Keep the worker retained until the targeted settlement attempt ends.
+        # No filesystem scan under the condition; admission remains independent.
+        for worker, job_id in completed:
+            try:
+                if job_id is not None:
+                    local_settlement_tick(1, True, job_id=job_id)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                logging.getLogger(__name__).warning(
+                    "registry_worker_settlement_deferred exception_type=%s", type(exc).__name__)
+            finally:
+                with _worker_condition:
+                    _owned_worker_jobs.pop(worker, None)
+                    _owned_workers.discard(worker)
+                    _worker_condition.notify_all()
 
 
-def _retain_worker(worker):
+def _retain_worker(worker, job_id=None):
     global _worker_reaper
     # Synthetic admission fixtures are not OS children.
     if not isinstance(worker, _REAL_POPEN):
         return
     with _worker_condition:
         _owned_workers.add(worker)
+        if job_id is not None:
+            _owned_worker_jobs[worker] = job_id
         if _worker_reaper is None:
             _worker_reaper = threading.Thread(target=_reap_owned_workers,
                                               name="registry-worker-reaper", daemon=True)
@@ -479,7 +498,7 @@ def _local_settlement_inputs(directory):
     return tuple(json.loads((directory / name).read_text()) for name in ("status.json", "result.json"))
 
 
-def local_settlement_tick(max_records, apply=False):
+def local_settlement_tick(max_records, apply=False, *, job_id=None):
     """Bound publication, reuse existing observations and never rewrite receipts."""
     if type(max_records) is not int or max_records < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_settlement_policy")
@@ -488,7 +507,8 @@ def local_settlement_tick(max_records, apply=False):
               "remote_execution_verified": False, "automatic_retry": False}
     if not ROOT.is_dir():
         return report
-    for directory in sorted(ROOT.iterdir()):
+    directories = sorted(ROOT.iterdir()) if job_id is None else [_path(job_id)]
+    for directory in directories:
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
@@ -2310,8 +2330,10 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                                     "failure_stage": "worker_spawn",
                                     "worker_spawn_reported": False})
         return {"job_id": job_id, "state": "failed", "error": "worker_spawn_failed"}
-    _retain_worker(worker)
-    (directory / "worker.pid").write_text(str(worker.pid))
+    try:
+        (directory / "worker.pid").write_text(str(worker.pid))
+    finally:
+        _retain_worker(worker, job_id)
     return {"job_id": job_id, "state": "queued"}
 
 def direct_result(job_id):
