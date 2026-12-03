@@ -33,7 +33,7 @@ test('preflight rejects unresolved or malformed external names', function () {
 });
 
 test('deployment preflight runs before pulling or stopping the active application', function () {
-    $source = file_get_contents(app_path('Jobs/ApplicationDeploymentJob.php'));
+    $source = file_get_contents(dirname(__DIR__, 2).'/app/Jobs/ApplicationDeploymentJob.php');
     $start = strpos($source, '$this->validate_external_compose_volumes_before_stop();');
     $pull = strpos($source, '$this->pull_docker_compose_images();', $start);
     $stop = strpos($source, '$this->stop_running_container(force: true);', $pull);
