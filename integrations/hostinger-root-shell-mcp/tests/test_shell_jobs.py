@@ -1484,6 +1484,54 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(evidence["local_streams_drained"])
             self.assertEqual((job / "result.json").read_bytes(), before)
 
+    def test_direct_receipt_convergence_recovers_without_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64,
+                        "legacy_receipt_store": "private_home"}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+            before = (job / "result.json").read_bytes()
+            initial = shell_jobs.direct_result(job.name)
+            self.assertEqual(initial["execution_evidence"]["remote_receipt_state"], "MISSING")
+            raw = ("MAD4B_REMOTE_RECEIPT_V1 " + job.name + " " + "b"*64 + " " + "1"*32 + " 0\n").encode()
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 0, "stdout": raw})()) as read:
+                no_budget = shell_jobs.converge_direct_receipt(job.name, initial, 0)
+                self.assertEqual(no_budget["remote_receipt_observation"]["state"], "PENDING_READBACK")
+                read.assert_not_called()
+                final = shell_jobs.converge_direct_receipt(job.name, initial, 10)
+                self.assertEqual(final["remote_receipt_observation"]["state"], "AVAILABLE")
+                self.assertEqual(final["execution_evidence"]["remote_receipt_state"], "AVAILABLE")
+                self.assertEqual(final["execution_evidence"]["application_effect_state"], "UNKNOWN")
+                self.assertEqual(read.call_args.kwargs["timeout"], 2.0)
+                self.assertNotIn("private command", str(read.call_args))
+                shell_jobs.converge_direct_receipt(job.name, final, 10)
+                read.assert_called_once()
+            self.assertEqual((job / "result.json").read_bytes(), before)
+
+    def test_direct_receipt_convergence_preserves_local_result_when_deferred(self):
+        initial = {"state": "completed", "exit_code": 0,
+                   "execution_evidence": {"remote_receipt_state": "MISSING",
+                                          "local_receipt_state": "AVAILABLE"}}
+        with patch.object(shell_jobs, "recover_remote_receipt_coordinated",
+                          return_value={"state": "UNCONFIRMED", "reason": "receipt_recovery_deferred"}) as read, \
+             patch.object(shell_jobs, "direct_result", return_value=initial):
+            result = shell_jobs.converge_direct_receipt("a"*32, initial, 0.5)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(result["execution_evidence"], initial["execution_evidence"])
+            self.assertEqual(result["remote_receipt_observation"]["state"], "PENDING_READBACK")
+            self.assertFalse(result["remote_receipt_observation"]["remote_absence_verified"])
+            self.assertEqual(read.call_args.kwargs["read_timeout"], 0.5)
+        invalid = {**initial, "execution_evidence": {"remote_receipt_state": "INVALID"}}
+        with patch.object(shell_jobs, "recover_remote_receipt_coordinated") as read:
+            self.assertEqual(shell_jobs.converge_direct_receipt("a"*32, invalid, 10)
+                             ["remote_receipt_observation"]["state"], "INVALID")
+            read.assert_not_called()
+
     def test_legacy_receipt_restart_preserves_unknown_without_cancellation(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a"*32)

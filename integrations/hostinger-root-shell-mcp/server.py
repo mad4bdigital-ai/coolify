@@ -1309,7 +1309,8 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
     """
     import uuid
     import time
-    from shell_jobs import replay_batch, start_batch, direct_result, BatchConflict, shell_request_identity
+    from shell_jobs import (replay_batch, start_batch, direct_result, BatchConflict,
+                            shell_request_identity, converge_direct_receipt)
     if not command or not command.strip():
         return {"error": "command is empty"}
     if "\x00" in command:
@@ -1358,6 +1359,8 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
                     return {**base, "state": "rejected", "error": member["admission"].get("error")}
                 result = {"state": "admission_unconfirmed"}
             if result["state"] not in ("queued", "running", "admission_unconfirmed"):
+                result = await asyncio.to_thread(converge_direct_receipt, job_id, result,
+                                                 deadline - time.monotonic())
                 return {**base, **result}
             if time.monotonic() >= deadline:
                 return {**base, **result, "wait_budget_exhausted": True,

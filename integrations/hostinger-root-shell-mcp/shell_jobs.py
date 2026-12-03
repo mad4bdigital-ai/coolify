@@ -2543,8 +2543,10 @@ def _read_stop_scope(directory, data, evidence):
         return None
 
 
-def recover_remote_receipt(job_id):
+def recover_remote_receipt(job_id, *, read_timeout=15):
     """Fetch the exact remote normal-exit record without replaying the command."""
+    if type(read_timeout) not in (int, float) or not 0 < read_timeout <= 15:
+        raise ValueError("invalid_remote_receipt_timeout")
     directory = _path(job_id)
     metadata = json.loads((directory / "status.json").read_text())
     payload = json.loads((directory / "input.json").read_text())
@@ -2570,7 +2572,7 @@ def recover_remote_receipt(job_id):
         # Older receipt-enabled jobs remain bound to their original /tmp store.
         volatile = legacy and payload.get("legacy_receipt_store") is None
         remote = subprocess.run(_remote_receipt_argv(argv, job_id, legacy=True) if volatile
-                                else _remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
+                                else _remote_receipt_argv(argv, job_id), capture_output=True, timeout=read_timeout)
         raw = remote.stdout
         scope_raw = b""
         if systemd and isinstance(raw, bytes):
@@ -2751,7 +2753,7 @@ def _receipt_recovery_candidates(now, *, directories=None):
     return sorted(candidates)
 
 
-def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt=False):
+def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt=False, read_timeout=None):
     """A per-job process lock prevents duplicate concurrent recovery reads."""
     directory = _path(job_id)
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
@@ -2815,7 +2817,8 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
         # The readback is safe to repeat after service loss. No original
         # command, cancellation, output cleanup or application effect check.
         try:
-            result = recover_remote_receipt(job_id)
+            result = (recover_remote_receipt(job_id) if read_timeout is None
+                      else recover_remote_receipt(job_id, read_timeout=read_timeout))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             result = {"state": "UNCONFIRMED", "reason": "receipt_readback_error"}
         if result.get("state") == "REMOTE_EXIT_RECORDED":
@@ -2852,7 +2855,7 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
         os.close(fd)
 
 
-def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
+def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600, *, read_timeout=None):
     """Manual and scheduled recovery share one durable gate; no replay."""
     directory = _path(job_id)
     base = {"contract": "registry.remote-command-receipt.v1", "job_id": job_id,
@@ -2877,10 +2880,13 @@ def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
         if evidence.get("remote_receipt_state") != "AVAILABLE" or receipt.read_bytes() != before:
             return {**base, "reason": "remote_receipt_integrity"}
         cached = json.loads(before)
-        if _stop_scope_followup_needed(directory, data):
+        # Direct response convergence needs the exit receipt only; leave
+        # optional stop-scope recovery to the existing maintenance path.
+        if read_timeout is None and _stop_scope_followup_needed(directory, data):
             _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True)
         return cached
-    result = _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True)
+    kwargs = {} if read_timeout is None else {"read_timeout": read_timeout}
+    result = _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True, **kwargs)
     if result is not None:
         return {**base, **result}
     # A competing read, cooldown, invalid marker or identity conflict is not
@@ -4122,6 +4128,45 @@ def direct_result(job_id):
         return {**result, "output_state": "unavailable"}
     result["output_state"] = "available"
     return result
+
+
+def converge_direct_receipt(job_id, result, remaining_seconds):
+    """One bounded, coordinated remote readback after local completion.
+
+    The existing receipt state remains compatible with historical consumers.
+    A missing local copy does not establish absence on the remote host.
+    Never replay the command, wait on another reader, or infer effects.
+    """
+    evidence = result.get("execution_evidence", {})
+    remote = evidence.get("remote_receipt_state")
+    if remote not in ("MISSING", "AVAILABLE", "INVALID"):
+        return result
+    requested = False
+    reason = None
+    # Bound the additional SSH read, not the original command. Existing
+    # per-job locking and cooldown also govern this opportunistic read.
+    budget = min(2.0, max(0.0, remaining_seconds))
+    if (remote == "MISSING" and result.get("state") in ("completed", "failed")
+            and evidence.get("local_receipt_state") == "AVAILABLE"
+            and evidence.get("failure_observation") not in ("WORKER_SPAWN_REPORTED", "RECORD_INTEGRITY")
+            and budget >= 0.1):
+        try:
+            delay = _resource_setting("SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS", 60, 1, 86400)
+            maximum = _resource_setting("SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS", 3600, delay, 31536000)
+            requested = True
+            observed = recover_remote_receipt_coordinated(job_id, delay, maximum, read_timeout=budget)
+            reason = observed.get("reason")
+            # Re-project persisted evidence; never trust a response alone.
+            result = direct_result(job_id)
+            remote = result.get("execution_evidence", {}).get("remote_receipt_state")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            reason = "receipt_readback_error"
+    observation = {"state": "PENDING_READBACK" if remote == "MISSING" else remote or "UNOBSERVED",
+                   "readback_requested": requested, "automatic_command_retry": False,
+                   "remote_absence_verified": False}
+    if reason in _RECEIPT_RECOVERY_REASONS or reason == "receipt_recovery_deferred":
+        observation["reason"] = reason
+    return {**result, "remote_receipt_observation": observation}
 
 
 def _verified_native(data):

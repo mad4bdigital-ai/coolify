@@ -419,3 +419,16 @@ New systemd admissions persist the stop-hook capture contract in both status and
 ## Operator-local release preparation transaction
 
 `prepare_deployment_release` binds an explicit transaction ID to an exact paused fence, candidate, store identity and assessment snapshot. It uses the existing admission flock, checks direct markers, repeats the retained projection, and can atomically publish a private immutable hold-only preparation record. Default invocation is read-only; apply is explicit. An identical record can be revalidated, while drift, conflicts or unavailable evidence remain blocked. Preparation is bounded to 2048 store entries; this is a conservative local scan limit, not proof of complete execution inventory. Other evidence writers do not all share this lock, so the projection is still advisory. The helper is not registered as an MCP mutation and does not authorize, consume or release a fence. Native Coolify interlock remains hold-only. Workflow and independently established remote settlement, release consumption and live qualification remain separate prerequisites.
+
+
+### Direct receipt convergence
+
+Direct shell terminal responses opportunistically reconcile a missing local copy
+of an eligible remote exit receipt using the existing per-job recovery gate and
+cooldown. Additional SSH readback is capped at two seconds and the remaining
+response wait budget; the original command is never replayed. A timeout or
+competing reader leaves the original local result and scheduled recovery intact.
+The additive `remote_receipt_observation` distinguishes `PENDING_READBACK`,
+`AVAILABLE` and `INVALID` without redefining the existing local-copy
+`remote_receipt_state` contract. It does not establish remote absence, application
+effect or descendant termination. No extra scheduler or service is required.
