@@ -98,3 +98,22 @@ render, or database regression result is available. Do not classify this
 preflight as full application/database qualification, or use it as release
 authorization. The next qualification requires an approved isolated test
 environment with a disposable database and the target-compatible test runner.
+
+## Local candidate image packaging — 2026-12-03 UTC
+
+Built locally using the exact upstream base digest and a single COPY layer:
+`FROM coollabsio/coolify@sha256:3fa2d560cb41a1761c1dc3ad2ef83f0171993041e3609a9369dda9bc381094f0`
+and `COPY --chown=9999:9999 --chmod=0644 bootstrap/helpers/parsers.php /var/www/html/bootstrap/helpers/parsers.php`.
+Build used --pull=false and --network none for build steps. The original,
+patch, and resulting parser digests were checked before build. The resulting
+local tag is `mad4b-coolify-compat:4.7.10-eaf94a59`, image ID
+`sha256:4ccaabcf06fba4ad84882b39a428c3ad91fce3dcce63917e0096d02b90596c99`.
+Independent disposable image probes verified PHP syntax, exact candidate
+SHA-256, owner/group 9999:9999, permissions 0644 and configured user www-data.
+Durable job: 25ab6460f82c49399a4d5687c5162e93.
+
+This is a local, unqualified candidate image, not a deployed release. No
+registry push, service replacement, migration or authorization was performed.
+Full applicationParser/database qualification and live OAuth continuity
+remain outstanding. The local image identity is an observation, not a claim
+of reproducible bit-for-bit image IDs on other builders.
