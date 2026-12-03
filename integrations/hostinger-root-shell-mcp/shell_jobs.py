@@ -1924,6 +1924,50 @@ def recover_remote_receipt(job_id):
         temp.unlink(missing_ok=True)
 
 
+_RECEIPT_RECOVERY_REASONS = frozenset((
+    "unsupported_or_conflicting_job_identity", "remote_receipt_unavailable",
+    "remote_invocation_conflict", "remote_invocation_unconfirmed",
+    "remote_receipt_conflict", "receipt_readback_error"))
+
+
+def _receipt_recovery_progress(directory):
+    """Validate retained scheduling metadata; never infer execution or current eligibility."""
+    base = {"contract": "registry.receipt-recovery-observation.v1",
+            "execution_verified": False, "automatic_retry": False}
+    path = directory / "receipt-recovery.json"
+    try:
+        if path.is_symlink():
+            raise ValueError("invalid_recovery_marker")
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+            raise ValueError("invalid_recovery_marker")
+        with path.open("rb") as handle:
+            raw = handle.read(8193)
+        if len(raw) > 8192:
+            raise ValueError("invalid_recovery_marker")
+        record = json.loads(raw)
+        if (not isinstance(record, dict)
+                or record.get("contract") != "registry.receipt-recovery-progress.v1"
+                or record.get("job_id") != directory.name
+                or record.get("automatic_command_retry") is not False
+                or type(record.get("attempts")) is not int or record["attempts"] < 1
+                or type(record.get("next_due")) not in (int, float)
+                or not 0 <= record["next_due"] < float("inf")
+                or record.get("state") not in ("READBACK_PENDING", "RECOVERED",
+                                               "IDENTITY_CONFLICT", "DEFERRED")):
+            raise ValueError("invalid_recovery_marker")
+        reason = record.get("reason")
+        if reason is not None and (not isinstance(reason, str) or reason not in _RECEIPT_RECOVERY_REASONS):
+            raise ValueError("invalid_recovery_reason")
+        return {**base, "state": record["state"], "attempts": record["attempts"],
+                "next_due_unix": record["next_due"], "last_reason": reason,
+                "reason_state": "RECORDED" if reason else "NOT_RETAINED"}
+    except FileNotFoundError:
+        return {**base, "state": "NO_RETAINED_PROGRESS"}
+    except (OSError, ValueError, TypeError, OverflowError, UnicodeError):
+        return {**base, "state": "INVALID_OR_UNAVAILABLE_PROGRESS"}
+
+
 def _receipt_recovery_candidates(now):
     """Discover only terminal or orphaned receipt-capable jobs, no remote calls."""
     candidates = []
@@ -2034,6 +2078,9 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
         else:
             state = "DEFERRED"
         record["state"] = state
+        reason = result.get("reason")
+        if isinstance(reason, str) and reason in _RECEIPT_RECOVERY_REASONS:
+            record["reason"] = reason
         _write(marker, record)
         return result if include_receipt else {"job_id": job_id, "state": state}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -3441,6 +3488,8 @@ def _historical_evidence_rows():
                          "application_effect_state": effect,
                          "local_receipt_state": evidence.get("local_receipt_state", receipt),
                          "remote_receipt_capable": receipt_capable,
+                         "receipt_recovery_progress": (_receipt_recovery_progress(directory)
+                             if receipt_capable else {"state": "NOT_APPLICABLE"}),
                          "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                          "worker_failure_observation": _project_worker_failure(data),
                          "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
@@ -3475,6 +3524,21 @@ def _historical_evidence_rows():
             # Expose the exact existing expectation for operator review.
             # Do not reopen a verifier, infer completion or issue a readback.
             row["next_evidence_route"] = "bound_readback_expectation_review"
+        binding = row["historical_batch_binding"]
+        candidate = row.get("historical_manifest_candidates", {})
+        row["acceptance_reconstruction"] = {
+            "state": ("BOUND_EXPECTATION_AVAILABLE" if context["state"] == "BOUND_READBACK_EXPECTATION"
+                      else "EVIDENCE_INTEGRITY_REVIEW" if (
+                          row["next_evidence_route"] == "record_integrity_review"
+                          or binding["state"] == "BATCH_UNAVAILABLE"
+                          or candidate.get("state") == "INDEX_INCOMPLETE")
+                      else "EXACT_REQUEST_WITHOUT_PREDICATE" if (
+                          binding.get("direct_request_identity_state") == "EXACT_REQUEST_MATCHED")
+                      else "BATCH_MEMBERSHIP_WITHOUT_PREDICATE" if binding["state"] == "BATCH_MEMBER_MATCHED"
+                      else "MEMBERSHIP_CANDIDATE_WITHOUT_BOUND_PREDICATE" if (
+                          candidate.get("state") == "UNIQUE_MEMBERSHIP_CANDIDATE")
+                      else "EXTERNAL_ACCEPTANCE_EVIDENCE_REQUIRED"),
+            "historical_effect_verified": False, "automatic_retry": False}
     return rows
 
 

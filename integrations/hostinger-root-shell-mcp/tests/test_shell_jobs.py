@@ -805,6 +805,11 @@ class DurableJobTests(unittest.TestCase):
             read.assert_called_once_with("a"*32)
             progress = json.loads((Path(tmp) / ("a"*32) / "receipt-recovery.json").read_text())
             self.assertEqual(progress["next_due"], 160)
+            self.assertEqual(progress["reason"], "remote_receipt_unavailable")
+            observation = shell_jobs._receipt_recovery_progress(Path(tmp) / ("a"*32))
+            self.assertEqual(observation["last_reason"], "remote_receipt_unavailable")
+            self.assertEqual(observation["attempts"], 1)
+            self.assertFalse(observation["execution_verified"])
             self.assertFalse(progress["automatic_command_retry"])
             self.assertFalse((Path(tmp) / ("b"*32) / "receipt-recovery.json").exists())
             with patch.object(shell_jobs, "resource_status", return_value=capacity), \
@@ -814,6 +819,34 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(shell_jobs.receipt_recovery_tick(4, 60, 3600)[0]["state"], "IDENTITY_CONFLICT")
                 read.assert_called_once()
             self.assertEqual(shell_jobs._receipt_recovery_candidates(100000), [])
+
+    def test_receipt_recovery_progress_is_stable_and_validates_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ("a"*32)
+            directory.mkdir()
+            marker = directory / "receipt-recovery.json"
+            self.assertEqual(shell_jobs._receipt_recovery_progress(directory)["state"],
+                             "NO_RETAINED_PROGRESS")
+            record = {"contract": "registry.receipt-recovery-progress.v1",
+                      "job_id": directory.name, "attempts": 2, "next_due": 160,
+                      "state": "DEFERRED", "automatic_command_retry": False}
+            marker.write_text(json.dumps(record))
+            before = marker.read_bytes()
+            with patch.object(shell_jobs.time, "time", return_value=100):
+                first = shell_jobs._receipt_recovery_progress(directory)
+            with patch.object(shell_jobs.time, "time", return_value=200):
+                second = shell_jobs._receipt_recovery_progress(directory)
+            self.assertEqual(first, second)
+            self.assertEqual(first["reason_state"], "NOT_RETAINED")
+            self.assertEqual(before, marker.read_bytes())
+            record["job_id"] = "b"*32
+            marker.write_text(json.dumps(record))
+            self.assertEqual(shell_jobs._receipt_recovery_progress(directory)["state"],
+                             "INVALID_OR_UNAVAILABLE_PROGRESS")
+            marker.unlink()
+            marker.symlink_to(directory / "missing")
+            self.assertEqual(shell_jobs._receipt_recovery_progress(directory)["state"],
+                             "INVALID_OR_UNAVAILABLE_PROGRESS")
 
     def test_local_direct_compaction_preserves_both_output_paths_and_receipts(self):
         import hashlib
@@ -2452,6 +2485,8 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(aggregate["reasons"][accounting["reason"]]["storage_reservation_bytes"],
                              accounting["storage_reservation_bytes"])
             self.assertFalse(first["items"][0]["remote_process_tree_verified"])
+            self.assertEqual(first["items"][0]["acceptance_reconstruction"]["state"],
+                             "EXTERNAL_ACCEPTANCE_EVIDENCE_REQUIRED")
             self.assertEqual(second["items"][0]["job_id"], "b"*32)
             self.assertEqual(second["items"][0]["local_reservation_accounting"]["state"], "NOT_RESERVED")
             self.assertEqual(second["items"][0]["local_reservation_accounting"]["storage_reservation_bytes"], 0)
