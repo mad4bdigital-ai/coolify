@@ -77,6 +77,11 @@ def deployment_observation():
     states = health["state_counts"]
     active_jobs = max(states.get("queued", 0) + states.get("running", 0),
                       executions.get("ACCEPTED", 0) + executions.get("RUNNING_REPORTED", 0))
+    active_identities = health.get("active_job_identities", {
+        "state": "UNAVAILABLE", "items": [], "observed_count": 0, "truncated": False})
+    # State and execution counts can refer to different jobs; the same-scan
+    # union provides an exact observed count when available.
+    active_jobs = max(active_jobs, active_identities["observed_count"])
     unknown = executions.get("UNKNOWN", 0)
     active_tasks = (sum(snapshot["task_states"].get(state, 0)
                         for state in ("dispatching", "running")) if snapshot is not None else None)
@@ -110,6 +115,7 @@ def deployment_observation():
     return {"contract": "registry.deployment-observation.v1",
             "execution_continuity": {"state": continuity_state,
                                      "local_observation_complete": observations_complete,
+                                     "active_job_identities": active_identities,
                                      "remote_settlement_verified": False},
             "execution_evidence_debt": {"state": evidence_state,
                                         "unknown_execution_jobs": unknown,
