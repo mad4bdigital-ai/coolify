@@ -35,6 +35,14 @@ def cache_budget_plan(compute):
             "cgroup_high_limited": high_limited}
 
 
+def discovery_budget_partition(compute):
+    """Split the existing discovery allowance; do not add a memory pool."""
+    plan = cache_budget_plan(compute)
+    inventory = plan["discovery_bytes"] // 2
+    return {"directory_inventory_bytes": inventory,
+            "settlement_hint_bytes": plan["discovery_bytes"] - inventory}
+
+
 class StaticSourceMemo:
     """Bound immutable, exact-content results across registered source functions."""
 

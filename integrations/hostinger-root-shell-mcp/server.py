@@ -1338,7 +1338,8 @@ async def run_registry_service(transport="streamable-http"):
     poll_seconds = float(os.environ.get("REGISTRY_WORKFLOW_POLL_SECONDS", "2"))
     if not 0 < poll_seconds < float("inf"):
         raise ValueError("invalid_workflow_poll_seconds")
-    from shell_jobs import remote_retention_loop, receipt_recovery_loop, local_compaction_loop, _resource_setting, wait_owned_workers
+    from shell_jobs import (remote_retention_loop, receipt_recovery_loop, local_compaction_loop,
+                            _resource_setting, wait_owned_workers, MaintenanceDirectoryInventory)
     retention_interval = _resource_setting("SHELL_REMOTE_RETENTION_INTERVAL_SECONDS", 0, 0, 86400)
     retention_age = _resource_setting("SHELL_REMOTE_RETENTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     retention_streams = _resource_setting("SHELL_REMOTE_RETENTION_STREAMS_PER_TICK", 4, 1, 1000)
@@ -1352,12 +1353,13 @@ async def run_registry_service(transport="streamable-http"):
     compaction_streams = _resource_setting("SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK", 16, 1, 1000)
     from remote_transport import readback_semantic_identity, observe_site_dependencies
     maintenance_stop = threading.Event()
+    maintenance_inventory = MaintenanceDirectoryInventory()
     coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity, observe_dependencies=observe_site_dependencies))
-    maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams, stop_event=maintenance_stop))
+    maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams, stop_event=maintenance_stop, inventory=maintenance_inventory))
                    if retention_interval else None)
-    recovery = (asyncio.create_task(receipt_recovery_loop(recovery_interval, recovery_reads, recovery_delay, recovery_max_delay, stop_event=maintenance_stop))
+    recovery = (asyncio.create_task(receipt_recovery_loop(recovery_interval, recovery_reads, recovery_delay, recovery_max_delay, stop_event=maintenance_stop, inventory=maintenance_inventory))
                 if recovery_interval else None)
-    compaction = (asyncio.create_task(local_compaction_loop(compaction_interval, compaction_age, compaction_streams, stop_event=maintenance_stop))
+    compaction = (asyncio.create_task(local_compaction_loop(compaction_interval, compaction_age, compaction_streams, stop_event=maintenance_stop, inventory=maintenance_inventory))
                   if compaction_interval else None)
     running = [task for task in (coordinator, maintenance, recovery, compaction) if task is not None]
 

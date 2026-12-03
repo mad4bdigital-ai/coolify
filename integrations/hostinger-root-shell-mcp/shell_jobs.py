@@ -818,12 +818,55 @@ def _local_settlement_inputs(directory, *, read_scope=None):
     return tuple(_read_evidence_json(directory / name, read_scope) for name in ("status.json", "result.json"))
 
 
+class MaintenanceDirectoryInventory:
+    """One optional, complete name inventory; never a source of job evidence."""
+
+    def __init__(self):
+        self.signature = None
+        self.names = ()
+
+    def clear(self):
+        self.signature = None
+        self.names = ()
+
+    @staticmethod
+    def root_signature(info):
+        return (ROOT, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+    def observe(self, signature, budget, names, stop_event):
+        # Include room for string objects, tuple references and sort workspace.
+        # The budget is estimated, not an RSS measurement.
+        from sys import getsizeof
+        used = getsizeof(self.names) + sum(getsizeof(name) for name in self.names)
+        if budget <= 0 or used > budget or self.signature != signature:
+            self.clear()
+        if budget <= 0:
+            return None
+        if self.signature == signature:
+            return self.names
+        selected = []
+        estimated = getsizeof(selected)
+        for name in names():
+            estimated += getsizeof(name) + 3 * getsizeof(None)
+            if estimated > budget:
+                return None
+            selected.append(name)
+        if stop_event is not None and stop_event.is_set():
+            return None
+        if self.root_signature(ROOT.stat()) != signature:
+            return None
+        self.names = tuple(sorted(selected))
+        self.signature = signature
+        return self.names
+
+
 class MaintenanceDiscoveryCursor:
     """Bound expensive evidence discovery; keep only a volatile directory cursor."""
 
-    def __init__(self):
+    def __init__(self, inventory=None):
         self.root_identity = None
         self.after = ""
+        self.inventory = MaintenanceDirectoryInventory() if inventory is None else inventory
         self.reset_observation()
 
     def reset_observation(self):
@@ -833,12 +876,18 @@ class MaintenanceDiscoveryCursor:
 
     def directories(self, max_units, stop_event=None):
         import heapq
+        from bisect import bisect_right
+        from cache_budget import discovery_budget_partition
 
         self.reset_observation()
+        compute = local_compute_capacity()
+        budget = discovery_budget_partition(compute)["directory_inventory_bytes"]
+        if budget <= 0:
+            self.inventory.clear()
         if stop_event is not None and stop_event.is_set():
             self.partial = True
             return
-        slots = optional_background_slots(local_compute_capacity())
+        slots = optional_background_slots(compute)
         if not slots:
             self.partial = True
             return
@@ -848,8 +897,9 @@ class MaintenanceDiscoveryCursor:
             identity = (ROOT, root.st_dev, root.st_ino)
             if identity != self.root_identity:
                 self.root_identity, self.after = identity, ""
-            with os.scandir(ROOT) as entries:
-                def names():
+
+            def names():
+                with os.scandir(ROOT) as entries:
                     for entry in entries:
                         self.enumerated += 1
                         if stop_event is not None and stop_event.is_set():
@@ -861,9 +911,20 @@ class MaintenanceDiscoveryCursor:
                                 yield entry.name
                         except (OSError, ValueError):
                             continue
+
+            inventory = self.inventory.observe(
+                self.inventory.root_signature(root), budget, names, stop_event)
+            if inventory is None:
                 page = heapq.nsmallest(limit + 1, names(),
                                        key=lambda name: (name <= self.after, name))
+            else:
+                offset = bisect_right(inventory, self.after)
+                count = min(len(inventory), limit + 1)
+                page = inventory[offset:offset + count]
+                if len(page) < count:
+                    page += inventory[:count - len(page)]
         except FileNotFoundError:
+            self.inventory.clear()
             return
         self.partial = self.partial or len(page) > limit
         for name in page[:limit]:
@@ -895,12 +956,13 @@ class SettlementDiscoveryCache:
     def entry_limit(self):
         return self.MAX_ENTRIES if self.adaptive_limit is None else self.adaptive_limit
 
-    def configure(self, compute):
+    def configure(self, compute, *, shared_inventory=False):
         """Bound optional hints by observed local memory, not worker admission."""
-        from cache_budget import cache_budget_plan
+        from cache_budget import cache_budget_plan, discovery_budget_partition
         plan = cache_budget_plan(compute)
-        limit = min(self.ADAPTIVE_MAX_ENTRIES,
-                    plan["discovery_bytes"] // self.ESTIMATED_ENTRY_BYTES)
+        budget = (discovery_budget_partition(compute)["settlement_hint_bytes"]
+                  if shared_inventory else plan["discovery_bytes"])
+        limit = min(self.ADAPTIVE_MAX_ENTRIES, budget // self.ESTIMATED_ENTRY_BYTES)
         self.adaptive_limit, self.budget_reason = limit, plan["reason"]
         if limit == 0:
             self.entries.clear()
@@ -2549,10 +2611,10 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observat
     return [report for report in reports if report is not None]
 
 
-async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay, *, stop_event=None):
+async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay, *, stop_event=None, inventory=None):
     """Service-owned recovery; no independent daemon or queue."""
     delay = interval
-    discovery = MaintenanceDiscoveryCursor()
+    discovery = MaintenanceDiscoveryCursor(inventory)
     while True:
         await asyncio.sleep(delay)
         if stop_event is not None and stop_event.is_set():
@@ -2940,13 +3002,13 @@ def settlement_schedule(base, previous, report, compute):
     return base, "RESOURCE_OBSERVATION_UNAVAILABLE"
 
 
-async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_event=None):
+async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_event=None, inventory=None):
     """Reuse one service-owned loop; use independent maintenance deadlines."""
     global _discovery_cache_observation
     settlement_interval = compaction_interval = checkpoint_interval = interval
     discovery = SettlementDiscoveryCache()
-    settlement_cursor = MaintenanceDiscoveryCursor()
-    compaction_cursor = MaintenanceDiscoveryCursor()
+    settlement_cursor = MaintenanceDiscoveryCursor(inventory)
+    compaction_cursor = MaintenanceDiscoveryCursor(inventory)
     next_settlement = time.monotonic() + interval
     next_compaction = next_checkpoint = next_settlement
     while True:
@@ -2962,7 +3024,7 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_
                     compute_before = {}
                 from cache_budget import configure_advisory_caches
                 configure_advisory_caches(compute_before, role="service_owner")
-                discovery.configure(compute_before)
+                discovery.configure(compute_before, shared_inventory=True)
                 settlement = await asyncio.to_thread(_run_optional_maintenance, local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery,
                                                      _discovery=settlement_cursor, _stop_event=stop_event,
@@ -3113,10 +3175,10 @@ def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None, _observa
     return reports
 
 
-async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams, *, stop_event=None):
+async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams, *, stop_event=None, inventory=None):
     """Service-owned, serial, explicitly enabled maintenance; no retry of claims."""
     delay = interval_seconds
-    discovery = MaintenanceDiscoveryCursor()
+    discovery = MaintenanceDiscoveryCursor(inventory)
     while True:
         await asyncio.sleep(delay)
         if stop_event is not None and stop_event.is_set():
