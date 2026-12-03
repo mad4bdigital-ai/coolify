@@ -33,7 +33,8 @@ class ShutdownSettlementTests(unittest.TestCase):
         async def service():
             events.append("service")
             raise RuntimeError("fixture")
-        def settle(limit, apply):
+        def settle(limit, apply, *, trigger):
+            self.assertEqual(trigger, "shutdown")
             self.assertEqual((limit, apply), (16, True))
             events.append("settlement")
             return {"persisted": 1}
@@ -59,7 +60,7 @@ class ShutdownSettlementTests(unittest.TestCase):
                 shell_jobs, "_resource_setting", return_value=16), patch.object(
                 shell_jobs, "local_settlement_tick", side_effect=OSError("fixture")) as settle:
             main()
-        settle.assert_called_once_with(16, True)
+        settle.assert_called_once_with(16, True, trigger="shutdown")
 
 
 class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
