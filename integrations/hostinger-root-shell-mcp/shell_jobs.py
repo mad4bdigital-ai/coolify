@@ -529,7 +529,70 @@ def _local_settlement_inputs(directory):
     return tuple(json.loads((directory / name).read_text()) for name in ("status.json", "result.json"))
 
 
-def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None):
+class SettlementDiscoveryCache:
+    """Process-local discovery hints, never evidence or reservation authority."""
+
+    MAX_ENTRIES = 4096
+    FULL_SCAN_EVERY = 4
+
+    def __init__(self):
+        self.entries = {}
+        self.cycles = 0
+        self.root = None
+
+    def begin(self, root):
+        if self.root != root or self.cycles >= self.FULL_SCAN_EVERY - 1:
+            self.entries.clear()
+            self.cycles = 0
+            self.root = root
+        self.cycles += 1
+
+    @staticmethod
+    def signature(directory):
+        try:
+            identity = directory.lstat()
+            if not stat.S_ISDIR(identity.st_mode):
+                return None
+            stamps = [(identity.st_dev, identity.st_ino)]
+            for name in ("status.json", "result.json"):
+                value = (directory / name).lstat()
+                if not stat.S_ISREG(value.st_mode):
+                    return None
+                stamps.append((value.st_dev, value.st_ino, value.st_mode, value.st_size,
+                               value.st_mtime_ns, value.st_ctime_ns))
+            return tuple(stamps)
+        except (OSError, ValueError):
+            return None
+
+    def matches(self, directory, signature):
+        key = directory.name
+        if signature is not None and self.entries.get(key) == signature:
+            return True
+        self.entries.pop(key, None)
+        return False
+
+    def remember(self, directory, before):
+        if (before is not None and len(self.entries) < self.MAX_ENTRIES
+                and self.signature(directory) == before):
+            self.entries[directory.name] = before
+
+
+def _static_settlement_exclusion(directory, metadata, receipt):
+    """Only exclusions determined by receipt/status, not live worker state."""
+    if (not isinstance(metadata, dict) or not isinstance(receipt, dict)
+            or metadata.get("job_id") != directory.name
+            or receipt.get("job_id", directory.name) != directory.name
+            or receipt.get("state") not in ("completed", "failed", "timed_out", "cancelled",
+                                           "interrupted", "recovery_required")):
+        return False
+    if (receipt["state"] != "failed" or receipt.get("local_worker_exit_verified") is not False
+            or receipt.get("failure_stage") != "worker_runtime"):
+        return True
+    return _project_worker_failure(receipt)["state"] == "HISTORICAL_DETAIL_UNAVAILABLE"
+
+
+def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None,
+                          discovery_cache=None):
     """Bound publication, reuse existing observations and never rewrite receipts."""
     if type(max_records) is not int or max_records < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_settlement_policy")
@@ -541,14 +604,26 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None
               "remote_execution_verified": False, "automatic_retry": False}
     if not ROOT.is_dir():
         return report
+    cache = discovery_cache if trigger == "periodic" and job_id is None else None
+    if cache is not None:
+        cache.begin(ROOT)
+        report.update(discovery_checked=0, discovery_unchanged=0, discovery_scope="periodic_static_exclusions")
     directories = sorted(ROOT.iterdir()) if job_id is None else [_path(job_id)]
     for directory in directories:
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
+            signature = cache.signature(directory) if cache is not None else None
+            if cache is not None:
+                if cache.matches(directory, signature):
+                    report["discovery_unchanged"] += 1
+                    continue
+                report["discovery_checked"] += 1
             metadata, receipt = _local_settlement_inputs(directory)
             observed = _observe_failed_worker_reservation(directory, metadata, receipt)
             state = observed.get("settlement_evidence_state")
+            if cache is not None and state is None and _static_settlement_exclusion(directory, metadata, receipt):
+                cache.remember(directory, signature)
             if state == "PERSISTED":
                 report["already_persisted"] += 1
             elif state == "INVALID":
@@ -2084,18 +2159,21 @@ def settlement_schedule(base, previous, report, compute):
 async def local_compaction_loop(interval, min_age_seconds, max_streams):
     """Reuse one service-owned loop; keep compaction on its original cadence."""
     settlement_interval = interval
+    discovery = SettlementDiscoveryCache()
     next_settlement = time.monotonic() + interval
     next_compaction = next_settlement
     while True:
         await asyncio.sleep(max(0, min(next_settlement, next_compaction) - time.monotonic()))
         if time.monotonic() >= next_settlement:
             try:
-                settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True, trigger="periodic")
+                settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
+                                                     trigger="periodic", discovery_cache=discovery)
                 compute = await asyncio.to_thread(local_compute_capacity)
                 settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
                 logging.getLogger(__name__).info(
-                    "local settlement records=%s next_seconds=%s reason=%s",
-                    settlement["persisted"], settlement_interval, reason)
+                    "local settlement records=%s next_seconds=%s reason=%s checked=%s unchanged=%s",
+                    settlement["persisted"], settlement_interval, reason,
+                    settlement["discovery_checked"], settlement["discovery_unchanged"])
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 settlement_interval = interval
                 logging.getLogger(__name__).warning(
