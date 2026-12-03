@@ -62,6 +62,32 @@ class ReadbackAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.acceptance_contract_context("query_inventory")["family"], "inventory")
         self.assertEqual(adapter.acceptance_contract_context("site_root")["parameters"], [])
 
+    def test_readback_inspector_preserves_request_and_authority(self):
+        original = dict(REQUEST)
+        with patch("remote_transport.remote_wpcli", new=AsyncMock()) as reader:
+            result = adapter.inspect_readback_request_contract(original, 30)
+            reader.assert_not_awaited()
+        self.assertEqual(result["state"], "CONTRACT_SHAPE_VALIDATED")
+        self.assertEqual(result["registered_contract"]["family"], "inventory")
+        self.assertEqual(original, REQUEST)
+        for field in ("execution_performed", "execution_authorized", "request_modified",
+                      "automatic_retry", "provider_validation_performed", "authorization_verified"):
+            self.assertFalse(result[field])
+
+    def test_readback_inspector_reports_only_known_shape_errors(self):
+        for request, reason in [
+            ({**REQUEST, "operation": "private-unknown"}, "operation_not_allowed"),
+            ({**REQUEST, "timeout_seconds": 0}, "invalid_readback_timeout"),
+            ({**REQUEST, "private-extra": "private-value"}, "invalid_readback_item"),
+            ({**REQUEST, "expected_payload_bytes": -1}, "invalid_expected_payload_bytes"),
+        ]:
+            with self.subTest(reason=reason):
+                result = adapter.inspect_readback_request_contract(request)
+                self.assertEqual(result["state"], "INVALID")
+                self.assertEqual(result["reason"], reason)
+                self.assertNotIn("private", str(result))
+                self.assertFalse(result["automatic_retry"])
+
     def test_legacy_classification_uses_registered_catalog(self):
         self.assertTrue(adapter.is_registered_durable_readback("core_version"))
         self.assertFalse(adapter.is_registered_durable_readback("unknown"))

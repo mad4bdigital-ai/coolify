@@ -70,6 +70,30 @@ def validate_assessment_request(operation, default_timeout_seconds=None):
         validate_readback_timeout(default_timeout_seconds)
 
 
+def inspect_readback_request_contract(request, default_timeout_seconds=None):
+    """Inspect the registered assessment input shape without I/O or admission.
+
+    A valid shape does not establish provider-specific argument validity,
+    resource existence, authorization, or the outcome of an earlier request.
+    """
+    base = {"contract": "registry.readback-request-contract-inspection.v1",
+            "execution_performed": False, "execution_authorized": False,
+            "request_modified": False, "automatic_retry": False,
+            "provider_validation_performed": False}
+    try:
+        validate_assessment_request(request, default_timeout_seconds)
+        context = acceptance_contract_context(request["operation"])
+    except ValueError as exc:
+        allowed = {"invalid_readback_item", "operation_not_allowed",
+                   "invalid_readback_timeout", "invalid_expected_payload_bytes"}
+        reason = str(exc) if str(exc) in allowed else "readback_shape_validation_failed"
+        return {**base, "state": "INVALID", "reason": reason}
+    except (TypeError, KeyError):
+        return {**base, "state": "INVALID", "reason": "readback_shape_validation_failed"}
+    return {**base, "state": "CONTRACT_SHAPE_VALIDATED", "registered_contract": context,
+            "authorization_verified": False}
+
+
 def acceptance_contract_context(operation):
     """Local registered contract descriptor, independent of timeout policy."""
     from remote_transport import readback_operation_spec

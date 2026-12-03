@@ -878,6 +878,13 @@ def get_registry_deployment_status() -> dict:
 
 
 @server.tool()
+def inspect_readback_request_contract(request: dict, default_timeout_seconds: int | None = None) -> dict:
+    """Inspect a new readback's registered assessment shape; no provider I/O or admission."""
+    from readback_operations import inspect_readback_request_contract as inspect
+    return inspect(request, default_timeout_seconds)
+
+
+@server.tool()
 def get_readback_operation_catalog() -> dict:
     """Discover registered native bulk readbacks and effective default timeouts."""
     from remote_transport import list_readback_operations

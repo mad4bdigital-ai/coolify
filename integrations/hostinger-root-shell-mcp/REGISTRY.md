@@ -31,6 +31,7 @@ commands, inspect credentials or establish authorization.
 | `inspect_native_request_contract` | Registered native adapter arguments |
 | `inspect_shell_request_contract` | Existing single-shell identity contract |
 | `inspect_shell_batch_contract` | Batch member input shape and explicit timeout values |
+| `inspect_readback_request_contract` | Registered assessment input shape; provider validation remains separate |
 
 A validated contract is not an admission decision. For shell requests, the
 reported effective direct timeout follows the existing bounded identity contract;
