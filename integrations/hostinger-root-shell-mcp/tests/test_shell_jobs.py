@@ -344,7 +344,9 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "completed"})
                 shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "completed"})
             cache = shell_jobs.SettlementDiscoveryCache()
-            cache.configure({"available_memory_bytes": 256 * 1024**2 + 2 * 80 * 2048})
+            # The unified budget now reserves 20% for source memoization
+            # and 5% for JSON projections; choose a two-entry discovery budget.
+            cache.configure({"available_memory_bytes": 256 * 1024**2 + 2 * 96 * 2048})
             first = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
             self.assertEqual(first["discovery_cache"]["retained_entries"], 2)
             second = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
