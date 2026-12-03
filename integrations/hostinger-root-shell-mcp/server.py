@@ -4,6 +4,7 @@ Do not expose this MCP server directly; place it behind the OAuth proxy.
 Each invocation is a fresh remote bash process (not a persistent terminal).
 """
 import asyncio
+import threading
 import logging
 import base64
 import binascii
@@ -1350,16 +1351,18 @@ async def run_registry_service(transport="streamable-http"):
     compaction_age = _resource_setting("SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS", 86400, 1, 315360000)
     compaction_streams = _resource_setting("SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK", 16, 1, 1000)
     from remote_transport import readback_semantic_identity, observe_site_dependencies
+    maintenance_stop = threading.Event()
     coordinator = asyncio.create_task(autonomous_loop(start_shell_batch, start_readback_batch, poll_seconds, submit_native=_submit_native_workflow_batch, observe_remote=observe, identify_readback=readback_semantic_identity, observe_dependencies=observe_site_dependencies))
-    maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams))
+    maintenance = (asyncio.create_task(remote_retention_loop(retention_interval, retention_age, retention_streams, stop_event=maintenance_stop))
                    if retention_interval else None)
-    recovery = (asyncio.create_task(receipt_recovery_loop(recovery_interval, recovery_reads, recovery_delay, recovery_max_delay))
+    recovery = (asyncio.create_task(receipt_recovery_loop(recovery_interval, recovery_reads, recovery_delay, recovery_max_delay, stop_event=maintenance_stop))
                 if recovery_interval else None)
-    compaction = (asyncio.create_task(local_compaction_loop(compaction_interval, compaction_age, compaction_streams))
+    compaction = (asyncio.create_task(local_compaction_loop(compaction_interval, compaction_age, compaction_streams, stop_event=maintenance_stop))
                   if compaction_interval else None)
     running = [task for task in (coordinator, maintenance, recovery, compaction) if task is not None]
 
     async def stop_background():
+        maintenance_stop.set()
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
@@ -1368,8 +1371,9 @@ async def run_registry_service(transport="streamable-http"):
         # Uvicorn has stopped accepting HTTP connections before sending
         # lifespan.shutdown. Stop service-owned scheduling and give owned
         # workers a bounded opportunity to publish their existing receipts.
-        # A cancelled to_thread operation may still be finishing; this is
-        # advisory drainage, not a global admission or remote completion lock.
+        # Cancelled to_thread operations may still finish their current unit;
+        # the cooperative stop event closes later maintenance admission. This
+        # is advisory drainage, not a remote completion lock.
         await stop_background()
         observation = await wait_owned_workers(drain_grace)
         logging.getLogger("uvicorn.error").info("registry_shutdown_drain %s", observation)

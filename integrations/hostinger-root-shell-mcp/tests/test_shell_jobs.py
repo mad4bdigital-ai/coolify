@@ -235,6 +235,61 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs._settlement_publication_observation(
                 {"finished_at": "1970-01-01T00:00:02+00:00"}, "shutdown")["receipt_age_seconds"], 8)
 
+    def test_optional_maintenance_shutdown_before_and_during_sampling(self):
+        import threading
+        stop = threading.Event()
+        cycle = {}
+        with patch.object(shell_jobs, "_optional_maintenance_slots") as slots, \
+             patch.object(shell_jobs, "local_compaction_tick") as tick:
+            stop.set()
+            self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 60, 2, True,
+                              _cycle=cycle, _shutdown=stop))
+            slots.assert_not_called()
+            tick.assert_not_called()
+            self.assertEqual(cycle["state"], "STOPPING")
+            stop.clear()
+            def sample():
+                stop.set()
+                return 2
+            slots.side_effect = sample
+            self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 60, 2, True,
+                              _cycle=cycle, _shutdown=stop))
+            tick.assert_not_called()
+            self.assertEqual(cycle["state"], "STOPPING")
+            self.assertFalse(shell_jobs._optional_maintenance_lock.locked())
+
+    def test_maintenance_shutdown_revokes_unused_wave_budget(self):
+        import threading
+        stop = threading.Event()
+        capacity = {"capacity_available": True, "local_active_worker_count": 0,
+                    "compute": {"effective_cpu_count": 4, "host_load_1m": 2,
+                                "available_memory_bytes": 1024**3}}
+        with patch.object(shell_jobs, "_optional_maintenance_slots", return_value=2), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity):
+            admit = shell_jobs._maintenance_wave_admission(stop)
+            self.assertTrue(admit())
+            stop.set()
+            self.assertFalse(admit())
+
+    def test_receipt_recovery_shutdown_preserves_completed_wave(self):
+        import threading
+        stop = threading.Event()
+        capacity = {"capacity_available": True, "local_active_worker_count": 0,
+                    "compute": {"effective_cpu_count": 4, "host_load_1m": 3,
+                                "available_memory_bytes": 1024**3}}
+        candidates = [(i, format(i+1, "032x"), 0) for i in range(4)]
+        def recover(*args):
+            stop.set()
+            return {"state": "RECOVERED"}
+        cycle = {}
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_recover_receipt_once", side_effect=recover) as read:
+            self.assertEqual(shell_jobs.receipt_recovery_tick(4, _observation=cycle,
+                             _stop_event=stop), [{"state": "RECOVERED"}])
+            read.assert_called_once()
+            self.assertEqual(cycle["state"], "STOPPING")
+
     def test_maintenance_pressure_backoff_is_bounded_and_resets(self):
         for base, previous, state, expected in (
             (300, 300, "RESOURCE_DEFERRED", 600),
