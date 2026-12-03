@@ -361,6 +361,33 @@ def _validate(tasks, max_parallel, readback_retries, catalog):
         raise ValueError("dependency_cycle")
 
 
+def describe_acceptance_plan(tasks, max_parallel, readback_retries, catalog):
+    """Explain validated acceptance coverage before any task is submitted."""
+    from native_operations import acceptance_context
+    _validate(tasks, max_parallel, readback_retries, catalog)
+    result = {}
+    for task in tasks:
+        kind = task["kind"]
+        if kind == "native":
+            result[task["id"]] = acceptance_context(
+                {k: v for k, v in task["args"].items() if k != "timeout_seconds"})
+            continue
+        predicate = task.get("verification") if kind == "shell" else None
+        if predicate is not None:
+            args = predicate["args"]
+            expected = predicate["expected_stdout_sha256"]
+        else:
+            args = task["args"]
+            expected = task.get("expected_stdout_sha256")
+        result[task["id"]] = {
+            "state": "EXPLICIT_READBACK_PREDICATE" if expected is not None else "REGISTERED_READBACK_ONLY",
+            "source": "workflow_intent", "operation": args["operation"],
+            "readback_request_sha256": jobs._batch_request_digest(_batch_identity("readback", args)),
+            **({"expected_stdout_sha256": expected} if expected is not None else {}),
+            "effect_verified": False, "execution_performed": False, "automatic_retry": False}
+    return result
+
+
 def discover_dependencies(tasks, max_parallel, readback_retries, catalog):
     """Infer only exact, uniquely produced registered readback dependencies.
 

@@ -19,6 +19,22 @@ REQUEST = {"operation": "artifact_delivery", "target_id": "fixture", "scope_id":
 
 
 class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_acceptance_context_matches_native_predicate_receipt(self):
+        request = self.row_request()
+        with patch.object(application, "reconcile_row", new=AsyncMock(side_effect=[
+                self.row_result(request, "update"), self.row_result(request, "inspect")])) as transport:
+            context = native.acceptance_context(request)
+            transport.assert_not_awaited()
+            receipt = await native.execute(request)
+        self.assertEqual(context["acceptance_sha256"], receipt["acceptance_sha256"])
+        self.assertEqual(context["predicate_count"], 1)
+        self.assertFalse(context["effect_verified"])
+        self.assertNotIn("private-value", json.dumps(context))
+        self.assertNotEqual(native.acceptance_context({**request, "expected_row_digest": "0"*64})[
+            "acceptance_sha256"], context["acceptance_sha256"])
+        self.assertEqual(native.acceptance_context(REQUEST)["state"], "ACCEPTANCE_INTENT_DERIVED")
+        self.assertTrue(all(spec["acceptance_intent_model"] == "registered" for spec in native.catalog().values()))
+
     async def test_real_chunk_assembly_and_verified_receipt(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MIGRATION_CHUNK_WORKSPACE": tmp}):
             put_chunk(Path(tmp), DIGEST, 0, DATA, DIGEST)

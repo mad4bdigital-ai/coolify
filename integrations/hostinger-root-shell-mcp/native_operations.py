@@ -4,6 +4,7 @@ Registered adapters reuse existing transport and authorization boundaries.
 No client-selected callable, arbitrary path, or credential is accepted.
 """
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -98,7 +99,9 @@ async def _execute_artifact(request):
 _ADAPTERS = {
     "artifact_delivery": {
         "spec": _artifact_catalog()["artifact_delivery"], "validate": _validate_artifact,
-        "execute": _execute_artifact, "verify": _verify_artifact},
+        "execute": _execute_artifact, "verify": _verify_artifact,
+        "acceptance_intent": lambda request: [{"expected_sha256": request["artifact_sha256"],
+                                                "filename": request["filename"]}]},
 }
 _ADAPTERS.update(application_operations.adapters())
 
@@ -111,7 +114,9 @@ _ADAPTERS["coolify_deployment_readback"] = {
              "effect": "provider_readback", "automatic_retry": False},
     "validate": coolify_provider.validate, "execute": coolify_provider.execute,
     "verify": coolify_provider.verify, "ready": coolify_provider.configured,
-    "admission_block": lambda: coolify_provider.admission_block()}
+    "admission_block": lambda: coolify_provider.admission_block(),
+    "acceptance_intent": lambda request: [{"deployment_uuid": request["deployment_uuid"],
+        "expected_commit": request["expected_commit"], "required_status": "finished"}]}
 
 
 def ready(operation):
@@ -182,9 +187,32 @@ def effect_footprint(request):
     return model(request) if model else {"concurrency_class": "opaque", "exclusive_resources": [], "produces": []}
 
 
+def acceptance_context(request):
+    """Derive a non-executing acceptance summary from the registered adapter.
+
+    Never echo row values, commands, paths, or predicates. The digest binds
+    the exact intended predicate; it is not an observed result.
+    """
+    validate(request)
+    adapter = _ADAPTERS[request["operation"]]
+    model = adapter.get("acceptance_intent")
+    base = {"operation": request["operation"], "acceptance": adapter["spec"]["acceptance"],
+            "source": "registered_native_adapter", "effect_verified": False,
+            "execution_performed": False, "automatic_retry": False}
+    if model is None:
+        return {**base, "state": "ACCEPTANCE_MODEL_UNAVAILABLE"}
+    predicates = model(request)
+    if not isinstance(predicates, list) or not predicates:
+        raise ValueError("invalid_native_acceptance_model")
+    encoded = json.dumps(predicates, sort_keys=True, separators=(",", ":")).encode()
+    return {**base, "state": "ACCEPTANCE_INTENT_DERIVED", "predicate_count": len(predicates),
+            "acceptance_sha256": hashlib.sha256(encoded).hexdigest()}
+
+
 def catalog():
     return {name: {**adapter["spec"], "effect_model": (
-                "registered" if "effect_model" in adapter else "opaque")}
+                "registered" if "effect_model" in adapter else "opaque"),
+                "acceptance_intent_model": "registered" if "acceptance_intent" in adapter else "unavailable"}
             for name, adapter in _ADAPTERS.items()}
 
 

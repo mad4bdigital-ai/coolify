@@ -263,4 +263,5 @@ def adapters():
     for adapter in definitions.values():
         adapter["execute"] = partial(execute, dispatch=adapter["execute"])
         adapter["verify"] = verified_receipt
+        adapter["acceptance_intent"] = _predicates
     return definitions

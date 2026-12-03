@@ -943,12 +943,13 @@ def get_adaptive_workflow_operation_catalog() -> dict:
 def preview_adaptive_workflow_dependencies(tasks: list[dict], max_parallel: int | None = None,
                                            readback_retries: int = 1) -> dict:
     """Preview exact producer/readback edges without saving, executing or echoing task arguments."""
-    from adaptive_workflow import discover_dependencies
+    from adaptive_workflow import discover_dependencies, describe_acceptance_plan
     from remote_transport import list_readback_operations
     try:
         catalog = {item["operation"]: item for item in list_readback_operations()["operations"]}
         planned, edges = discover_dependencies(tasks, max_parallel, readback_retries, catalog)
         return {"contract": "registry.workflow-dependency-discovery.v1", "inferred_edges": edges,
+                "acceptance_plan": describe_acceptance_plan(planned, max_parallel, readback_retries, catalog),
                 "dependencies": {task["id"]: task.get("depends_on", []) for task in planned},
                 "execution_performed": False, "remote_discovery_performed": False}
     except ValueError as exc:

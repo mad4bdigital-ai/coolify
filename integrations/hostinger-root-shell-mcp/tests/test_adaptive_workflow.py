@@ -711,6 +711,16 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(self.calls[0], self.calls[1])
 
+    async def test_acceptance_plan_distinguishes_predicate_and_plain_readback(self):
+        tasks = [write("a"), read("b")]
+        plan = w.describe_acceptance_plan(tasks, None, 0, CATALOG)
+        self.assertEqual(plan["a"]["state"], "EXPLICIT_READBACK_PREDICATE")
+        self.assertEqual(plan["a"]["expected_stdout_sha256"], DIGEST)
+        self.assertEqual(plan["b"]["state"], "REGISTERED_READBACK_ONLY")
+        self.assertNotIn("expected_stdout_sha256", plan["b"])
+        self.assertFalse(plan["a"]["effect_verified"])
+        self.assertEqual(self.calls, [])
+
     async def test_bound_shell_dispatch_expectation_requires_exact_active_claim(self):
         self.create([write("a")])
         seen = []
