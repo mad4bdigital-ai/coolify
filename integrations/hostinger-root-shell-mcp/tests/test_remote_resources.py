@@ -388,6 +388,68 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(changed["volume_source_paths_complete"])
         self.assertTrue(all(row["state"] == "CHANGED" for row in changed["dependency_observations"]))
 
+    async def test_volume_metadata_keeps_attachment_evidence_separate(self):
+        import json
+        rows = [self.row(mounts=[{"Type": "volume", "Source": "", "Destination": "/data",
+                                 "Name": "volume-a"}])]
+        receipt = self.receipt(rows)
+        pair = json.loads(receipt["stdout"])
+        pair["volume_metadata"] = {"state": "OBSERVED", "items": [
+            {"Name": "volume-a", "Driver": "local", "Mountpoint": "/fixture/tree"}]}
+        receipt["stdout"] = json.dumps(pair)
+        result = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt),
+            paths=["/fixture/tree"], volume_names=["volume-a"])
+        self.assertEqual(result["state"], "OBSERVED")
+        metadata = result["volume_metadata_observation"]
+        self.assertEqual(metadata["state"], "OBSERVED")
+        self.assertEqual(metadata["unresolved_names"], [])
+        self.assertEqual(metadata["items"], [{"name": "volume-a", "driver": "local",
+            "mountpoint": "/fixture/tree", "mountpoint_observed": True}])
+        self.assertFalse(metadata["attachment_paths_verified"])
+        self.assertFalse(result["volume_source_paths_complete"])
+        self.assertEqual(result["containers"][0]["mounts"][0]["source"], "")
+        self.assertEqual({row["kind"]: row["state"] for row in result["dependency_observations"]},
+                         {"path": "NO_OBSERVED_MATCH", "volume": "MATCH_OBSERVED"})
+        self.assertFalse(result["dependency_absence_verified"])
+
+    async def test_volume_metadata_partial_and_invalid_results_preserve_inventory(self):
+        import json
+        rows = [self.row(mounts=[{"Type": "volume", "Source": "", "Destination": "/data",
+                                 "Name": name} for name in ("volume-a", "volume-b")])]
+        good = {"Name": "volume-a", "Driver": "local", "Mountpoint": "/fixture/a"}
+        empty = {"Name": "volume-b", "Driver": "other", "Mountpoint": ""}
+        for items, state, unresolved in (
+                ([good], "PARTIAL", ["volume-b"]),
+                ([good, empty], "PARTIAL", ["volume-b"]),
+                ([good, good], "UNAVAILABLE", ["volume-a", "volume-b"]),
+                ([{**good, "Name": "unrequested"}], "UNAVAILABLE", ["volume-a", "volume-b"]),
+                ([{**good, "Mountpoint": "relative"}], "UNAVAILABLE", ["volume-a", "volume-b"]),
+                ([{**good, "Driver": ""}], "UNAVAILABLE", ["volume-a", "volume-b"])):
+            with self.subTest(state=state, items=items):
+                receipt = self.receipt(rows)
+                pair = json.loads(receipt["stdout"])
+                pair["volume_metadata"] = {"state": "OBSERVED", "items": items}
+                receipt["stdout"] = json.dumps(pair)
+                result = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt))
+                self.assertEqual(result["state"], "OBSERVED")
+                self.assertEqual(result["container_count"], 1)
+                self.assertEqual(result["volume_metadata_observation"]["state"], state)
+                self.assertEqual(result["volume_metadata_observation"]["unresolved_names"], unresolved)
+                self.assertFalse(result["volume_metadata_observation"]["attachment_paths_verified"])
+                self.assertFalse(result["volume_source_paths_complete"])
+
+    async def test_volume_metadata_unavailable_or_unneeded_is_explicit(self):
+        mount = {"Type": "volume", "Source": "", "Destination": "/data", "Name": "volume-a"}
+        missing = await rr.observe_root_docker_inventory(AsyncMock(
+            return_value=self.receipt([self.row(mounts=[mount])])))
+        self.assertEqual(missing["volume_metadata_observation"]["state"], "UNAVAILABLE")
+        self.assertEqual(missing["volume_metadata_observation"]["unresolved_names"], ["volume-a"])
+        known = await rr.observe_root_docker_inventory(AsyncMock(
+            return_value=self.receipt([self.row(mounts=[{**mount, "Source": "/fixture/a"}])])))
+        self.assertEqual(known["volume_metadata_observation"]["state"], "NOT_NEEDED")
+        self.assertTrue(known["volume_source_paths_complete"])
+        self.assertFalse(known["dependency_absence_verified"])
+
     async def test_missing_volume_source_does_not_relax_other_mount_validation(self):
         mount = {"Type": "volume", "Source": "", "Destination": "/data", "Name": "native-volume"}
         for invalid in ({**mount, "Name": None}, {**mount, "Source": "relative"},
