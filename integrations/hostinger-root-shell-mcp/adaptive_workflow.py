@@ -133,6 +133,7 @@ def deployment_observation():
                                         "unknown_workflow_tasks": uncertain_tasks,
                                         "jobs_with_evidence_gaps": health["jobs_with_evidence_gaps"],
                                         "counts_may_overlap": True},
+            "workflow_failure_summary": snapshot.get("failure_summary") if snapshot is not None else None,
             "application_effect_verification": {"state": "NOT_EVALUATED",
                                                 "verified": False},
             "scope": "local_advisory_snapshot", "observed_at_epoch": time.time(),
@@ -1816,6 +1817,7 @@ def _record_wave(entry, elapsed, report, outcome):
 def _checkpoint_and_wave_telemetry():
     """Local-only aggregate; does not refresh receipts, dispatch or alter plans."""
     states, closures, kinds, reasons = Counter(), Counter(), Counter(), Counter()
+    failure_counts = Counter()
     plans = invalid = ready_tasks = attempts = enabled = 0
     records = []
     base = jobs.ROOT / "_workflows"
@@ -1839,6 +1841,7 @@ def _checkpoint_and_wave_telemetry():
             for record in records:
                 plans += 1
                 nodes = record["nodes"]
+                failure_counts.update(_failure_summary(record)["counts"])
                 closures[_closure({node["state"] for node in record["nodes"].values()})] += 1
                 enabled += bool(record.get("autorun", {}).get("enabled"))
                 for task in record["intent"]["tasks"]:
@@ -1857,6 +1860,9 @@ def _checkpoint_and_wave_telemetry():
             "checkpoint_snapshot": {"readable_plans": plans, "invalid_plans": invalid,
                 "complete": invalid == 0, "closures": dict(closures), "task_states": dict(states),
                 "task_kinds": dict(kinds), "node_reasons": dict(reasons),
+                "failure_summary": {**_failure_summary({"nodes": {}}),
+                    "counts": dict(sorted(failure_counts.items())),
+                    "observation_complete": invalid == 0},
                 "ready_tasks": ready_tasks, "attempts": attempts, "autorun_enabled_plans": enabled},
             "wave_metrics": {"scope": "current_process_since_start", "duration_unit": "seconds",
                 "duration_bucket_upper_bounds": list(_DURATION_BUCKETS), "buckets_cumulative": False,
@@ -2207,6 +2213,7 @@ def _reconcile_inactive_plan(directory):
             _save(directory, record)
             _wake_scheduler()
         return {"plan_id": record["plan_id"], "revision": record["revision"],
+                "failure_summary": _failure_summary(record),
                 "reconciliation": {"state": "RECEIPTS_REFRESHED" if changed else "NO_NEW_EVIDENCE",
                                    "observed_tasks": len(active), "changed_tasks": changed,
                                    "checkpoint_changed": bool(changed),
