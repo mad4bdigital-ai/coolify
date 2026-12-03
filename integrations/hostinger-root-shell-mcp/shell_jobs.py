@@ -1333,7 +1333,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     publication_ages = []
     scan_started = _admission_clock()
     for directory in _capacity_job_directories(exclude_job_id=exclude_job_id):
+        row_started = _admission_clock()
         metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
+        row_read_ns = (time.perf_counter_ns() - row_started) if row_started is not None else None
         observed_activity = None
         if status_valid and receipt_valid:
             if observe_pressure:
@@ -1348,6 +1350,16 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     pressure_age = age if pressure_age is None else min(pressure_age, age)
         disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid,
                                                observed_activity=observed_activity)
+        if row_started is not None:
+            if not status_valid or not receipt_valid:
+                category = "invalid"
+            elif receipt is None:
+                category = "pending_receipt"
+            elif disposition["state"] == "NOT_RESERVED":
+                category = "settled"
+            else:
+                category = "retained_receipt"
+            _observe_reservation_profile(category, row_read_ns, time.perf_counter_ns() - row_started)
         if disposition["state"] == "NOT_RESERVED":
             if observe_pressure and disposition.get("settlement_evidence_state") == "PERSISTED":
                 publication = disposition.get("publication_observation", {})
@@ -3034,6 +3046,20 @@ from contextvars import ContextVar
 _admission_profile = ContextVar("admission_profile", default=None)
 _admission_profile_lock = threading.Lock()
 _admission_profile_totals = {}
+_RESERVATION_PROFILE_CLASSES = ("invalid", "pending_receipt", "settled", "retained_receipt")
+
+
+def _observe_reservation_profile(category, read_ns, total_ns):
+    profile = _admission_profile.get()
+    if profile is None or category not in _RESERVATION_PROFILE_CLASSES:
+        return
+    row = profile.setdefault("_reservation_rows", {}).setdefault(
+        category, {"records": 0, "read_ns": 0, "total_ns": 0})
+    row["records"] += 1
+    row["read_ns"] += max(0, read_ns)
+    row["total_ns"] += max(0, total_ns)
+
+
 _ADMISSION_STAGES = ("lock_wait", "locked_total", "retention", "capacity_total",
                      "reservation_scan", "compute_capacity", "intent_persistence",
                      "worker_spawn", "worker_registration")
@@ -3055,6 +3081,13 @@ def _publish_admission_profile(profile):
         return
     with _admission_profile_lock:
         for stage, elapsed in profile.items():
+            if stage == "_reservation_rows":
+                classes = _admission_profile_totals.setdefault(stage, {})
+                for category, values in elapsed.items():
+                    row = classes.setdefault(category, {"records": 0, "read_ns": 0, "total_ns": 0})
+                    for key in row:
+                        row[key] += values[key]
+                continue
             row = _admission_profile_totals.setdefault(stage, {"samples": 0, "total_ns": 0, "max_ns": 0})
             row["samples"] += 1
             row["total_ns"] += elapsed
@@ -3064,7 +3097,10 @@ def _publish_admission_profile(profile):
 def admission_profile_snapshot():
     with _admission_profile_lock:
         return {"contract": "registry.admission-critical-path.v1",
-                "scope": "opt_in_current_process", "stages": copy.deepcopy(_admission_profile_totals),
+                "scope": "opt_in_current_process",
+                "stages": {stage: dict(row) for stage, row in _admission_profile_totals.items()
+                           if stage in _ADMISSION_STAGES},
+                "reservation_rows": copy.deepcopy(_admission_profile_totals.get("_reservation_rows", {})),
                 "nested_stages_not_additive": True, "execution_authorized": False,
                 "live_policy_changed": False}
 
