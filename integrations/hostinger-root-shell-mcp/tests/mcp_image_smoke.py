@@ -61,6 +61,10 @@ async def smoke():
                 missing_receipt = response(await session.call_tool("get_shell_remote_receipt",
                     {"job_id": "invalid"}))
                 assert missing_receipt["error"] == "remote_receipt_unavailable"
+                absent_receipt = response(await session.call_tool("get_shell_remote_receipt",
+                    {"job_id": "f" * 32}))
+                assert absent_receipt["error"] == "remote_receipt_unavailable"
+                assert absent_receipt["automatic_retry"] is False
                 missing_remote_job = response(await session.call_tool("observe_shell_remote_state",
                     {"job_id": "invalid"}))
                 assert missing_remote_job["error"] == "remote_job_observation_unavailable"

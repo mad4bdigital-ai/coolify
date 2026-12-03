@@ -1065,14 +1065,23 @@ def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
             "remote_process_tree_verified": False, "application_effect_verified": False}
     if type(base_delay) is not int or type(max_delay) is not int or not 1 <= base_delay <= max_delay:
         raise ValueError("invalid_receipt_recovery_settings")
+    # A missing or foreign job cannot become a new recovery claim.
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("job_not_observed")
+    for name in ("status.json", "input.json"):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("job_evidence_unavailable")
     receipt = directory / "remote-receipt.json"
     if receipt.exists() or receipt.is_symlink():
         if receipt.is_symlink():
             return {**base, "reason": "remote_receipt_integrity"}
+        before = receipt.read_bytes()
         data = status(job_id, include_logs=False)
-        if data.get("execution_evidence", {}).get("remote_receipt_state") != "AVAILABLE":
+        evidence = data.get("execution_evidence", {})
+        if evidence.get("remote_receipt_state") != "AVAILABLE" or receipt.read_bytes() != before:
             return {**base, "reason": "remote_receipt_integrity"}
-        return json.loads(receipt.read_text())
+        return json.loads(before)
     result = _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True)
     if result is not None:
         return {**base, **result}

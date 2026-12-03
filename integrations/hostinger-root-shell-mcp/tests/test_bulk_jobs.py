@@ -25,6 +25,8 @@ class BulkJobTests(unittest.TestCase):
         job_id = "e" * 32
         directory = shell_jobs.ROOT / job_id
         directory.mkdir()
+        (directory / "status.json").write_text("{}")
+        (directory / "input.json").write_text("{}")
         unavailable = {"state": "UNCONFIRMED", "reason": "remote_receipt_unavailable"}
         with patch.object(shell_jobs, "recover_remote_receipt", return_value=unavailable) as read, \
                 patch.object(shell_jobs.time, "time", return_value=1000):
@@ -36,12 +38,45 @@ class BulkJobTests(unittest.TestCase):
             self.assertFalse(second["automatic_retry"])
             read.assert_called_once_with(job_id)
 
+    def test_missing_job_cannot_create_recovery_state(self):
+        job_id = "d" * 32
+        with patch.object(shell_jobs, "recover_remote_receipt") as read:
+            with self.assertRaisesRegex(ValueError, "job_not_observed"):
+                shell_jobs.recover_remote_receipt_coordinated(job_id)
+            self.assertFalse((shell_jobs.ROOT / job_id).exists())
+            directory = shell_jobs.ROOT / job_id
+            directory.mkdir()
+            with self.assertRaisesRegex(ValueError, "job_evidence_unavailable"):
+                shell_jobs.recover_remote_receipt_coordinated(job_id)
+            self.assertFalse((directory / "receipt-recovery.json").exists())
+            read.assert_not_called()
+
+    def test_manual_receipt_recovery_rejects_changed_stored_receipt(self):
+        job_id = "c" * 32
+        directory = shell_jobs.ROOT / job_id
+        directory.mkdir()
+        (directory / "status.json").write_text("{}")
+        (directory / "input.json").write_text("{}")
+        receipt = directory / "remote-receipt.json"
+        receipt.write_text('{"state":"REMOTE_EXIT_RECORDED"}')
+        def changed(*args, **kwargs):
+            receipt.write_text('{"state":"changed"}')
+            return {"execution_evidence": {"remote_receipt_state": "AVAILABLE"}}
+        with patch.object(shell_jobs, "status", side_effect=changed), patch.object(
+                shell_jobs, "recover_remote_receipt") as read:
+            result = shell_jobs.recover_remote_receipt_coordinated(job_id)
+            self.assertEqual(result["reason"], "remote_receipt_integrity")
+            self.assertEqual(result["state"], "UNCONFIRMED")
+            read.assert_not_called()
+
     def test_manual_receipt_recovery_shares_inflight_lock(self):
         import fcntl
         import os
         job_id = "f" * 32
         directory = shell_jobs.ROOT / job_id
         directory.mkdir()
+        (directory / "status.json").write_text("{}")
+        (directory / "input.json").write_text("{}")
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)

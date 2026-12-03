@@ -16,3 +16,6 @@ Observed on 2026-12-03, before this change: 2,001 jobs, 2 active jobs, 34 unknow
 
 ## Checkpoint protocol
 Record immutable HEAD, CI result, scope, observed time, counts, changed files, exact verification results, unresolved blockers and next eligible action. Do not treat a clean CI result as a live deployment or use an unavailable receipt as authority to repeat a command. Respect provider and platform access restrictions. Maintain one existing Registry execution architecture; do not create parallel execution services. Review deployment status separately before any cutover.
+
+## Follow-up: manual recovery image contract
+CI run 47000267637 built the image and failed the MCP tool smoke because the manual handler referenced a service-local settings import. Commit 48d565d59a8b4fc8d6a680dcdcea9b0b28258a1f imports the existing settings validator in the handler and adds a handler regression test. Preserve the missing-job error contract. Reject missing or symlinked job records before creating recovery progress. Reuse a stored receipt only after validated projection and stable byte readback. The previous failure is not evidence of a production worker failure; the change remains source-only pending CI and controlled deployment.
