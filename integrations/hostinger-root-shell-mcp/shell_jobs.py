@@ -1027,12 +1027,70 @@ def optional_background_slots(compute):
     return min(max(0, math.floor(cpu - load)), memory // (64 * 1024**2))
 
 
+def _cpu_pressure_delta(before, after, psi):
+    """Visible Linux aggregate counters; do not include guest ticks twice."""
+    if (len(before) != 8 or len(after) != 8
+            or any(type(v) is not int or v < 0 for v in (*before, *after))
+            or type(psi) not in (int, float) or not math.isfinite(psi) or not 0 <= psi <= 100):
+        return None
+    delta = [b - a for a, b in zip(before, after)]
+    total = sum(delta)
+    if total <= 0 or min(delta) < 0:
+        return None
+    return {"host_cpu_pct": 100 * sum(delta[i] for i in (0, 1, 2, 5, 6)) / total,
+            "cpu_steal_pct": 100 * delta[7] / total, "cpu_psi_some_avg10": psi}
+
+
+def sample_optional_cpu_pressure():
+    """Sample only in the optional background thread, never on the request path."""
+    def counters():
+        with Path("/proc/stat").open() as f:
+            parts = f.readline().split()
+        if not parts or parts[0] != "cpu":
+            raise ValueError("invalid_cpu_counters")
+        return tuple(map(int, parts[1:9]))
+    try:
+        start = time.monotonic()
+        before = counters()
+        time.sleep(.25)
+        after = counters()
+        if not .2 <= time.monotonic() - start <= 2:
+            return None
+        with Path("/proc/pressure/cpu").open() as f:
+            fields = f.readline().split()
+        if not fields or fields[0] != "some":
+            return None
+        values = [v.split("=", 1)[1] for v in fields[1:] if v.startswith("avg10=")]
+        if len(values) != 1:
+            return None
+        return _cpu_pressure_delta(before, after, float(values[0]))
+    except (OSError, ValueError, TypeError, IndexError, OverflowError):
+        return None
+
+
+def optional_cpu_pressure_block(observation):
+    """Conservative initial optional-work thresholds; not a CPU quota."""
+    limits = (("cpu_steal_pct", 20, "hypervisor_cpu_steal_pressure"),
+              ("host_cpu_pct", 50, "cpu_headroom_insufficient"),
+              ("cpu_psi_some_avg10", 22, "cpu_stall_pressure"))
+    if not isinstance(observation, dict) or any(
+            type(observation.get(k)) not in (int, float)
+            or not math.isfinite(observation[k]) or not 0 <= observation[k] <= 100
+            for k, _, _ in limits):
+        return "cpu_pressure_observation_unavailable"
+    return next((reason for k, limit, reason in limits if observation[k] >= limit), None)
+
+
 def _run_optional_maintenance(callback, *args, **kwargs):
     """One service-owned background cycle at a time; never wait for the lock."""
     if not _optional_maintenance_lock.acquire(blocking=False):
         return None
     try:
         if not optional_background_slots(local_compute_capacity()):
+            return None
+        reason = optional_cpu_pressure_block(sample_optional_cpu_pressure())
+        if reason is not None:
+            logging.getLogger(__name__).info("optional maintenance deferred reason=%s", reason)
             return None
         return callback(*args, **kwargs)
     finally:
@@ -1334,6 +1392,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         result["pressure_admission"] = {
             "baseline_target": baseline, "adjusted_target": target,
             "optional_background_slots": optional_background_slots(result.get("compute") or {}),
+            "optional_background_slots_scope": "load_memory_estimate_before_cpu_pressure",
             "optional_background_busy": _optional_maintenance_lock.locked(),
             "dampening_active": target < baseline,
             "admission_deferred": _pressure_admission_block(result) is not None,

@@ -995,12 +995,46 @@ class DurableJobTests(unittest.TestCase):
     def test_optional_background_gate_defers_and_reuses_existing_cycle(self):
         compute = {"effective_cpu_count": 8, "host_load_1m": 8, "available_memory_bytes": 1024**3}
         with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+             patch.object(shell_jobs, "sample_optional_cpu_pressure", return_value={"host_cpu_pct": 10, "cpu_steal_pct": 0, "cpu_psi_some_avg10": 1}), \
              patch.object(shell_jobs, "local_compaction_tick", return_value={"attempted_streams": 0}) as tick:
             self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 60, 2, True))
             tick.assert_not_called()
             compute["host_load_1m"] = 1
             self.assertEqual(shell_jobs._run_optional_maintenance(tick, 60, 2, True), {"attempted_streams": 0})
             tick.assert_called_once_with(60, 2, True)
+
+    def test_cpu_pressure_delta_excludes_idle_iowait_and_guest(self):
+        before = (100, 100, 100, 100, 100, 100, 100, 100)
+        after = (120, 100, 110, 140, 110, 100, 105, 115)
+        self.assertEqual(shell_jobs._cpu_pressure_delta(before, after, 4),
+                         {"host_cpu_pct": 35, "cpu_steal_pct": 15, "cpu_psi_some_avg10": 4})
+        self.assertIsNone(shell_jobs._cpu_pressure_delta(before, before, 4))
+        self.assertIsNone(shell_jobs._cpu_pressure_delta(before, (99, *after[1:]), 4))
+        self.assertIsNone(shell_jobs._cpu_pressure_delta(before, after, float("nan")))
+
+    def test_optional_cpu_pressure_thresholds(self):
+        healthy = {"host_cpu_pct": 10, "cpu_steal_pct": 0, "cpu_psi_some_avg10": 1}
+        self.assertIsNone(shell_jobs.optional_cpu_pressure_block(healthy))
+        for key, value, reason in (
+            ("host_cpu_pct", 50, "cpu_headroom_insufficient"),
+            ("cpu_steal_pct", 20, "hypervisor_cpu_steal_pressure"),
+            ("cpu_psi_some_avg10", 22, "cpu_stall_pressure")):
+            with self.subTest(key=key):
+                self.assertEqual(shell_jobs.optional_cpu_pressure_block(dict(healthy, **{key: value})), reason)
+        for observation in (None, {}, dict(healthy, host_cpu_pct=True),
+                            dict(healthy, cpu_steal_pct=float("inf"))):
+            self.assertEqual(shell_jobs.optional_cpu_pressure_block(observation),
+                             "cpu_pressure_observation_unavailable")
+
+    def test_optional_gate_checks_pressure_even_with_load_headroom(self):
+        compute = {"effective_cpu_count": 8, "host_load_1m": 1, "available_memory_bytes": 1024**3}
+        with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+             patch.object(shell_jobs, "sample_optional_cpu_pressure", return_value={"host_cpu_pct": 89, "cpu_steal_pct": 0, "cpu_psi_some_avg10": 1}) as sample, \
+             patch.object(shell_jobs, "local_compaction_tick") as tick:
+            self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 60, 2, True))
+            sample.assert_called_once()
+            tick.assert_not_called()
+        self.assertFalse(shell_jobs._optional_maintenance_lock.locked())
 
     def test_optional_background_cycles_do_not_overlap(self):
         compute = {"effective_cpu_count": 8, "host_load_1m": 1, "available_memory_bytes": 1024**3}
@@ -1016,6 +1050,7 @@ class DurableJobTests(unittest.TestCase):
     def test_optional_background_lock_releases_on_exception(self):
         compute = {"effective_cpu_count": 8, "host_load_1m": 1, "available_memory_bytes": 1024**3}
         with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+             patch.object(shell_jobs, "sample_optional_cpu_pressure", return_value={"host_cpu_pct": 10, "cpu_steal_pct": 0, "cpu_psi_some_avg10": 1}), \
              patch.object(shell_jobs, "receipt_recovery_tick", side_effect=ValueError("fixture")) as tick:
             with self.assertRaisesRegex(ValueError, "fixture"):
                 shell_jobs._run_optional_maintenance(tick, 4)
