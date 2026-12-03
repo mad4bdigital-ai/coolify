@@ -3116,6 +3116,36 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
             self.assertEqual(result["catalog_context"]["family"], "wpcli")
 
+    def test_prepare_historical_verification_batch_binds_exact_requests(self):
+        args = {"target_id": "private-target", "scope_id": "private-scope",
+                "operation": "core_version"}
+        digest = shell_jobs._batch_request_digest(shell_jobs.batch_request_identity("readback", [args]))
+        group = {"group_sha256": "a"*64, "operation": "core_version",
+                 "verification_request_sha256": digest, "expected_stdout_sha256": "b"*64,
+                 "job_ids": ["c"*32]}
+        snapshot = "d"*64
+        page = {"state": "OBSERVED", "snapshot_consistent": True, "snapshot": snapshot,
+                "verification_grouping": {"groups": [group]}, "items": []}
+        selection = {"group_sha256": group["group_sha256"], "operation": args}
+        with patch.object(shell_jobs, "historical_evidence_page", return_value=page), \
+                patch.object(shell_jobs, "start_batch", side_effect=AssertionError("dispatch")):
+            result, requests = shell_jobs.prepare_historical_verification_batch(snapshot, [selection])
+            self.assertEqual(result["state"], "PREPARED")
+            self.assertEqual(requests, [args])
+            self.assertNotIn("private", json.dumps(result))
+            self.assertFalse(result["execution_dispatched"])
+            self.assertFalse(result["historical_effect_verified"])
+            repeat, _ = shell_jobs.prepare_historical_verification_batch(snapshot, [selection])
+            self.assertEqual(repeat["verification_batch_id"], result["verification_batch_id"])
+            wrong, operations = shell_jobs.prepare_historical_verification_batch(snapshot,
+                [{**selection, "operation": {**args, "scope_id": "other-scope"}}])
+            self.assertEqual(wrong["reason"], "verification_request_identity_conflict")
+            self.assertEqual(operations, [])
+            duplicate, _ = shell_jobs.prepare_historical_verification_batch(snapshot, [selection, selection])
+            self.assertEqual(duplicate["reason"], "verification_group_unavailable_or_duplicate")
+            stale, _ = shell_jobs.prepare_historical_verification_batch("e"*64, [selection])
+            self.assertEqual(stale["reason"], "historical_snapshot_unconfirmed")
+
     def test_historical_verification_groups_require_same_bound_predicate(self):
         def row(job, request, expected, state="BOUND_PREDICATE_REVIEW"):
             return {"job_id": job, "historical_verification_plan": {

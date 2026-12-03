@@ -574,3 +574,15 @@ separate even when operation names match. Receipt recovery and integrity
 review take priority. Grouping is advisory and grants no execution, receipt
 reuse, or settlement authority. Parameter reconstruction uses the registered
 readback facade, preserving the core/application dependency boundary.
+
+
+### Explicit historical verification batch submission
+
+The snapshot-bound grouping supports an explicit preview/apply interface over the
+existing scoped readback batch entrypoint. Each selected group must supply its
+registered request arguments and match the original bound request digest exactly.
+The deterministic batch identifier binds ordered groups and request identity;
+submission uses existing scoped preflight, admission and replay behavior. No
+historical command is replayed and no admission result proves historical effect.
+Arguments and stream content are omitted from the new response. The caller must
+supply matching request arguments; opaque historical jobs remain outside dispatch.

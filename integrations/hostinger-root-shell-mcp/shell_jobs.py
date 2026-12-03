@@ -6043,6 +6043,57 @@ def _historical_verification_groups(rows):
             "historical_effect_verified": False, "automatic_retry": False}
 
 
+def prepare_historical_verification_batch(snapshot, selections, after="", limit=100):
+    """Prepare only explicitly selected, exact immutable readback predicates.
+
+    Return an internal request list separately from the redacted projection.
+    No new acceptance criterion, provider access, or original replay.
+    """
+    base = {"contract": "registry.historical-verification-batch.v1",
+            "state": "UNCONFIRMED", "execution_dispatched": False,
+            "historical_effect_verified": False, "original_claim_released": False,
+            "automatic_retry": False}
+    if (not isinstance(snapshot, str) or len(snapshot) != 64
+            or any(c not in "0123456789abcdef" for c in snapshot)
+            or not isinstance(selections, list) or not 1 <= len(selections) <= 64):
+        return {**base, "reason": "invalid_verification_selection"}, []
+    try:
+        from readback_operations import inspect_readback_request_contract
+        page = historical_evidence_page(after=after, limit=limit, snapshot=snapshot)
+        if page["state"] != "OBSERVED" or not page["snapshot_consistent"] or page["snapshot"] != snapshot:
+            return {**base, "reason": "historical_snapshot_unconfirmed"}, []
+        groups = {group["group_sha256"]: group for group in page["verification_grouping"]["groups"]}
+        selected = {}
+        for item in selections:
+            if not isinstance(item, dict) or set(item) != {"group_sha256", "operation"}:
+                return {**base, "reason": "invalid_verification_selection"}, []
+            group_id = item["group_sha256"]
+            group = groups.get(group_id)
+            if group is None or group_id in selected:
+                return {**base, "reason": "verification_group_unavailable_or_duplicate"}, []
+            args = item["operation"]
+            if (inspect_readback_request_contract(args)["state"] != "CONTRACT_SHAPE_VALIDATED"
+                    or args["operation"] != group["operation"]
+                    or _batch_request_digest(batch_request_identity("readback", [args]))
+                    != group["verification_request_sha256"]):
+                return {**base, "reason": "verification_request_identity_conflict"}, []
+            selected[group_id] = args
+        ordered = [groups[key] for key in sorted(selected)]
+        requests = [selected[group["group_sha256"]] for group in ordered]
+        digest = _batch_request_digest(batch_request_identity("readback", requests))
+        batch_id = _batch_request_digest(["registry.historical-verification-batch.v1",
+            ordered, digest])[:32]
+        original_batches = {row.get("historical_batch_binding", {}).get("batch_id")
+                            for row in page["items"]}
+        if batch_id in original_batches:
+            return {**base, "reason": "verification_batch_not_independent"}, []
+        return {**base, "state": "PREPARED", "snapshot": snapshot,
+                "verification_batch_id": batch_id, "request_sha256": digest,
+                "groups": ordered, "operation_count": len(requests)}, requests
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {**base, "reason": "verification_preparation_unavailable"}, []
+
+
 def historical_evidence_page(after="", limit=100, snapshot=""):
     """Optimistically validate a complete projection and bind every page to it.
 

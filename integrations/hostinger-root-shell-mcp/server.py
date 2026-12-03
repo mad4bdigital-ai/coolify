@@ -893,6 +893,37 @@ def list_unresolved_execution_evidence(after: str = "", limit: int = 100,
 
 
 @server.tool()
+async def submit_historical_verification_batch(snapshot: str, selections: list[dict],
+                                                after: str = "", limit: int = 100,
+                                                apply: bool = False) -> dict:
+    """Preview or submit exact bound historical readbacks using the existing batch engine.
+
+    Each selection contains group_sha256 and its original registered operation
+    arguments. The snapshot and full request hashes must match. The default
+    is preview only; apply submits fresh readbacks, never the original action.
+    No historical effect or settlement is inferred from admission.
+    """
+    from shell_jobs import prepare_historical_verification_batch
+    if type(apply) is not bool:
+        return {"state": "UNCONFIRMED", "reason": "invalid_apply_option"}
+    prepared, requests = await asyncio.to_thread(
+        prepare_historical_verification_batch, snapshot, selections, after, limit)
+    if not apply or prepared["state"] != "PREPARED":
+        return prepared
+    result = await start_readback_batch(prepared["verification_batch_id"], requests,
+                                        page_size=len(requests))
+    # Do not expose provider arguments or stream bodies through this interface.
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        return {**prepared, "state": "SUBMISSION_UNCONFIRMED"}
+    members = [{"job_id": item.get("job_id"),
+                "admission_state": item.get("admission", {}).get("state")}
+               for item in result["items"]]
+    return {**prepared, "state": "BATCH_OBSERVED", "submission_requested": True,
+            "execution_dispatched": None, "members": members,
+            "historical_effect_verified": False, "original_claim_released": False}
+
+
+@server.tool()
 def assess_historical_readback(job_id: str, verification_batch_id: str,
                                operation: dict[str, str | int], expected_stdout_sha256: str,
                                default_timeout_seconds: int | None = None) -> dict:
