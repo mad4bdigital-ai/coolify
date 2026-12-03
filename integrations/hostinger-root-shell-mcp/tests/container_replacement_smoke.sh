@@ -55,6 +55,15 @@ if sys.argv[1] == "start":
     original_hashes = {n: hashlib.sha256((settled / n).read_bytes()).hexdigest()
                        for n in ("status.json", "result.json", "local-settlement.json")}
     Path("/fixture/settled-hashes.json").write_text(json.dumps(original_hashes))
+    # Metadata-only maintenance observations survive the same volume replacement.
+    from evidence_runtime_checkpoint import load_checkpoint
+    j._evidence_runtime_metrics.record_maintenance(
+        "local_settlement_tick", "COMPLETED", 100, 20, None, settlement["persisted"])
+    checkpoint = j.persist_evidence_runtime_checkpoint()
+    assert checkpoint["maintenance_cycles"]["local_settlement_tick"]["reported_units"] == 1
+    saved = root / "_evidence-runtime-checkpoint.json"
+    assert load_checkpoint(saved)["checkpoint_sha256"] == checkpoint["checkpoint_sha256"]
+    Path("/fixture/maintenance-checkpoint-sha").write_text(hashlib.sha256(saved.read_bytes()).hexdigest())
     job.mkdir(parents=True)
     j._write(job / "status.json", {"job_id": job_id, "state": "queued", **ident})
     j._write(job / "input.json", {**ident, "timeout": 120,
@@ -70,6 +79,14 @@ if sys.argv[1] == "start":
     Path("/fixture/ready").write_text("ready")
     child.wait()
 elif sys.argv[1] == "recover":
+    from evidence_runtime_checkpoint import load_checkpoint, digest
+    saved = root / "_evidence-runtime-checkpoint.json"
+    assert hashlib.sha256(saved.read_bytes()).hexdigest() == Path("/fixture/maintenance-checkpoint-sha").read_text()
+    checkpoint = load_checkpoint(saved)
+    assert digest({k: v for k, v in checkpoint.items() if k != "checkpoint_sha256"}) == checkpoint["checkpoint_sha256"]
+    assert checkpoint["metrics"]["maintenance_cycles"]["local_settlement_tick"]["reported_units"] == 1
+    assert checkpoint["execution_authorized"] is False
+    assert checkpoint["live_policy_changed"] is False
     original_hashes = json.loads(Path("/fixture/settled-hashes.json").read_text())
     assert all(hashlib.sha256((settled / n).read_bytes()).hexdigest() == sha
                for n, sha in original_hashes.items())
