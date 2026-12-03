@@ -14,6 +14,11 @@ ESTIMATED_ENTRY_BYTES = 2048
 
 def cache_budget_plan(compute):
     available = compute.get("available_memory_bytes") if isinstance(compute, dict) else None
+    high = compute.get("visible_cgroup_memory_high_headroom_bytes") if isinstance(compute, dict) else None
+    high_limited = (type(available) is int and available >= 0 and type(high) is int
+                    and 0 <= high < available)
+    if high_limited:
+        available = high
     if type(available) is not int or available < 0:
         total, reason = 0, "MEMORY_OBSERVATION_UNAVAILABLE"
     elif available <= MEMORY_RESERVE_BYTES:
@@ -26,7 +31,8 @@ def cache_budget_plan(compute):
     projection = total // 20
     return {"total_estimated_bytes": total, "source_bytes": source,
             "json_projection_bytes": projection,
-            "discovery_bytes": total - source - projection, "reason": reason}
+            "discovery_bytes": total - source - projection, "reason": reason,
+            "cgroup_high_limited": high_limited}
 
 
 class StaticSourceMemo:
@@ -198,12 +204,27 @@ class JsonProjectionBudget:
 
 
 JSON_PROJECTION_BUDGET = JsonProjectionBudget()
+_cache_process_role = "standalone_or_uninitialized"
+
+
+def configure_advisory_caches(compute, *, role):
+    """Only the existing service owner retains advisory cache copies in deployment."""
+    global _cache_process_role
+    if role not in ("service_owner", "shell_worker"):
+        raise ValueError("invalid_cache_process_role")
+    plan = cache_budget_plan(compute if role == "service_owner" else {})
+    SOURCE_MEMO.configure(plan["source_bytes"])
+    JSON_PROJECTION_BUDGET.configure(plan["json_projection_bytes"])
+    _cache_process_role = role
+    return plan
 
 
 def advisory_cache_telemetry(compute, discovery=None):
     """Independent process-local snapshots; no cache mutation or new scans."""
     return {"contract": "registry.advisory-cache-telemetry.v1",
             "scope": "process_local_non_transactional",
+            "cache_process_role": _cache_process_role,
+            "container_wide_memory_cap_enforced": False,
             "actual_memory_verified": False,
             "recommended_budget": cache_budget_plan(compute),
             "source": SOURCE_MEMO.snapshot(),

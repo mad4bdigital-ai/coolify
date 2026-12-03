@@ -1393,6 +1393,9 @@ def main():
     from shell_jobs import recover_active_jobs, service_store_owner, ServiceOwnershipError
     try:
         with service_store_owner():
+            from cache_budget import configure_advisory_caches
+            from shell_jobs import local_compute_capacity
+            configure_advisory_caches(local_compute_capacity(), role="service_owner")
             recovery = recover_active_jobs()
             print("shell_job_recovery=" + repr(recovery), flush=True)
             try:

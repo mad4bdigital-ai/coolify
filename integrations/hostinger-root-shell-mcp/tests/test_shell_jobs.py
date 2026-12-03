@@ -1712,6 +1712,27 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(shell_jobs._local_worker_admission_activity(job, {"state": "running"},
                 {"state": "completed"}))
 
+    def test_cgroup_soft_memory_threshold_is_advisory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            child = parent / "child"
+            child.mkdir()
+            (parent / "memory.high").write_text("1000")
+            (parent / "memory.current").write_text("990")
+            (child / "memory.high").write_text("max")
+            (child / "memory.current").write_text("100")
+            report = shell_jobs._visible_cgroup_memory_high([parent, child])
+            self.assertEqual(report["visible_cgroup_memory_high_headroom_bytes"], 10)
+            self.assertEqual(report["visible_cgroup_memory_high_observations"], 2)
+            (child / "memory.high").write_text("90")
+            report = shell_jobs._visible_cgroup_memory_high([parent, child])
+            self.assertEqual(report["visible_cgroup_memory_high_headroom_bytes"], 0)
+            self.assertFalse(report["memory_high_admission_enforced"])
+            self.assertIsNone(shell_jobs._worker_resource_block({"compute": report}))
+            (child / "memory.high").write_text("invalid")
+            self.assertIsNone(shell_jobs._visible_cgroup_memory_high([child])
+                              ["visible_cgroup_memory_high_headroom_bytes"])
+
     def test_process_headroom_observes_tightest_cgroup_and_unknown_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

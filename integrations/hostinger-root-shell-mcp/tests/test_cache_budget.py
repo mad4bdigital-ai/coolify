@@ -20,6 +20,40 @@ class CacheBudgetTests(unittest.TestCase):
                     self.assertLessEqual(plan["total_estimated_bytes"],
                                          (memory - 256 * 1024**2) // 64)
 
+    def test_advisory_budget_respects_visible_soft_threshold(self):
+        memory = 2 * 1024**3
+        base = cache_budget_plan({"available_memory_bytes": memory})
+        for high in (None, -1, True, memory * 2):
+            self.assertEqual(cache_budget_plan({"available_memory_bytes": memory,
+                             "visible_cgroup_memory_high_headroom_bytes": high}), base)
+        pressured = cache_budget_plan({"available_memory_bytes": memory,
+                      "visible_cgroup_memory_high_headroom_bytes": 0})
+        self.assertTrue(pressured["cgroup_high_limited"])
+        self.assertEqual(pressured["total_estimated_bytes"], 0)
+        self.assertEqual(cache_budget_plan({"visible_cgroup_memory_high_headroom_bytes": memory})
+                         ["total_estimated_bytes"], 0)
+
+    def test_worker_cache_role_disables_retention_without_changing_results(self):
+        from unittest.mock import patch
+        import cache_budget
+        source, projection = StaticSourceMemo(), JsonProjectionBudget()
+        with patch.object(cache_budget, "SOURCE_MEMO", source), patch.object(
+                cache_budget, "JSON_PROJECTION_BUDGET", projection), patch.object(
+                cache_budget, "_cache_process_role", "standalone_or_uninitialized"):
+            compute = {"available_memory_bytes": 2 * 1024**3}
+            cache_budget.configure_advisory_caches(compute, role="service_owner")
+            self.assertGreater(source.limit, 0)
+            self.assertGreater(projection.limit, 0)
+            cache_budget.configure_advisory_caches(compute, role="shell_worker")
+            self.assertEqual(source.limit, 0)
+            self.assertEqual(projection.limit, 0)
+            self.assertEqual(source.memoize(lambda raw: len(raw))(b"abc"), 3)
+            self.assertFalse(source.entries)
+            self.assertFalse(projection.retain(object(), "status.json", (1,), {"a": 1}))
+            report = cache_budget.advisory_cache_telemetry(compute)
+            self.assertEqual(report["cache_process_role"], "shell_worker")
+            self.assertFalse(report["container_wide_memory_cap_enforced"])
+
     def test_projection_scope_isolation_and_pressure(self):
         pool = JsonProjectionBudget(limit=4096)
         a, b = object(), object()

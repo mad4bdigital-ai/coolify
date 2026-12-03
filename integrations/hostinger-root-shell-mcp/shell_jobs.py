@@ -236,6 +236,30 @@ def _worker_resource_block(capacity):
     return None
 
 
+def _visible_cgroup_memory_high(groups):
+    """Soft threshold headroom across visible v2 ancestors; never a worker gate."""
+    headrooms = []
+    observed = 0
+    for group in groups:
+        try:
+            high = (group / "memory.high").read_text().strip()
+            used = int((group / "memory.current").read_text())
+            if used < 0:
+                continue
+            if high == "max":
+                observed += 1
+                continue
+            threshold = int(high)
+            if threshold >= 0:
+                observed += 1
+                headrooms.append(max(0, threshold - used))
+        except (OSError, ValueError):
+            continue
+    return {"visible_cgroup_memory_high_headroom_bytes": min(headrooms, default=None),
+            "visible_cgroup_memory_high_observations": observed,
+            "memory_high_admission_enforced": False}
+
+
 def local_compute_capacity():
     """Observe visible local Linux resources, not remote host capacity."""
     available = None
@@ -288,7 +312,8 @@ def local_compute_capacity():
             "visible_cgroup_memory_headroom_bytes": min(headrooms, default=None),
             "effective_cpu_count": effective, "host_load_1m": load,
             "scope": "local_visible_linux_resources", "cpu_admission_enforced": False,
-            **_local_process_headroom(dict.fromkeys(groups))}
+            **_local_process_headroom(dict.fromkeys(groups)),
+            **_visible_cgroup_memory_high(dict.fromkeys(groups))}
 
 
 def estimate_inventory_memory(observations, expected_payload_bytes):
@@ -2463,10 +2488,8 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                     compute_before = await asyncio.to_thread(local_compute_capacity)
                 except (OSError, ValueError, TypeError, AttributeError):
                     compute_before = {}
-                from cache_budget import SOURCE_MEMO, JSON_PROJECTION_BUDGET, cache_budget_plan
-                budget = cache_budget_plan(compute_before)
-                SOURCE_MEMO.configure(budget["source_bytes"])
-                JSON_PROJECTION_BUDGET.configure(budget["json_projection_bytes"])
+                from cache_budget import configure_advisory_caches
+                configure_advisory_caches(compute_before, role="service_owner")
                 discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery)
@@ -5078,4 +5101,6 @@ def cancel_batch(batch_id, *, offset=0, limit=None):
 
 
 if __name__ == "__main__":
+    from cache_budget import configure_advisory_caches
+    configure_advisory_caches({}, role="shell_worker")
     run_worker(sys.argv[1])
