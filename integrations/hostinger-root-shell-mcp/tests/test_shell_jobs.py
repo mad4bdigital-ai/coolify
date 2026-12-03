@@ -1826,6 +1826,44 @@ class DurableJobTests(unittest.TestCase):
             self.assertTrue(all(row["application_effect_state"] == "UNKNOWN" for row in rows))
             self.assertTrue(all(not row["automatic_retry"] for row in rows))
 
+    def test_active_job_identities_union_and_response_bound(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            ids = [format(i, "032x") for i in range(105)]
+            for job_id in ids:
+                (Path(tmp) / job_id).mkdir()
+            def status(job_id, include_logs=False):
+                i = int(job_id, 16)
+                return {"state": "running" if i < 52 else "recovery_required",
+                        "diagnostics": {"issues": []},
+                        "execution_evidence": {
+                            "execution_state": "RUNNING_REPORTED" if i >= 51 else "UNKNOWN",
+                            "receipt_state": "UNOBSERVED"}}
+            with patch.object(shell_jobs, "status", side_effect=status) as read:
+                report = shell_jobs.local_health_summary()
+            active = report["active_job_identities"]
+            self.assertEqual(active["state"], "OBSERVED")
+            self.assertEqual(active["observed_count"], 105)
+            self.assertTrue(active["truncated"])
+            self.assertEqual(len({row["job_id"] for row in active["items"]}), 100)
+            self.assertEqual(read.call_count, 105)
+
+    def test_active_job_identities_partial_when_record_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for job_id in ("a"*32, "b"*32):
+                (Path(tmp) / job_id).mkdir()
+            def status(job_id, include_logs=False):
+                if job_id == "b"*32:
+                    raise ValueError("fixture")
+                return {"state": "running", "diagnostics": {"issues": []},
+                        "execution_evidence": {"execution_state": "RUNNING_REPORTED",
+                                               "receipt_state": "UNOBSERVED"}}
+            with patch.object(shell_jobs, "status", side_effect=status):
+                report = shell_jobs.local_health_summary()
+            self.assertEqual(report["active_job_identities"], {
+                "state": "PARTIAL", "items": [{"job_id": "a"*32, "state": "running",
+                                               "execution_state": "RUNNING_REPORTED"}],
+                "observed_count": 1, "truncated": False})
+
     def test_local_health_does_not_infer_readiness_from_missing_storage(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp) / "missing"):
             report = shell_jobs.local_health_summary()
