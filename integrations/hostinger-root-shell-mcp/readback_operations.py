@@ -132,6 +132,52 @@ def _python_symbol_observation(raw):
     return digest(shared), tuple(sorted(functions.items()))
 
 
+@lru_cache(maxsize=64)
+def _python_reference_observation(raw):
+    """Collect candidate references, not a complete Python call graph."""
+    import ast
+    tree = ast.parse(raw)
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+    def aliases(nodes):
+        result = {}
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                for name in node.names:
+                    result.setdefault(name.asname or name.name.split(".")[0], set()).add(
+                        (name.name.split(".")[0], ""))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                for name in node.names:
+                    result.setdefault(name.asname or name.name, set()).add(
+                        (node.module.split(".")[0], name.name))
+        return result
+
+    global_aliases = aliases(tree.body)
+    functions = [node for node in tree.body if isinstance(node, kinds)]
+    result = {}
+    for fn in functions:
+        if sum(other.name == fn.name for other in functions) != 1:
+            continue
+        nodes = list(ast.walk(fn))
+        imports = {key: set(value) for key, value in global_aliases.items()}
+        for key, value in aliases(nodes).items():
+            imports.setdefault(key, set()).update(value)
+        refs = set()
+        dynamic = False
+        for node in nodes:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                refs.add(("", node.id))
+                refs.update((module, name) for module, name in imports.get(node.id, ()) if name)
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                refs.update((module, node.attr) for module, name in imports.get(node.value.id, ()) if not name)
+            if isinstance(node, ast.Call) and (
+                    not isinstance(node.func, ast.Name)
+                    or node.func.id in {"getattr", "globals", "locals", "eval", "exec", "__import__"}):
+                dynamic = True
+        result[fn.name] = (tuple(sorted(refs)), dynamic)
+    return tuple(sorted(result.items()))
+
+
 def _source_module_fingerprints(root, modules, *, detailed=False):
     """Walk static local imports, including lazy imports and cycles.
 
@@ -164,7 +210,10 @@ def _source_module_fingerprints(root, modules, *, detailed=False):
         if detailed:
             shared, functions = _python_symbol_observation(raw)
             entries[module] = {"sha256": digest, "module_scope_sha256": shared,
-                               "functions": dict(functions)}
+                               "functions": dict(functions),
+                               "references": {name: {"candidates": [list(ref) for ref in refs],
+                                                     "dynamic_calls_observed": dynamic}
+                                              for name, (refs, dynamic) in _python_reference_observation(raw)}}
         else:
             entries[module] = digest
         observed[path] = before
@@ -206,13 +255,43 @@ def implementation_fingerprint(modules, *, wordpress=False):
     return _implementation_digest(_implementation_sources(modules, wordpress=wordpress))
 
 
-def implementation_source_snapshot(modules, *, wordpress=False):
+def _candidate_function_graph(entries, roots):
+    """Resolve observed references within the trusted packaged source graph."""
+    index = {(module, name): evidence for module, item in entries.items()
+             for name, evidence in item.get("references", {}).items()}
+    pending = set(tuple(root) for root in roots)
+    visited, unresolved, edges = set(), set(), {}
+    dynamic = set()
+    while pending:
+        key = min(pending)
+        pending.remove(key)
+        if key in visited or key in unresolved:
+            continue
+        if key not in index:
+            unresolved.add(key)
+            continue
+        visited.add(key)
+        evidence = index[key]
+        children = {(module or key[0], name) for module, name in evidence["candidates"]
+                    if (module or key[0], name) in index}
+        edges[".".join(key)] = sorted(".".join(child) for child in children)
+        pending.update(children - visited)
+        if evidence["dynamic_calls_observed"]:
+            dynamic.add(key)
+    return {"roots": sorted(".".join(root) for root in set(tuple(root) for root in roots)),
+            "observed_functions": sorted(".".join(key) for key in visited),
+            "edges": edges, "unresolved_roots": sorted(".".join(key) for key in unresolved),
+            "dynamic_call_sites": sorted(".".join(key) for key in dynamic),
+            "complete": False, "semantic_equivalence_proven": False}
+
+
+def implementation_source_snapshot(modules, *, wordpress=False, roots=()):
     """Advisory symbol evidence derived from the same read as the source digest."""
     entries = _implementation_sources(modules, wordpress=wordpress, detailed=True)
     return {"contract": "registry.acceptance-symbol-observation.v1",
             "implementation_sha256": _implementation_digest(
                 {name: entry["sha256"] for name, entry in entries.items()}),
-            "sources": entries}
+            "sources": entries, "candidate_graph": _candidate_function_graph(entries, roots)}
 
 
 def classify_source_changes(before, after):
@@ -243,8 +322,14 @@ def classify_source_changes(before, after):
             changes[name] = {"state": "SHARED_SCOPE_CHANGED" if shared else
                              "FUNCTION_BODIES_CHANGED" if changed else "UNCLASSIFIED_CHANGE",
                              "functions": changed}
+    observed = set(before.get("candidate_graph", {}).get("observed_functions", ()))
+    observed.update(after.get("candidate_graph", {}).get("observed_functions", ()))
+    # Absence from this graph is not evidence of independence.
+    affected = sorted(module + "." + name for module, item in changes.items()
+                      for name in item.get("functions", ()) if module + "." + name in observed)
     return {"state": "REVIEW_REQUIRED" if changes else "SOURCE_MATCH",
-            "changes": changes, "semantic_equivalence_proven": False,
+            "changes": changes, "observed_reference_intersections": affected,
+            "semantic_equivalence_proven": False,
             "dispatch_authorized": False, "automatic_retry": False}
 
 
@@ -261,4 +346,9 @@ def acceptance_implementation_fingerprint(operation):
 
 def acceptance_implementation_snapshot(operation):
     modules, wordpress = _acceptance_source_scope(operation)
-    return implementation_source_snapshot(modules, wordpress=wordpress)
+    roots = [("readback_operations", "validate_assessment_request"),
+             ("remote_transport", "prepare_durable_readback")]
+    if wordpress:
+        roots.extend((("readback_operations", "execute_inventory"),
+                      ("remote_transport", "remote_wpcli")))
+    return implementation_source_snapshot(modules, wordpress=wordpress, roots=roots)

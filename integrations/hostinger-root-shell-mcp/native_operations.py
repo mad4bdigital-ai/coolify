@@ -243,9 +243,25 @@ def acceptance_implementation_fingerprint(operation):
 
 
 def acceptance_implementation_snapshot(operation):
+    from functools import partial
     from readback_operations import implementation_source_snapshot
     modules, wordpress = _acceptance_source_scope(operation)
-    return implementation_source_snapshot(modules, wordpress=wordpress)
+    adapter = _ADAPTERS[operation]
+    roots = {("native_operations", "validate"), ("native_operations", "acceptance_context")}
+    for field in ("validate", "execute", "verify", "acceptance_intent", "ready",
+                  "admission_block", "effect_model", "dependency_scope"):
+        fn = adapter.get(field)
+        pending = [fn] if fn is not None else []
+        while pending:
+            fn = pending.pop()
+            if isinstance(fn, partial):
+                pending.append(fn.func)
+                pending.extend(arg for arg in (*fn.args, *(fn.keywords or {}).values()) if callable(arg))
+                continue
+            module, name = getattr(fn, "__module__", None), getattr(fn, "__qualname__", None)
+            if isinstance(module, str) and isinstance(name, str):
+                roots.add((module, name))
+    return implementation_source_snapshot(modules, wordpress=wordpress, roots=roots)
 
 
 def catalog():

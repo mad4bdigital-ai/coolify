@@ -810,6 +810,29 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                              adapter.acceptance_implementation_fingerprint(operation))
             self.assertEqual(readback.classify_source_changes(observed, observed)["state"], "SOURCE_MATCH")
 
+    def test_candidate_graph_follows_local_lazy_and_aliased_references(self):
+        from readback_operations import _source_module_fingerprints, _candidate_function_graph
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.py").write_text("from b import helper as run\ndef entry():\n    return run()\ndef unused():\n    return 1\n")
+            (root / "b.py").write_text("def helper():\n    import a as alias\n    return alias.entry()\n")
+            sources = _source_module_fingerprints(root, ["a"], detailed=True)
+            result = _candidate_function_graph(sources, [("a", "entry"), ("a", "<lambda>")])
+            self.assertEqual(result["observed_functions"], ["a.entry", "b.helper"])
+            self.assertEqual(result["edges"], {"a.entry": ["b.helper"], "b.helper": ["a.entry"]})
+            self.assertEqual(result["unresolved_roots"], ["a.<lambda>"])
+            self.assertEqual(result["dynamic_call_sites"], ["b.helper"])
+            self.assertFalse(result["complete"])
+            self.assertFalse(result["semantic_equivalence_proven"])
+
+    def test_native_graph_includes_partial_dispatch_and_unresolved_callbacks(self):
+        from native_operations import acceptance_implementation_snapshot
+        graph = acceptance_implementation_snapshot("artifact_delivery")["candidate_graph"]
+        self.assertIn("native_operations._execute_artifact", graph["observed_functions"])
+        self.assertIn("native_operations.deliver_artifact", graph["observed_functions"])
+        self.assertIn("native_operations.<lambda>", graph["unresolved_roots"])
+        self.assertFalse(graph["complete"])
+
     async def test_acceptance_binding_defers_changed_task_without_rewriting_intent(self):
         self.create([read("a"), read("b")])
         before = w._load(w._directory(self.id))
