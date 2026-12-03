@@ -440,6 +440,44 @@ class DurableJobTests(unittest.TestCase):
             self.assertIn(path.name, scope.direct_only)
             self.assertFalse(scope.entries)
 
+    def test_runtime_evidence_metrics_are_bounded_and_sample_scopes(self):
+        metrics = shell_jobs.EvidenceRuntimeMetrics()
+        self.assertEqual(sum(metrics.sample_scope("historical") for _ in range(32)), 2)
+        self.assertFalse(metrics.sample_scope("unknown"))
+        metrics.record("historical", "status.json", "direct", 10000)
+        metrics.record("historical", "status.json", "direct", 50000001)
+        metrics.record("unknown", "status.json", "direct", 10000)
+        metrics.record("historical", "input.json", "direct", 10000)
+        result = metrics.snapshot()
+        self.assertEqual(result["scopes_observed"], {"historical": 32})
+        self.assertEqual(len(result["series"]), 1)
+        self.assertEqual(result["series"][0]["counts"][0], 1)
+        self.assertEqual(result["series"][0]["counts"][-1], 1)
+        self.assertEqual(result["series"][0]["samples"], 2)
+        self.assertFalse(result["paired_performance_comparison"])
+        self.assertFalse(result["execution_authorized"])
+        result["series"][0]["counts"][0] = 0
+        self.assertEqual(metrics.snapshot()["series"][0]["counts"][0], 1)
+
+    def test_runtime_evidence_feedback_records_paths_without_changing_results(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                shell_jobs, "_evidence_runtime_metrics", shell_jobs.EvidenceRuntimeMetrics()):
+            job = Path(tmp)
+            source = {"value": "x" * 64000}
+            (job / "status.json").write_text(json.dumps(source))
+            scope = shell_jobs.EvidenceReadScope(job, adaptive=True, route="historical")
+            self.assertEqual(scope.read(job / "status.json"), source)
+            self.assertEqual(scope.read(job / "status.json"), source)
+            with self.assertRaises(FileNotFoundError):
+                scope.read(job / "result.json")
+            (job / "result.json").write_text('{"state":"failed"}')
+            self.assertEqual(scope.read(job / "result.json"), {"state": "failed"})
+            snapshot = shell_jobs._evidence_runtime_metrics.snapshot()
+            self.assertEqual({(v["record"], v["mode"]): v["samples"] for v in snapshot["series"]},
+                             {("status.json", "cold"): 1, ("status.json", "shared"): 1,
+                              ("result.json", "error"): 1, ("result.json", "direct"): 1})
+            self.assertFalse(snapshot["live_policy_changed"])
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
