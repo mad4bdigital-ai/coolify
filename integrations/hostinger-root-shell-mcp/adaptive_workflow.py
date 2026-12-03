@@ -779,8 +779,12 @@ def _view(record):
     nodes = record["nodes"]
     counts = dict(Counter(node["state"] for node in nodes.values()))
     closure = _closure(set(counts))
-    acceptance_states = {task["id"]: _acceptance_contract_state(record, task)
-                         for task in record["intent"]["tasks"]}
+    from readback_operations import advisory_source_observation
+    # Only reporting shares observations. The execution decision and
+    # acceptance reconciliation continue to use independent fresh reads.
+    with advisory_source_observation():
+        acceptance_states = {task["id"]: _acceptance_contract_state(record, task)
+                             for task in record["intent"]["tasks"]}
     return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
             "closure": closure, "counts": counts, "nodes": nodes,
             "intent_sha256": record["intent_sha256"],
