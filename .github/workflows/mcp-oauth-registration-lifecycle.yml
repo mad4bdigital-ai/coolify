@@ -42,3 +42,16 @@ jobs:
       - name: Test offline capability inventory reconciliation
         if: ${{ hashFiles('integrations/hostinger-root-shell-mcp/tests/test_capability_inventory.py') != '' }}
         run: python -m unittest discover -s integrations/hostinger-root-shell-mcp/tests -p 'test_capability_inventory.py' -v
+
+      - name: Build and verify installed shell MCP protocol in isolation
+        if: ${{ hashFiles('integrations/hostinger-root-shell-mcp/tests/test_installed_transport.py') != '' }}
+        working-directory: integrations/hostinger-root-shell-mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="registry-shell-protocol-fixture:${GITHUB_SHA}"
+          docker build --tag "$image" .
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+            --env SHELL_SSH_HOST=192.0.2.1 --env PYTHONDONTWRITEBYTECODE=1 \
+            --mount "type=bind,src=$PWD/tests/test_installed_transport.py,dst=/app/test_installed_transport.py,readonly" \
+            --entrypoint python "$image" -m unittest test_installed_transport -v

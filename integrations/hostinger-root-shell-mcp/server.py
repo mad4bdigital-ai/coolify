@@ -8,6 +8,7 @@ import os
 import shlex
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
+from starlette.responses import JSONResponse
 
 HOST = os.environ["SHELL_SSH_HOST"]
 PORT = os.environ.get("SHELL_SSH_PORT", "22")
@@ -37,6 +38,12 @@ server = FastMCP(
     stateless_http=True,
     instructions="Root-level shell on the enrolled VPS. All commands run as root via SSH. Commands may change or delete production data. Never claim commands are read-only unless they are.",
 )
+
+@server.custom_route("/healthz", methods=["GET"], include_in_schema=False)
+async def transport_health(request):
+    """Private process readiness only; no key, host or authorization information."""
+    return JSONResponse({"status": "ready"})
+
 
 @server.tool()
 def list_ssh_keys() -> dict:

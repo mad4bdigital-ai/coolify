@@ -92,3 +92,22 @@ requires matching OAuth registration and callback configuration.
 Do not redeploy this experimental root provider as part of the offline
 inventory change. Redis persistence, streaming transport and owner-only
 admission remain separate qualification requirements.
+
+## Installed transport qualification for unified ingress
+
+The private `/healthz` route reports only process readiness. Compose waits
+for backend and Redis health before starting the gateway. Neither readiness
+nor a successful tools/list proves SSH access or operator authorization.
+
+The existing CI workflow builds the actual shell image and exercises MCP
+initialize, notification and tool catalog through the installed SDK in
+a container with no network, no mounted credentials, no added capabilities,
+and a synthetic documentation-only target. The test never calls a shell
+tool or starts a subprocess. SDK compatibility is measured against the
+built image; its dependency range is not yet an immutable lock.
+
+The unauthenticated private MCP transport must not be registered directly
+in the unified public dispatcher. Provider-side identity and scope
+enforcement, authorized internal connectivity, and authenticated live
+acceptance are still prerequisites. No live deploy is authorized by this
+qualification change.
