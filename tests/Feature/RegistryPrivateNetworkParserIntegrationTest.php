@@ -138,3 +138,58 @@ test('registry private service rejects public domains in application settings', 
 
     expect(fn () => applicationParser($application))->toThrow(InvalidArgumentException::class);
 });
+
+test('registry public gateway resolves the declared upstream port without routing private services', function (bool $exactLabels) {
+    $server = $this->destination->server;
+    $server->proxy->set('type', 'TRAEFIK');
+    $server->save();
+    $server->settings()->update(['generate_exact_labels' => $exactLabels]);
+    Server::flushIdentityMap();
+
+    $compose = registryFixtureCompose();
+    $compose['services']['oauth-redis'] = $compose['services']['redis'];
+    $compose['services']['shell-oauth'] = $compose['services']['gateway'];
+    $compose['services']['shell-mcp'] = $compose['services']['backend'];
+    unset($compose['services']['redis'], $compose['services']['gateway'], $compose['services']['backend']);
+    $compose['services']['oauth-redis']['networks'] = ['oauth-private'];
+    $compose['services']['oauth-redis']['expose'] = ['6379'];
+    $compose['services']['shell-oauth']['image'] = 'ghcr.io/babs/mcp-auth-proxy:2.1.0';
+    $compose['services']['shell-oauth']['expose'] = ['8080'];
+    $compose['services']['shell-oauth']['environment'] = [
+        'UPSTREAM_MCP_URL' => 'http://shell-mcp:8000/mcp',
+        'REDIS_URL' => 'redis://oauth-redis:6379/0',
+    ];
+    $compose['services']['shell-mcp']['expose'] = ['8000'];
+
+    $application = registryFixtureApplication($compose, [
+        'shell-oauth' => ['domain' => 'https://registry.example.invalid'],
+    ]);
+    $application->update(['ports_exposes' => '80']);
+    applicationParser($application->fresh());
+
+    $rendered = Yaml::parse($application->fresh()->docker_compose);
+    $services = $rendered['services'];
+    $labels = collect($services['shell-oauth']['labels'] ?? []);
+    $routePorts = $labels->filter(fn ($label) => is_string($label)
+        && preg_match('/^traefik\\.http\\.services\\..+\\.loadbalancer\\.server\\.port=/', $label))
+        ->map(fn ($label) => substr($label, strrpos($label, '=') + 1))
+        ->unique()->values()->all();
+
+    expect($labels->contains('traefik.enable=true'))->toBeTrue()
+        ->and($labels->contains('traefik.docker.network='.$application->uuid))->toBeTrue()
+        ->and($labels->contains(fn ($label) => is_string($label) && str_contains($label, 'Host(`registry.example.invalid`)')))->toBeTrue()
+        ->and($routePorts)->toBe(['8080'])
+        ->and(registryFixtureNetworkNames($services['shell-oauth']))->toContain($application->uuid, 'oauth-private', 'shell-private')
+        ->and(registryFixtureNetworkNames($services['oauth-redis']))->toBe(['oauth-private'])
+        ->and(registryFixtureNetworkNames($services['shell-mcp']))->not->toContain('oauth-private');
+
+    foreach (['oauth-redis', 'shell-mcp'] as $private) {
+        $privateLabels = collect($services[$private]['labels'] ?? []);
+        expect($privateLabels->contains(fn ($label) => is_string($label) && str_starts_with($label, 'traefik.http.routers.')))->toBeFalse()
+            ->and($privateLabels->contains('traefik.enable=true'))->toBeFalse()
+            ->and($services[$private]['ports'] ?? [])->toBeEmpty();
+    }
+})->with([
+    'exact Traefik labels' => [true],
+    'combined proxy labels' => [false],
+]);

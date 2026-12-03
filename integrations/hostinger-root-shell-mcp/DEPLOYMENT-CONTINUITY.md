@@ -59,3 +59,30 @@ The actual gateway network namespace could reach Redis via the private network (
 ## Optional direct Coolify provider binding
 
 The direct Registry provider requires an operator-approved HTTPS MCP endpoint in COOLIFY_PROVIDER_MCP_URL and a dedicated least-privilege read-only Coolify token in /run/secrets/coolify-provider/token (regular private file, mode 0600, no symlink). Both backend Compose definitions now forward the optional endpoint. Use compose.provider.yaml as an explicit override with either backend definition, or the existing operator-managed equivalent read-only file mount, supplying COOLIFY_PROVIDER_SECRET_SOURCE as the existing private directory. Missing credentials do not block unconfigured baseline startup. Do not reuse OAuth signing secrets, ChatGPT connector credentials or a general-purpose root key; no token value goes into Git, Compose environment variables or diagnostics. Provision and verify the endpoint and token through the authorized credential owner, then include the binding in the controlled deployment. The provider reports non-sensitive binding failure reasons; DISCOVERED and successful exact readback are required to claim operational readiness. No live deployment or credential provisioning is implied by this source change.
+
+### Ingress regression qualification (2026-12-03)
+
+The independent Coolify management API reports deployment
+`s9ysod7wzovezzouwnzs9xuf` finished at source
+`75193983f2c138f3b968026a3685ebf87f672008`. Deployment logs reported the
+backend and Redis healthy before starting the OAuth gateway; gateway logs
+reported Redis replay storage and listener :8080. Subsequent Registry MCP
+reads returned an internal transport error. These observations do not
+identify a root cause, establish current authenticated connectivity, or
+verify actual post-replacement Docker network memberships.
+
+The application-level port is 80 while the gateway declares expose:8080.
+The target parser derives the service-specific port from expose/ports.
+The native integration fixture now qualifies generated Traefik host,
+network and port labels in both exact and combined-label modes, verifies
+the gateway-only route, and preserves private Redis isolation. These tests
+run on the branch and exact compatibility target (SQLite and PostgreSQL)
+in the existing CI job. A green result will qualify rendering, not live
+proxy or OAuth session continuity. No authentication or private-network
+settings are weakened.
+
+The current infra management tool exposes application logs but no
+container-specific application log selector or native shell operation.
+Do not emulate shell through scheduled tasks. Actual backend logs, live
+network memberships and an authenticated MCP request are still needed to
+settle this incident.
