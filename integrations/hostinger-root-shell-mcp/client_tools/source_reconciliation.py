@@ -170,6 +170,9 @@ def main():
     parser.add_argument("--manifest")
     parser.add_argument("--snapshot-dir")
     parser.add_argument("--checkpoint")
+    parser.add_argument("--transport-remote")
+    parser.add_argument("--transport-repository")
+    parser.add_argument("--probe-transport-read", action="store_true")
     args = parser.parse_args()
     records = []
     if args.manifest:
@@ -177,6 +180,13 @@ def main():
         records = manifest if isinstance(manifest, list) else manifest["records"]
     report = observe(args.repository, args.target, args.reference,
                      discover=args.discover, records=records, snapshot_dir=args.snapshot_dir)
+    if args.transport_remote or args.transport_repository or args.probe_transport_read:
+        if not args.transport_remote or not args.transport_repository:
+            parser.error("transport remote and repository required")
+        from git_transport_discovery import observe as observe_transport
+        report["git_transport"] = observe_transport(
+            args.repository, args.transport_remote, args.transport_repository,
+            probe_read=args.probe_transport_read)
     raw = (json.dumps(report, sort_keys=True, indent=2) + "\n").encode()
     if args.checkpoint:
         receipt = publish(args.checkpoint, raw)

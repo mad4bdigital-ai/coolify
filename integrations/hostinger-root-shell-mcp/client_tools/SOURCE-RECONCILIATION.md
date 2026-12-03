@@ -102,3 +102,15 @@ The initial catalog operation is deliberately a readback only. A successful CI r
 Implemented in the existing Adaptive Workflow scheduler: non-dispatching plans with active claims now reconcile retained receipts under the existing coordinator lock, including late native repository validation receipts. Acceptance bindings and autorun controls are preserved; an unavailable or changed acceptance contract cannot settle the claim. No new remote observation, worker, retry, or follow-up task is dispatched from this path. The existing scheduler backoff and durable revision tracking remain in use.
 
 Offline acceptance: the Adaptive Workflow suite includes paused-plan recovery, unknown shell outcome recovery without dispatching its verifier, changed acceptance contract retention, and native repository readback receipt identity mismatch followed by exact receipt settlement. This completes the autonomous retained-receipt reconciliation slice. The remaining autonomous source discovery/validation execution lifecycle is deferred until the live provider configuration and reviewed isolated runner contract are available. Live deployment and observation remain unverified for this revision.
+
+## Configured Git transport observation
+
+Use `--transport-remote origin` and `--transport-repository owner/repository`
+to observe the effective GitHub fetch and push routes, including URL rewrites.
+`--probe-transport-read` explicitly requests a remote HEAD observation using
+existing operator-controlled Git configuration. Configuration-only is the
+default. Ambiguous routes, mismatched repositories and URLs with embedded
+credentials are refused. No raw URLs, private keys, configuration changes,
+write authority, automatic fallback, or reusable authorization cache are
+provided. A successful read is not proof of write permission or SSH identity.
+The existing admission and release gates remain unchanged.
