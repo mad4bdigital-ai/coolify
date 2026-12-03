@@ -3,7 +3,7 @@
 @@ -1392,6 +1392,38 @@
      return Yaml::dump($cleanedYaml, 10, 2);
  }
- 
+
 +/**
 + * Explicit opt-in for a service that must not join Coolify's ingress network.
 + * Only locally declared internal networks are allowed; external network
@@ -50,7 +50,7 @@
 @@ -1972,7 +2005,7 @@
              }
          }
- 
+
 -        if (! $use_network_mode) {
 +        if (! $use_network_mode && $privateNetworks === null) {
              $baseNetworkExists = $networks->contains(function ($value, $_) use ($baseNetwork) {
@@ -59,7 +59,7 @@
 @@ -2002,9 +2035,9 @@
              }
          }
- 
+
 -        $networks_temp = collect();
 -
 -        if (! $use_network_mode) {
@@ -84,6 +84,6 @@
          data_forget($service, 'volumes.*.is_directory');
          data_forget($service, 'exclude_from_hc');
 +        data_forget($service, 'x-coolify-private-networks');
- 
+
          $volumesParsed = $volumesParsed->map(function ($volume) {
              data_forget($volume, 'content');
