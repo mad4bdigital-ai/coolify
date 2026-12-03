@@ -56,3 +56,29 @@ This directory provides a *deployment template*, **not a forked implementation**
 5. Keep the PR in draft and separate production rollout from this staging acceptance; image digest/provenance and secret-injection design remain review items.
 
 No secret value belongs in Git or chat. The above hardening steps are **pending**, not claimed deployed.
+
+## Unified provider registry — independent provider contract
+
+The existing registry can optionally discover a provider through an independently
+authenticated HTTPS MCP endpoint, using only a current, operator-provisioned
+grant for the verified OAuth gateway subject. No provider is enabled by default.
+The private grant file is referenced by `INDEPENDENT_PROVIDER_GRANTS_FILE`;
+provision its read-only mount and contents outside Git. Each provider declaration
+has an ID, an HTTPS /mcp endpoint, and a grants map keyed by gateway subject.
+Each grant contains a provider-specific bearer, explicit tool names, and an
+absolute expiry in Unix seconds. Never put real grants or credentials in Git,
+logs or chat. The existing Coolify bearer is not forwarded to these providers.
+
+Only independently advertised and explicitly granted tool schemas are namespaced
+into the unified list. Grants are reread at each request, expiration is checked
+again before dispatch, redirects are denied, collisions are rejected, and
+unavailable providers do not hide the core catalog. The provider must validate
+its own bearer, scope and audience and enforce its own execution authorization.
+The registry cannot manufacture provider authority.
+
+PR #2's current unauthenticated private shell backend is not an eligible upstream.
+Qualify an internal authenticated ingress and verify gateway subject provenance
+before granting its tools; no root credentials, grants, route changes or new
+public domain are introduced by this source change. This contract currently
+supports bounded JSON MCP responses, not streaming or paginated catalogs.
+Existing management and upload contracts remain in place.

@@ -5,6 +5,7 @@ tools are namespaced and routed only to fixed, trusted internal services.
 """
 import json, os, urllib.request, urllib.error, socket, hmac, hashlib, base64, time, re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from independent_providers import discover_independent, IndependentRoute
 
 PROVIDERS={"upload":{"url":"http://public-file-upload:8080/mcp-upload","prefix":"upload__"}}
 # Optional Coolify provider: use the existing internal Coolify MCP implementation,
@@ -36,7 +37,7 @@ def authorize_identity(bearer):
         pass
     return None
 
-def discover(token,identity=None):
+def discover(token,identity=None,subject=None):
     tools=[];routes={}
     for provider,config in PROVIDERS.items():
         if provider=="coolify" and identity=="upload_oauth":
@@ -64,6 +65,8 @@ def discover(token,identity=None):
             if qualified in routes:raise ValueError("tool_collision")
             item=dict(tool);item["name"]=qualified
             tools.append(item);routes[qualified]=(effective_url,name,effective_token)
+    extra_tools,extra_routes=discover_independent(subject,routes)
+    tools.extend(extra_tools);routes.update(extra_routes)
     return tools,routes
 
 def verified_proxy_subject(handler):
@@ -71,7 +74,8 @@ def verified_proxy_subject(handler):
     # and other callers cannot inject an X-User-Sub header.
     subject=handler.headers.get("X-User-Sub","")
     if not re.fullmatch(r"[A-Za-z0-9@._:-]{1,200}",subject):return None
-    peer=handler.client_address[0]
+    peer=getattr(handler,"client_address",(None,))[0]
+    if peer is None:return None
     try:
         trusted={row[4][0] for row in socket.getaddrinfo("coolify-mcp-oauth",None,type=socket.SOCK_STREAM)}
     except socket.gaierror:return None
@@ -122,12 +126,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             if method=="initialize":return self.respond(200,{"jsonrpc":"2.0","id":identifier,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mad4b-provider-registry","version":"0.1.0"}}})
-            tools,routes=discover(auth,identity)
+            tools,routes=discover(auth,identity,verified_proxy_subject(self))
             if method=="tools/list":return self.respond(200,{"jsonrpc":"2.0","id":identifier,"result":{"tools":tools}})
             if method!="tools/call":return self.respond(400,{"error":"unsupported_method"})
             p=request.get("params") or {};qualified=p.get("name")
             if qualified not in routes:return self.respond(200,{"jsonrpc":"2.0","id":identifier,"result":{"isError":True,"content":[{"type":"text","text":"unknown_tool"}]}})
-            url,name,forward_auth=routes[qualified]
+            route=routes[qualified]
+            if isinstance(route,IndependentRoute):
+                result=route.call({"jsonrpc":"2.0","id":identifier,"method":"tools/call","params":{"name":route.name,"arguments":p.get("arguments") or {}}})
+                return self.respond(200,result)
+            url,name,forward_auth=route
             if qualified.startswith("upload__"):
                 subject=verified_proxy_subject(self)
                 # A native Coolify bearer is sufficient ONLY after authorize_identity

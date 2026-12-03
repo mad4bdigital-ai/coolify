@@ -38,3 +38,8 @@ jobs:
             fi
           done
           test "$tested" -ge 1
+
+      - name: Verify independent provider grant contract
+        if: ${{ hashFiles('integrations/coolify-mcp-oauth/registry/test_independent_providers.py') != '' }}
+        working-directory: integrations/coolify-mcp-oauth/registry
+        run: python -m unittest test_independent_providers -v
