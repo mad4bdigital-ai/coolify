@@ -155,6 +155,7 @@ def _python_symbol_observation(raw):
     """
     import ast
     import copy
+    from collections import Counter
     import hashlib
     tree = ast.parse(raw)
 
@@ -162,14 +163,20 @@ def _python_symbol_observation(raw):
         return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
 
     kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
-    names = [node.name for node in tree.body if isinstance(node, kinds)]
+    names = Counter(node.name for node in tree.body if isinstance(node, kinds))
     functions = {}
-    shared = copy.deepcopy(tree)
-    for original, projected in zip(tree.body, shared.body):
-        if not isinstance(original, kinds) or names.count(original.name) != 1:
+    # Copy only nodes whose body is replaced. All other AST fields are
+    # read-only during hashing; copying the entire tree is unnecessary.
+    shared = copy.copy(tree)
+    shared.body = []
+    for original in tree.body:
+        if not isinstance(original, kinds) or names[original.name] != 1:
+            shared.body.append(original)
             continue
         functions[original.name] = digest(ast.Module(body=original.body, type_ignores=[]))
+        projected = copy.copy(original)
         projected.body = [ast.Pass()]
+        shared.body.append(projected)
     return digest(shared), tuple(sorted(functions.items()))
 
 
@@ -194,10 +201,12 @@ def _python_reference_observation(raw):
         return result
 
     global_aliases = aliases(tree.body)
+    from collections import Counter
     functions = [node for node in tree.body if isinstance(node, kinds)]
+    counts = Counter(fn.name for fn in functions)
     result = {}
     for fn in functions:
-        if sum(other.name == fn.name for other in functions) != 1:
+        if counts[fn.name] != 1:
             continue
         nodes = list(ast.walk(fn))
         imports = {key: set(value) for key, value in global_aliases.items()}
