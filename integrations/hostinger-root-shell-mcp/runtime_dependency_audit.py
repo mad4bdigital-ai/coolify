@@ -4,6 +4,7 @@ Static analysis never imports application code. The explicit Docker COPY set
 remains the reviewed packaging boundary; new local dependencies fail the gate.
 """
 import ast
+import hashlib
 from pathlib import Path
 import shlex
 
@@ -77,6 +78,8 @@ def audit(root, dockerfile=None):
     return {"contract": "registry.image-local-dependency-audit.v1",
             "copied_modules": sorted(copied), "discovered_modules": sorted(visited),
             "missing_copy": sorted(visited - copied), "missing_source": sorted(absent),
+            "source_sha256": {module + ".py": hashlib.sha256((root / (module + ".py")).read_bytes()).hexdigest()
+                              for module in sorted(visited - absent)},
             "edges": edges, "unresolved_dynamic_imports": unresolved,
             "source_imports_executed": False}
 
