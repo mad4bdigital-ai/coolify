@@ -3116,6 +3116,60 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
             self.assertEqual(result["catalog_context"]["family"], "wpcli")
 
+    def test_historical_parameterized_readback_and_root_batches(self):
+        import hashlib
+        from remote_transport import _template_meta_command, _file_sha256_command
+        import shlex
+        import remote_resources
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            batch_id = "c"*32
+            ids = ["a"*32, "b"*32]
+            root = "/private/site"
+            requests = [{"target_id": "private-target", "scope_id": "private-scope",
+                         "operation": "file_sha256", "filename": "private.zip"},
+                        {"target_id": "private-target", "scope_id": "private-scope",
+                         "operation": "template_meta_sha256", "post_id": 17}]
+            commands = [_file_sha256_command({"root": root}, root, "private.zip"),
+                        _template_meta_command("wp --skip-plugins --skip-themes --path=" + shlex.quote(root), 17)]
+            for job_id, request, command in zip(ids, requests, commands):
+                directory = Path(tmp) / job_id
+                directory.mkdir()
+                data = {"job_id": job_id, "batch_id": batch_id, "job_kind": "scoped_readback",
+                        "readback_timing_context": {k: request[k] for k in ("target_id", "scope_id", "operation")}}
+                shell_jobs._write(directory / "status.json", data)
+                shell_jobs._write(directory / "input.json", {"argv": ["ssh", "fixture",
+                    shell_jobs._remote_wrapper(command, job_id, 60, private_home=True)], "timeout": 60})
+            identity = shell_jobs.batch_request_identity("readback", requests)
+            manifest = {"batch_id": batch_id, "job_ids": ids, "request_contract": identity["contract"],
+                        "request_sha256": shell_jobs._batch_request_digest(identity)}
+            self.assertEqual(shell_jobs._historical_structured_batch_identity(manifest)["state"],
+                             "BATCH_EXACT_REQUEST_MATCHED")
+            data = json.loads((Path(tmp) / ids[0] / "status.json").read_text())
+            result = shell_jobs._historical_registered_operation(ids[0], data, manifest)
+            self.assertEqual(result["state"], "EXACT_REQUEST_MATCHED")
+            self.assertNotIn("private", json.dumps(result))
+            commands = [remote_resources._CONTAINMENT_COMMAND, "echo opaque-fixture"]
+            for job_id, command in zip(ids, commands):
+                directory = Path(tmp) / job_id
+                data = {"job_id": job_id, "batch_id": batch_id, "key_name": "fixture",
+                        "readback_timing_context": {"target_id": "root-shell:fixture:22", "scope_id": "fixture",
+                           "operation": "sha256:" + hashlib.sha256(command.encode()).hexdigest()}}
+                shell_jobs._write(directory / "status.json", data)
+                shell_jobs._write(directory / "input.json", {"argv": ["ssh", "fixture",
+                    shell_jobs._remote_wrapper("bash -lc " + shlex.quote(command), job_id, 60)], "timeout": 60})
+            identity = shell_jobs.batch_request_identity("shell", [{"command": cmd} for cmd in commands],
+                                                         default_key_name="fixture", default_timeout_seconds=60)
+            manifest.update(request_contract=identity["contract"],
+                            request_sha256=shell_jobs._batch_request_digest(identity))
+            data = json.loads((Path(tmp) / ids[0] / "status.json").read_text())
+            result = shell_jobs._historical_root_batch_observation(ids[0], data, manifest, {})
+            self.assertEqual(result["state"], "EXACT_REQUEST_MATCHED")
+            self.assertEqual(result["operation_family"], "REGISTERED_ROOT_OBSERVATION")
+            self.assertFalse(result["execution_authorized"])
+            manifest["request_sha256"] = "f"*64
+            self.assertNotEqual(shell_jobs._historical_root_batch_observation(
+                ids[0], data, manifest, {})["state"], "EXACT_REQUEST_MATCHED")
+
     def test_persisted_member_request_binding_does_not_require_other_members(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             batch_id = "c"*32

@@ -4950,6 +4950,59 @@ def _historical_batch_json(directory, name, budget):
         os.close(fd)
 
 
+def _historical_shell_candidates(payload):
+    """Bounded lexical observation of retained wrappers; never evaluate shell."""
+    argv = payload["argv"]
+    if (not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh"
+            or not isinstance(argv[-1], str)):
+        raise ValueError("historical_argv_unavailable")
+    candidates = {argv[-1]}
+    frontier = [argv[-1]]
+    for _ in range(8):
+        following = []
+        for value in frontier:
+            try:
+                tokens = shlex.split(value)
+            except ValueError:
+                continue
+            for i in range(len(tokens) - 2):
+                if ((tokens[i] in ("bash", "/bin/bash") and tokens[i+1] in ("-c", "-lc"))
+                        or (tokens[i] == "printf" and tokens[i+1] == "%s")):
+                    nested = tokens[i+2]
+                    if nested not in candidates:
+                        if len(candidates) >= 64:
+                            raise ValueError("historical_candidate_limit")
+                        candidates.add(nested)
+                        following.append(nested)
+        if not following:
+            break
+        frontier = following
+    return candidates
+
+
+def _historical_scoped_request(data, payload):
+    from remote_transport import historical_readback_parameters
+    context = data["readback_timing_context"]
+    params = historical_readback_parameters(context["operation"], _historical_shell_candidates(payload))
+    if params is None:
+        return None
+    return {**context, **params}
+
+
+def _historical_root_batch_member(data, payload):
+    """Use a retained command hash to select a unique lexical candidate."""
+    timing = data["readback_timing_context"]
+    key = data["key_name"]
+    if (not timing["target_id"].startswith("root-shell:") or timing["scope_id"] != key
+            or not isinstance(key, str)):
+        raise ValueError("historical_root_identity_unavailable")
+    matches = [value for value in _historical_shell_candidates(payload)
+               if "sha256:" + hashlib.sha256(value.encode()).hexdigest() == timing["operation"]]
+    if len(matches) != 1:
+        raise ValueError("historical_root_identity_unavailable")
+    return matches[0], key
+
+
 def _historical_structured_batch_identity(manifest):
     """Reconstruct ordered native/readback requests only on full digest equality.
 
@@ -4959,13 +5012,14 @@ def _historical_structured_batch_identity(manifest):
     from itertools import product
     contract = manifest.get("request_contract")
     kind = {"registry.native-workflow-batch.v1": "native",
-            "registry.scoped-readback-batch.v1": "readback"}.get(contract)
+            "registry.scoped-readback-batch.v1": "readback",
+            "registry.root-shell-batch.v1": "shell"}.get(contract)
     if kind is None:
         return {"state": "BATCH_CONTRACT_UNSUPPORTED"}
     if len(manifest["job_ids"]) > 64:
         return {"state": "BATCH_DISCOVERY_LIMIT"}
     budget = [4 * 1024 * 1024]
-    variants, member_digests, timeouts = [], {}, set()
+    variants, member_digests, timeouts, keys = [], {}, set(), set()
     try:
         for job_id in manifest["job_ids"]:
             directory = _path(job_id)
@@ -4974,6 +5028,18 @@ def _historical_structured_batch_identity(manifest):
             if data.get("job_id") != job_id or data.get("batch_id") != manifest["batch_id"]:
                 return {"state": "BATCH_MEMBER_IDENTITY_CONFLICT"}
             job_kind = data.get("job_kind")
+            if kind == "shell":
+                command, key = _historical_root_batch_member(data, payload)
+                timeout = payload["timeout"]
+                if type(timeout) is not int or not 1 <= timeout <= 86400:
+                    return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
+                timeouts.add(timeout)
+                keys.add(key)
+                member_digests[job_id] = _batch_request_digest(["root_shell", command, key])
+                variants.append([{"command": command, **key_option, **timeout_option}
+                    for key_option in ({}, {"key_name": key}, {"key_name": ""})
+                    for timeout_option in ({}, {"timeout_seconds": timeout})])
+                continue
             if kind == "native" and job_kind == "native":
                 request = payload["native"]
                 if data.get("native_request", request) != request:
@@ -4981,9 +5047,8 @@ def _historical_structured_batch_identity(manifest):
             elif kind == "readback" and job_kind == "inventory":
                 request = payload["inventory"]
             elif kind == "readback" and job_kind == "scoped_readback":
-                from readback_operations import acceptance_contract_context
-                request = data["readback_timing_context"]
-                if acceptance_contract_context(request["operation"])["parameters"]:
+                request = _historical_scoped_request(data, payload)
+                if request is None:
                     return {"state": "BATCH_MEMBER_PARAMETERS_UNAVAILABLE"}
             else:
                 return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
@@ -5003,15 +5068,20 @@ def _historical_structured_batch_identity(manifest):
                 if type(size) is int and size > 0:
                     items += [{**item, "expected_payload_bytes": size} for item in items]
             variants.append(items)
-        defaults = [None, *sorted(timeouts)] if kind == "readback" else [None]
+        defaults = [None, *sorted(timeouts)] if kind in ("readback", "shell") else [None]
+        default_keys = ["", *sorted(keys - {""})] if kind == "shell" else [""]
         remaining_bytes = 32 * 1024 * 1024
         attempts = 0
         for items in product(*variants):
-            for default in defaults:
+            for default, default_key in product(defaults, default_keys):
                 attempts += 1
                 if attempts > 4096:
                     return {"state": "BATCH_DISCOVERY_LIMIT"}
-                identity = batch_request_identity(kind, list(items), default_timeout_seconds=default)
+                identity = batch_request_identity(kind, list(items), default_key_name=default_key,
+                                                  default_timeout_seconds=default)
+                if kind == "shell" and "effect_expectations" in manifest:
+                    # Already validated against the retained manifest, not today's catalog.
+                    identity["effect_expectations"] = manifest["effect_expectations"]["predicates"]
                 raw = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
                 remaining_bytes -= len(raw)
                 if remaining_bytes < 0:
@@ -5069,6 +5139,10 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
         else:
             from readback_operations import acceptance_contract_context
             request = payload["inventory"] if kind == "inventory" else data["readback_timing_context"]
+            if kind == "scoped_readback":
+                recovered_request = _historical_scoped_request(data, payload)
+                if recovered_request is not None:
+                    request = recovered_request
             operation = request["operation"]
             try:
                 spec = acceptance_contract_context(operation)
@@ -5093,7 +5167,9 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
         if persisted["state"] == "BATCH_MEMBER_IDENTITY_CONFLICT":
             return {**base, "state": "PERSISTED_MEMBER_BINDING_CONFLICT",
                     "batch_identity_reconstruction": "BATCH_MEMBER_IDENTITY_CONFLICT"}
-        if not bound and len(manifest["job_ids"]) > 1:
+        if not bound and (len(manifest["job_ids"]) > 1 or
+                          (kind == "scoped_readback" and recovered_request is not None
+                           and manifest.get("batch_id"))):
             key = (manifest.get("batch_id"), manifest["request_sha256"], tuple(manifest["job_ids"]))
             cache = batch_cache if batch_cache is not None else {}
             if key not in cache:
@@ -5136,6 +5212,36 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
         return {**base, "state": "INPUT_UNAVAILABLE"}
 
 
+def _historical_root_batch_observation(job_id, data, manifest, batch_cache):
+    base = {"state": "RETAINED_OPERATION_HINT", "operation_family": "OPAQUE_SHELL",
+            "original_acceptance_inferred": False, "effect_verified": False,
+            "execution_authorized": False, "automatic_retry": False}
+    try:
+        payload = _historical_batch_json(_path(job_id), "input.json", [2 * 1024 * 1024])
+        command, key = _historical_root_batch_member(data, payload)
+        cache = batch_cache if batch_cache is not None else {}
+        cache_key = (manifest.get("batch_id"), manifest["request_sha256"], tuple(manifest["job_ids"]))
+        if cache_key not in cache:
+            cache[cache_key] = _historical_structured_batch_identity(manifest)
+        recovered = cache[cache_key]
+        state = recovered["state"]
+        if state != "BATCH_EXACT_REQUEST_MATCHED":
+            return {**base, "batch_identity_reconstruction": state}
+        if recovered["member_digests"].get(job_id) != _batch_request_digest(["root_shell", command, key]):
+            return {**base, "batch_identity_reconstruction": "BATCH_MEMBER_IDENTITY_CONFLICT"}
+        import remote_resources
+        import coolify_provider
+        names = {name for provider in (remote_resources, coolify_provider)
+                 for name, template in provider.historical_root_observation_catalog().items()
+                 if template == command}
+        return {**base, "state": "EXACT_REQUEST_MATCHED", "batch_identity_reconstruction": state,
+                "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
+                **({"operation_family": "REGISTERED_ROOT_OBSERVATION", "operation_hint": next(iter(names)),
+                    "hint_source": "exact_current_adapter_template"} if len(names) == 1 else {})}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        return {**base, "state": "INPUT_UNAVAILABLE"}
+
+
 def _historical_batch_binding(job_id, data, batch_cache=None):
     """Correlate a job with its immutable batch membership, never its command."""
     batch_id = data.get("batch_id")
@@ -5159,7 +5265,10 @@ def _historical_batch_binding(job_id, data, batch_cache=None):
                 "effect_verified": False, "execution_authorized": False, "automatic_retry": False}
         semantic = _historical_registered_operation(job_id, data, manifest, batch_cache)
         if semantic["state"] == "NOT_APPLICABLE":
-            semantic = _historical_single_shell_observation(job_id, data, manifest)
+            if manifest.get("request_contract") == "registry.root-shell-batch.v1":
+                semantic = _historical_root_batch_observation(job_id, data, manifest, batch_cache)
+            else:
+                semantic = _historical_single_shell_observation(job_id, data, manifest)
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
                 **expectation,
                 "request_sha256": manifest["request_sha256"],

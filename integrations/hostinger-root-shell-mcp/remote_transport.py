@@ -272,6 +272,63 @@ def _template_meta_command(wp, post_id):
 
 # The native inventory kinds use one fragment assembler. Each registered
 # kind derives the public operation name from the native implementation.
+def _historical_file_parameters(command):
+    tokens = shlex.split(command)
+    if len(tokens) != 2 or tokens[0] != "sha256sum":
+        return None
+    parent, filename = os.path.split(tokens[1])
+    suffix = upload_dir({"root": ""})
+    if not parent.endswith(suffix):
+        return None
+    root = parent[:-len(suffix)]
+    if not root.startswith("/"):
+        return None
+    if _file_sha256_command({"root": root}, root, filename) == command:
+        return {"filename": filename}
+    return None
+
+
+def _historical_template_parameters(command):
+    tokens = shlex.split(command)
+    if len(tokens) != 7 or not tokens[0].startswith("MAD4B_TEMPLATE_ID="):
+        return None
+    if tokens[1:4] != ["wp", "--skip-plugins", "--skip-themes"] or not tokens[4].startswith("--path="):
+        return None
+    root = tokens[4][len("--path="):]
+    raw = tokens[0].split("=", 1)[1]
+    if not root.startswith("/") or not re.fullmatch(r"[1-9][0-9]{0,9}", raw):
+        return None
+    post_id = int(raw)
+    _validate_wpcli_readback("template_meta_sha256", post_id)
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    if _template_meta_command(wp, post_id) == command:
+        return {"post_id": post_id}
+    return None
+
+
+READBACK_OPERATION_REGISTRY["file_sha256"]["historical_parameters"] = _historical_file_parameters
+READBACK_OPERATION_REGISTRY["template_meta_sha256"]["historical_parameters"] = _historical_template_parameters
+
+
+def historical_readback_parameters(operation, candidates):
+    """Recover only uniquely matching registered parameter templates; no I/O."""
+    spec = readback_operation_spec(operation)
+    if not spec["parameters"]:
+        return {}
+    resolver = spec.get("historical_parameters")
+    if resolver is None:
+        return None
+    found = []
+    for candidate in candidates:
+        try:
+            params = resolver(candidate)
+        except (ValueError, TypeError, KeyError):
+            continue
+        if params is not None and set(params) == set(spec["parameters"]) and params not in found:
+            found.append(params)
+    return found[0] if len(found) == 1 else None
+
+
 def _inventory_kind(kind):
     return kind
 

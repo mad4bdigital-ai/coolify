@@ -552,3 +552,14 @@ Shell and parameterized scoped readbacks retain original hashes only; no command
 argument value or missing predicate is reconstructed from a digest. These local
 checksums do not authenticate an adversarially rewritten store or prove execution.
 Legacy manifests remain readable; no migration or automatic retry is performed.
+
+
+### Historical parameter and root batch reconstruction
+
+Registered readback adapters can expose bounded lexical parameter recognizers.
+File and template readers regenerate the exact current command template before
+returning a candidate. Root batch discovery selects a unique retained command
+candidate by its recorded timing hash, then requires the complete ordered batch
+request digest including defaults and retained predicates. No candidate is run,
+returned verbatim, or used as new authority. Missing templates, unknown wrapper
+shapes, unavailable inputs, and unmatched hashes remain unresolved.
