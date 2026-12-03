@@ -167,6 +167,8 @@ jobs:
         run: composer install --no-interaction --prefer-dist --no-progress
       - name: Run native Parser integration on disposable SQLite
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Verify external volume preflight
+        run: vendor/bin/pest tests/Unit/ComposeExternalVolumePreflightTest.php
       - name: Verify native MCP Docker runtime diagnostics
         run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
       - name: Checkout exact upstream Coolify compatibility target

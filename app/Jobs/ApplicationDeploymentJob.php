@@ -923,6 +923,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         // This overwrites the build-time .env with ALL variables (build-time + runtime)
         $this->save_runtime_environment_variables();
 
+        $this->validate_external_compose_volumes_before_stop();
         $this->pull_docker_compose_images();
 
         $this->stop_running_container(force: true);
@@ -964,6 +965,43 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         return $composeFile;
+    }
+
+    /**
+     * Check resolved external volumes on the deployment destination while the
+     * current containers are still running. Compose config is held in memory,
+     * never written to the deployment log (it can contain runtime secrets).
+     */
+    private function validate_external_compose_volumes_before_stop(): void
+    {
+        $this->application_deployment_queue->addLogEntry('Validating external Compose volumes before stopping the current deployment.');
+        $workdir = $this->workdir;
+        $command = "{$this->coolify_variables} docker compose --env-file {$workdir}/.env --project-name {$this->application->uuid} --project-directory {$workdir} -f {$workdir}{$this->docker_compose_location} config --format json 2>/dev/null";
+
+        try {
+            $resolved = instant_remote_process([executeInDocker($this->deployment_uuid, $command)], $this->server);
+            $names = \App\Support\ComposeExternalVolumePreflight::names($resolved);
+        } catch (\Throwable) {
+            // Do not include rendered configuration or interpolation values in logs.
+            throw new DeploymentException('Compose preflight failed: unable to resolve and validate external volume declarations. Existing containers have not been stopped by this deployment.');
+        }
+
+        if ($names === []) {
+            return;
+        }
+
+        foreach ($names as $name) {
+            try {
+                $actual = instant_remote_process(["docker volume inspect --format '{{.Name}}' ".escapeshellarg($name)." 2>/dev/null"], $this->mainServer);
+                if ($actual !== $name) {
+                    throw new \RuntimeException('Volume identity could not be verified.');
+                }
+            } catch (\Throwable) {
+                throw new DeploymentException('Compose preflight failed: an external volume is missing or cannot be verified on the deployment destination. Existing containers have not been stopped by this deployment. Check external volume configuration and ownership before retrying.');
+            }
+        }
+
+        $this->application_deployment_queue->addLogEntry('External Compose volumes verified on the deployment destination.');
     }
 
     private function pull_docker_compose_images(): void
