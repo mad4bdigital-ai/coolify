@@ -803,7 +803,7 @@ def get_bulk_resource_capacity() -> dict:
 
 @server.tool()
 def maintain_local_worker_settlement(max_records: int = 16, apply: bool = False) -> dict:
-    """Preview or persist exact pre-child local worker retirement evidence.
+    """Preview or persist exact local worker retirement and witnessed child cleanup.
 
     No remote commands, receipt replacement, stream completion claim or retry.
     """

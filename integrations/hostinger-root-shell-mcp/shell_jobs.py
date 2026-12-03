@@ -281,7 +281,76 @@ def estimate_inventory_memory(observations, expected_payload_bytes):
     return max(estimates, default=None)
 
 
-def _pre_child_settlement_binding(directory, metadata, receipt):
+def _read_child_cleanup(directory, metadata, receipt):
+    """Validate the worker's direct-child cleanup, not descendant termination."""
+    try:
+        path = directory / "local-child-cleanup.json"
+        if path.is_symlink() or not path.is_file():
+            return None
+        record = json.loads(path.read_text())
+        body = {key: value for key, value in record.items() if key != "evidence_sha256"}
+        child = body.get("child_pid")
+        marker = directory / "child.pid"
+        if (body.get("contract") != "registry.local-child-cleanup.v1"
+                or body.get("job_id") != directory.name
+                or body.get("status_sha256") != _batch_request_digest(metadata)
+                or body.get("receipt_sha256") != _batch_request_digest(receipt)
+                or type(child) is not int or child <= 1
+                or marker.is_symlink() or int(marker.read_text()) != child
+                or type(body.get("child_returncode")) is not int
+                or body.get("owned_child_reaped") is not True
+                or body.get("local_pipes_closed") is not True
+                or body.get("local_streams_drained") is not False
+                or body.get("remote_execution_verified") is not False
+                or body.get("local_descendants_verified") is not False
+                or record.get("evidence_sha256") != _batch_request_digest(body)):
+            return None
+        return record
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _publish_local_evidence(directory, name, record):
+    """Publish a first-writer local observation without replacing history."""
+    temp = _prepare_json_record(directory, record)
+    try:
+        try:
+            os.link(temp, directory / name)
+        except FileExistsError:
+            return False
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _publish_child_cleanup(directory, metadata, failure, proc):
+    """Record only completed local cleanup by the actual owning worker."""
+    if type(proc.returncode) is not int or any(
+            pipe is not None and not pipe.closed for pipe in (proc.stdout, proc.stderr)):
+        return
+    current, receipt = _local_settlement_inputs(directory)
+    if (current != metadata or metadata.get("job_id") != directory.name
+            or receipt.get("state") != "failed" or receipt.get("failure_stage") != "worker_runtime"
+            or receipt.get("worker_failure_observation") != failure
+            or failure.get("child_started") is not True):
+        return
+    body = {"contract": "registry.local-child-cleanup.v1", "job_id": directory.name,
+            "status_sha256": _batch_request_digest(metadata),
+            "receipt_sha256": _batch_request_digest(receipt),
+            "child_pid": proc.pid, "child_returncode": proc.returncode,
+            "owned_child_reaped": True, "local_pipes_closed": True,
+            "local_streams_drained": False, "remote_execution_verified": False,
+            "local_descendants_verified": False}
+    _publish_local_evidence(directory, "local-child-cleanup.json",
+                            {**body, "evidence_sha256": _batch_request_digest(body)})
+
+
+def _local_settlement_binding(directory, metadata, receipt):
     """Exact immutable inputs to a local-only settlement observation."""
     if (not isinstance(metadata, dict) or not isinstance(receipt, dict)
             or metadata.get("job_id") != directory.name
@@ -291,17 +360,25 @@ def _pre_child_settlement_binding(directory, metadata, receipt):
             or receipt.get("failure_stage") != "worker_runtime"):
         return None
     observation = _project_worker_failure(receipt)
-    if (observation["state"] != "OBSERVED" or observation["child_started"]
-            or observation["stage"] not in ("resolve_ssh_argv", "spawn_ssh_child")):
+    if observation["state"] != "OBSERVED":
         return None
-    if observation["stage"] == "spawn_ssh_child" and observation["errno_name"] not in (
-            "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC"):
+    post_child = observation["child_started"]
+    if not post_child:
+        if observation["stage"] not in ("resolve_ssh_argv", "spawn_ssh_child"):
+            return None
+        if observation["stage"] == "spawn_ssh_child" and observation["errno_name"] not in (
+                "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC"):
+            return None
+    elif observation["stage"] in ("resolve_ssh_argv", "spawn_ssh_child"):
         return None
     try:
         for name in ("status.json", "result.json", "child.pid", "worker.pid", "local-settlement.json"):
             if (directory / name).is_symlink():
                 return None
-        if directory.is_symlink() or (directory / "child.pid").exists():
+        if directory.is_symlink() or (not post_child and (directory / "child.pid").exists()):
+            return None
+        cleanup = _read_child_cleanup(directory, metadata, receipt) if post_child else None
+        if post_child and cleanup is None:
             return None
         identity = metadata["worker_identity"]
         if (not isinstance(identity, dict) or type(identity.get("pid")) is not int
@@ -316,19 +393,25 @@ def _pre_child_settlement_binding(directory, metadata, receipt):
             return None
         return {"job_id": directory.name, "status_sha256": _batch_request_digest(metadata),
                 "receipt_sha256": _batch_request_digest(receipt),
-                "failure_stage": observation["stage"], "errno_name": observation["errno_name"]}
+                "failure_stage": observation["stage"], "errno_name": observation["errno_name"],
+                **({"child_cleanup_sha256": cleanup["evidence_sha256"]} if post_child else {})}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def _read_pre_child_settlement(directory, binding):
+def _settlement_contract(binding):
+    return ("registry.local-post-child-settlement.v1" if binding and "child_cleanup_sha256" in binding
+            else "registry.local-pre-child-settlement.v1")
+
+
+def _read_local_settlement(directory, binding):
     path = directory / "local-settlement.json"
     try:
         if path.is_symlink():
             raise ValueError("invalid_settlement")
         record = json.loads(path.read_text())
         body = {key: value for key, value in record.items() if key != "evidence_sha256"}
-        if (binding is None or body.get("contract") != "registry.local-pre-child-settlement.v1"
+        if (binding is None or body.get("contract") != _settlement_contract(binding)
                 or body.get("binding") != binding
                 or body.get("worker_observation") not in ("RECORDED_WORKER_NOT_OBSERVED",
                     "IDENTITY_NOT_MATCHED", "MATCHED_ZOMBIE")
@@ -347,21 +430,23 @@ def _read_pre_child_settlement(directory, binding):
 def _observe_failed_worker_reservation(directory, metadata, receipt):
     """Assess future local write budget only, never settle execution.
 
-    A pre-child failure plus a positively identified retired worker can
-    establish no future local writes by that worker. Older opaque failures,
-    post-spawn failures, different namespaces and ambiguous identity retain
-    their reservations. Existing bytes remain accounted for by statvfs.
+    A pre-child failure or witnessed direct-child cleanup plus positive
+    worker retirement can establish no future worker writes. Unobserved
+    cleanup, ambiguous identities and older opaque failures retain reservations.
+    This does not establish local descendant or remote process termination.
     """
     base = {"state": "RETAINED", "remote_execution_verified": False,
             "local_streams_drained": False, "automatic_retry": False}
-    binding = _pre_child_settlement_binding(directory, metadata, receipt)
+    binding = _local_settlement_binding(directory, metadata, receipt)
     if binding is None:
         return base
-    retained = _read_pre_child_settlement(directory, binding)
+    release_state = ("LOCAL_POST_CHILD_RESERVATION_RELEASE_ELIGIBLE" if "child_cleanup_sha256" in binding
+                     else "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE")
+    retained = _read_local_settlement(directory, binding)
     if retained is False:
         return {**base, "settlement_evidence_state": "INVALID"}
     if retained is not None:
-        return {**base, "state": "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
+        return {**base, "state": release_state,
                 "worker_observation": retained["worker_observation"],
                 "failure_stage": binding["failure_stage"], "errno_name": binding["errno_name"],
                 "settlement_evidence_state": "PERSISTED"}
@@ -375,7 +460,7 @@ def _observe_failed_worker_reservation(directory, metadata, receipt):
         if (recorded["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                 or recorded["pid_namespace"] != os.readlink("/proc/self/ns/pid")):
             return base
-        return {**base, "state": "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
+        return {**base, "state": release_state,
                 "worker_observation": identity["state"],
                 "failure_stage": binding["failure_stage"], "errno_name": binding["errno_name"],
                 "settlement_evidence_state": "LIVE_OBSERVATION"}
@@ -422,29 +507,17 @@ def local_settlement_tick(max_records, apply=False):
                 confirmed = _observe_failed_worker_reservation(directory, metadata, receipt)
                 if confirmed.get("settlement_evidence_state") != "LIVE_OBSERVATION":
                     continue
-                binding = _pre_child_settlement_binding(directory, metadata, receipt)
+                binding = _local_settlement_binding(directory, metadata, receipt)
                 if binding is None:
                     continue
-                body = {"contract": "registry.local-pre-child-settlement.v1", "binding": binding,
+                body = {"contract": _settlement_contract(binding), "binding": binding,
                         "worker_observation": confirmed["worker_observation"],
                         "local_streams_drained": False, "remote_execution_verified": False,
                         "automatic_retry": False}
                 record = {**body, "evidence_sha256": _batch_request_digest(body)}
-                temp = _prepare_json_record(directory, record)
-                try:
-                    try:
-                        os.link(temp, directory / "local-settlement.json")
-                    except FileExistsError:
-                        continue
-                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    if _read_pre_child_settlement(directory, binding) == record:
-                        report["persisted"] += 1
-                finally:
-                    temp.unlink(missing_ok=True)
+                if (_publish_local_evidence(directory, "local-settlement.json", record)
+                        and _read_local_settlement(directory, binding) == record):
+                    report["persisted"] += 1
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return report
@@ -464,6 +537,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     settled_pre_child = 0
     persisted_pre_child = 0
     released_pre_child_bytes = 0
+    settled_post_child = 0
+    persisted_post_child = 0
+    released_post_child_bytes = 0
     for directory in ROOT.iterdir():
         try:
             if (directory.name == exclude_job_id or directory.is_symlink()
@@ -516,6 +592,11 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                 settled_pre_child += 1
                 released_pre_child_bytes += budget
                 continue
+            if settlement["state"] == "LOCAL_POST_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+                settled_post_child += 1
+                persisted_post_child += settlement.get("settlement_evidence_state") == "PERSISTED"
+                released_post_child_bytes += budget
+                continue
         # Missing or contradictory evidence retains a conservative budget.
         # This does not establish that the remote operation is still running.
         reserved += budget
@@ -531,6 +612,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         "pre_child_reservation_release_count": settled_pre_child,
         "persisted_pre_child_reservation_release_count": persisted_pre_child,
         "pre_child_reservation_release_bytes": released_pre_child_bytes,
+        "post_child_reservation_release_count": settled_post_child,
+        "persisted_post_child_reservation_release_count": persisted_post_child,
+        "post_child_reservation_release_bytes": released_post_child_bytes,
         "reserved_bytes": reserved,
         "new_job_reservation_bytes": requested,
         "capacity_available": free >= needed,
@@ -3280,6 +3364,7 @@ def run_worker(job_id):
     proc = None
     selector = None
     stage = "resolve_ssh_argv"
+    failure = None
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
@@ -3410,6 +3495,13 @@ def run_worker(job_id):
                 proc.wait(timeout=PIPE_DRAIN_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
                 _retain_worker(proc)
+            else:
+                if failure is not None:
+                    try:
+                        _publish_child_cleanup(directory, metadata, failure, proc)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        # Missing cleanup evidence retains the reservation.
+                        pass
 
 def _restart_worker_observed(directory, metadata):
     """Preserve a matching live worker; never infer remote completion from it."""

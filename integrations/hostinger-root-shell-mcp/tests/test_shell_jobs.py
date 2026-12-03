@@ -115,6 +115,20 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "failed")
             self.assertEqual(result["worker_failure_observation"]["stage"], "initialize_stream_selector")
             self.assertTrue(result["worker_failure_observation"]["child_started"])
+            metadata = json.loads((job / "status.json").read_text())
+            cleanup = shell_jobs._read_child_cleanup(job, metadata, result)
+            self.assertIsNotNone(cleanup)
+            self.assertFalse(cleanup["local_streams_drained"])
+            self.assertFalse(cleanup["local_descendants_verified"])
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_NOT_MATCHED"}):
+                self.assertEqual(shell_jobs.resource_status()["post_child_reservation_release_count"], 1)
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True)["persisted"], 1)
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "DIFFERENT_PROCESS_CONTEXT"}):
+                self.assertEqual(shell_jobs.resource_status()["persisted_post_child_reservation_release_count"], 1)
+                self.assertEqual(shell_jobs.status(job.name)["execution_evidence"]["execution_state"], "UNKNOWN")
+                (job / "local-child-cleanup.json").write_text("{}")
+                self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
     def test_owned_worker_reaper_collects_real_child_without_signalling(self):
         import subprocess
