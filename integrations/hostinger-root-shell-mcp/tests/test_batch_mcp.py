@@ -19,6 +19,21 @@ def handler(name):
 
 
 class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_remote_receipt_handler_uses_bounded_settings_and_preserves_error(self):
+        from unittest.mock import call
+        with patch.object(shell_jobs, "_resource_setting", side_effect=[60, 3600]) as setting, patch.object(
+                shell_jobs, "recover_remote_receipt_coordinated", return_value={"state": "fixture"}) as recover:
+            self.assertEqual(await handler("get_shell_remote_receipt")("a" * 32), {"state": "fixture"})
+        self.assertEqual(setting.call_args_list, [
+            call("SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS", 60, 1, 86400),
+            call("SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS", 3600, 60, 31536000)])
+        recover.assert_called_once_with("a" * 32, 60, 3600)
+        with patch.object(shell_jobs, "_resource_setting", side_effect=ValueError("invalid fixture setting")), patch.object(
+                shell_jobs, "recover_remote_receipt_coordinated") as recover:
+            self.assertEqual(await handler("get_shell_remote_receipt")("a" * 32),
+                             {"error": "remote_receipt_unavailable", "job_id": "a" * 32, "automatic_retry": False})
+        recover.assert_not_called()
+
     async def test_status_returns_existing_batch_evidence(self):
         expected = {"batch_id": "a" * 32, "summary": {"application_effect_verified": False}}
         with patch.object(shell_jobs, "batch_status", return_value=expected) as status:
