@@ -49,6 +49,18 @@ def source_context(root):
                "dependencies_sha256": digest(distributions),
                "scope": "complete_tracked_integration_tree_and_workflow",
                "environment_complete": False}
+    # Pin shared resources and the observation contract for every suite.
+    # Include all non-Python tracked files conservatively, and the analyzers
+    # themselves even when a particular suite does not import them.
+    from ci_suite_context import suite_contexts
+    shared = {key: value for key, value in context.items()
+              if key not in ("source_sha256", "source_files")}
+    shared["shared_source_sha256"] = digest({
+        name: value for name, value in files.items()
+        if not name.endswith(".py") or Path(name).name in
+        ("ci_validation_observation.py", "ci_suite_context.py", "runtime_dependency_audit.py",
+         "ci_dependency_impact.py", "__init__.py", "conftest.py")})
+    context["suite_contexts"] = suite_contexts(root, shared)
     return context
 
 
