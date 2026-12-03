@@ -3146,6 +3146,54 @@ class DurableJobTests(unittest.TestCase):
             stale, _ = shell_jobs.prepare_historical_verification_batch("e"*64, [selection])
             self.assertEqual(stale["reason"], "historical_snapshot_unconfirmed")
 
+    def test_historical_verification_auto_arguments_are_private_and_exact(self):
+        args = {"target_id": "private-target", "scope_id": "private-scope",
+                "operation": "core_version"}
+        group = {"group_sha256": "a"*64, "operation": "core_version",
+                 "verification_request_sha256": shell_jobs._batch_request_digest(
+                     shell_jobs.batch_request_identity("readback", [args])),
+                 "expected_stdout_sha256": "b"*64, "job_ids": ["c"*32, "e"*32]}
+        snapshot = "d"*64
+        def page(**kwargs):
+            kwargs["_verification_requests"].update({job_id: args for job_id in group["job_ids"]})
+            return {"state": "OBSERVED", "snapshot_consistent": True, "snapshot": snapshot,
+                    "verification_grouping": {"groups": [group]}, "items": []}
+        selection = [{"group_sha256": group["group_sha256"]}]
+        with patch.object(shell_jobs, "historical_evidence_page", side_effect=page):
+            result, requests = shell_jobs.prepare_historical_verification_batch(snapshot, selection)
+            self.assertEqual(result["state"], "PREPARED")
+            self.assertEqual(requests, [args])
+            self.assertNotIn("private", json.dumps(result))
+            group["verification_request_sha256"] = "f"*64
+            rejected, requests = shell_jobs.prepare_historical_verification_batch(snapshot, selection)
+            self.assertEqual(rejected["reason"], "verification_request_identity_conflict")
+            self.assertEqual(requests, [])
+
+    def test_historical_verification_bulk_assessment_never_releases_claim(self):
+        group = {"group_sha256": "a"*64, "job_ids": ["b"*32],
+                 "expected_stdout_sha256": "c"*64}
+        args = {"target_id": "fixture", "scope_id": "fixture", "operation": "core_version"}
+        prepared = {"state": "PREPARED", "verification_batch_id": "d"*32,
+                    "request_sha256": "e"*64, "groups": [group]}
+        manifest = {"request_sha256": "e"*64, "request_contract": "registry.scoped-readback-batch.v1",
+                    "job_ids": ["f"*32]}
+        report = {"pagination": {"total": 1}, "items": [{"job_id": "f"*32,
+                    "admission": {"state": "submitted"}, "execution_evidence": {
+                        "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+                        "local_streams_drained": True, "complete_streams": {"stdout": {"sha256": "c"*64}}}}]}
+        with patch.object(shell_jobs, "prepare_historical_verification_batch", return_value=(prepared, [args])), \
+                patch.object(shell_jobs, "_load_batch_manifest", return_value=manifest), \
+                patch.object(shell_jobs, "replay_batch", return_value=report), \
+                patch.object(shell_jobs, "_valid_stream_evidence", return_value=True):
+            result = shell_jobs.assess_historical_verification_batch("0"*64, [], "d"*32)
+            self.assertEqual(result["items"][0]["state"], "OBSERVED_PREDICATE_MATCH")
+            self.assertFalse(result["original_claim_released"])
+            self.assertFalse(result["historical_effect_verified"])
+            self.assertFalse(result["original_execution_verified"])
+            report["items"][0]["execution_evidence"]["local_streams_drained"] = False
+            result = shell_jobs.assess_historical_verification_batch("0"*64, [], "d"*32)
+            self.assertEqual(result["items"][0]["state"], "RECEIPT_UNCONFIRMED")
+
     def test_historical_verification_groups_require_same_bound_predicate(self):
         def row(job, request, expected, state="BOUND_PREDICATE_REVIEW"):
             return {"job_id": job, "historical_verification_plan": {

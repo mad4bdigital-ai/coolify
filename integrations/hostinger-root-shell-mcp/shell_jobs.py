@@ -5242,7 +5242,7 @@ def _historical_root_batch_observation(job_id, data, manifest, batch_cache):
         return {**base, "state": "INPUT_UNAVAILABLE"}
 
 
-def _historical_batch_binding(job_id, data, batch_cache=None):
+def _historical_batch_binding(job_id, data, batch_cache=None, *, verification_requests=None):
     """Correlate a job with its immutable batch membership, never its command."""
     batch_id = data.get("batch_id")
     if batch_id is None:
@@ -5269,6 +5269,8 @@ def _historical_batch_binding(job_id, data, batch_cache=None):
                 semantic = _historical_root_batch_observation(job_id, data, manifest, batch_cache)
             else:
                 semantic = _historical_single_shell_observation(job_id, data, manifest)
+        if predicate is not None and verification_requests is not None:
+            verification_requests[job_id] = predicate["args"]
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
                 **expectation,
                 "request_sha256": manifest["request_sha256"],
@@ -5429,10 +5431,11 @@ def _historical_verification_plan(row):
     return {**base, "state": "INDEPENDENT_ROUTE_UNREGISTERED"}
 
 
-def _historical_evidence_rows():
+def _historical_evidence_rows(*, verification_requests=None):
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
     batch_cache = {}
+    batch_requests, workflow_requests = {}, {}
     for directory in sorted(ROOT.iterdir(), key=lambda p: p.name):
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -5481,7 +5484,8 @@ def _historical_evidence_rows():
                 route = "existing_remote_receipt_readback"
             else:
                 route = "independent_effect_readback_required"
-            binding = _historical_batch_binding(directory.name, data, batch_cache)
+            binding = _historical_batch_binding(directory.name, data, batch_cache,
+                verification_requests=batch_requests if verification_requests is not None else None)
             if (binding["state"] == "BATCH_MEMBER_CONFLICT"
                     or binding.get("historical_operation_context", {}).get("batch_identity_reconstruction")
                     == "BATCH_MEMBER_IDENTITY_CONFLICT"):
@@ -5511,7 +5515,8 @@ def _historical_evidence_rows():
     # creating plans or opening a verifier. Standalone jobs have no implied
     # expected effect merely because a batch digest exists.
     from adaptive_workflow import historical_effect_contexts
-    contexts = historical_effect_contexts(rows)
+    contexts = (historical_effect_contexts(rows, verification_requests=workflow_requests)
+                if verification_requests is not None else historical_effect_contexts(rows))
     candidates = _historical_manifest_candidates(row["job_id"] for row in rows
         if row["historical_batch_binding"]["state"] == "NO_BATCH_RECORDED")
     for row in rows:
@@ -5552,6 +5557,14 @@ def _historical_evidence_rows():
                       else "EXTERNAL_ACCEPTANCE_EVIDENCE_REQUIRED"),
             "historical_effect_verified": False, "automatic_retry": False}
         row["historical_verification_plan"] = _historical_verification_plan(row)
+        if (verification_requests is not None and
+                row["historical_verification_plan"]["state"] == "BOUND_PREDICATE_REVIEW"):
+            job_id = row["job_id"]
+            args = (workflow_requests if context.get("expectation_source") == "immutable_workflow_intent"
+                    else batch_requests).get(job_id)
+            if (args is not None and _batch_request_digest(batch_request_identity("readback", [args]))
+                    == context.get("verification_request_sha256")):
+                verification_requests[job_id] = args
     return rows
 
 
@@ -6059,19 +6072,28 @@ def prepare_historical_verification_batch(snapshot, selections, after="", limit=
         return {**base, "reason": "invalid_verification_selection"}, []
     try:
         from readback_operations import inspect_readback_request_contract
-        page = historical_evidence_page(after=after, limit=limit, snapshot=snapshot)
+        recovered = {}
+        discover = any(isinstance(item, dict) and "operation" not in item for item in selections)
+        options = {"_verification_requests": recovered} if discover else {}
+        page = historical_evidence_page(after=after, limit=limit, snapshot=snapshot, **options)
         if page["state"] != "OBSERVED" or not page["snapshot_consistent"] or page["snapshot"] != snapshot:
             return {**base, "reason": "historical_snapshot_unconfirmed"}, []
         groups = {group["group_sha256"]: group for group in page["verification_grouping"]["groups"]}
         selected = {}
         for item in selections:
-            if not isinstance(item, dict) or set(item) != {"group_sha256", "operation"}:
+            if not isinstance(item, dict) or set(item) not in ({"group_sha256"}, {"group_sha256", "operation"}):
                 return {**base, "reason": "invalid_verification_selection"}, []
             group_id = item["group_sha256"]
             group = groups.get(group_id)
             if group is None or group_id in selected:
                 return {**base, "reason": "verification_group_unavailable_or_duplicate"}, []
-            args = item["operation"]
+            if "operation" in item:
+                args = item["operation"]
+            else:
+                candidates = [recovered.get(job_id) for job_id in group["job_ids"]]
+                if not candidates or candidates[0] is None or any(args != candidates[0] for args in candidates):
+                    return {**base, "reason": "bound_verification_arguments_unavailable"}, []
+                args = candidates[0]
             if (inspect_readback_request_contract(args)["state"] != "CONTRACT_SHAPE_VALIDATED"
                     or args["operation"] != group["operation"]
                     or _batch_request_digest(batch_request_identity("readback", [args]))
@@ -6094,7 +6116,58 @@ def prepare_historical_verification_batch(snapshot, selections, after="", limit=
         return {**base, "reason": "verification_preparation_unavailable"}, []
 
 
-def historical_evidence_page(after="", limit=100, snapshot=""):
+def assess_historical_verification_batch(snapshot, selections, verification_batch_id, after="", limit=100):
+    """Assess retained readback receipts without releasing the original claim."""
+    base = {"contract": "registry.historical-verification-assessment.v1",
+            "state": "UNCONFIRMED", "verification_batch_id": verification_batch_id,
+            "items": [], "original_execution_verified": False,
+            "historical_effect_verified": False, "current_effect_verified": False,
+            "original_claim_released": False, "automatic_retry": False}
+    prepared, requests = prepare_historical_verification_batch(snapshot, selections, after, limit)
+    if prepared["state"] != "PREPARED":
+        return {**base, "reason": prepared.get("reason", "verification_preparation_unavailable")}
+    if prepared["verification_batch_id"] != verification_batch_id:
+        return {**base, "reason": "verification_batch_identity_conflict"}
+    try:
+        manifest = _load_batch_manifest(verification_batch_id)
+        if (manifest["request_sha256"] != prepared["request_sha256"]
+                or manifest.get("request_contract") != "registry.scoped-readback-batch.v1"
+                or len(manifest["job_ids"]) != len(requests)):
+            return {**base, "reason": "verification_batch_identity_conflict"}
+        report = replay_batch(verification_batch_id, batch_request_identity("readback", requests),
+                              page_limit=len(requests))
+        if (report is None or report["pagination"]["total"] != len(requests)
+                or [item["job_id"] for item in report["items"]] != manifest["job_ids"]
+                or _load_batch_manifest(verification_batch_id) != manifest):
+            return {**base, "reason": "verification_receipt_identity_unconfirmed"}
+        original_ids = {job_id for group in prepared["groups"] for job_id in group["job_ids"]}
+        if original_ids.intersection(manifest["job_ids"]):
+            return {**base, "reason": "verification_member_not_independent"}
+        items = []
+        for group, member in zip(prepared["groups"], report["items"]):
+            evidence = member.get("execution_evidence") or {}
+            streams = evidence.get("complete_streams")
+            observed = None
+            if (member["admission"]["state"] == "submitted"
+                    and evidence.get("execution_state") == "COMPLETED"
+                    and evidence.get("receipt_state") == "AVAILABLE"
+                    and evidence.get("local_streams_drained") is True
+                    and _valid_stream_evidence(streams)):
+                observed = streams["stdout"]["sha256"]
+            items.append({"group_sha256": group["group_sha256"], "job_ids": group["job_ids"],
+                          "verification_job_id": member["job_id"],
+                          "state": ("RECEIPT_UNCONFIRMED" if observed is None else
+                                    "OBSERVED_PREDICATE_MATCH" if observed == group["expected_stdout_sha256"]
+                                    else "OBSERVED_PREDICATE_MISMATCH"),
+                          "observed_stdout_sha256": observed,
+                          "expected_stdout_sha256": group["expected_stdout_sha256"],
+                          "causal_relation_verified": False, "historical_order_verified": False})
+        return {**base, "state": "OBSERVED", "items": items}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "reason": "verification_assessment_unavailable"}
+
+
+def historical_evidence_page(after="", limit=100, snapshot="", *, _verification_requests=None):
     """Optimistically validate a complete projection and bind every page to it.
 
     Two matching observations are not a transactional filesystem snapshot.
@@ -6117,19 +6190,25 @@ def historical_evidence_page(after="", limit=100, snapshot=""):
         return {**base, "state": "UNAVAILABLE"}
     try:
         before = ROOT.stat()
-        first = _historical_evidence_rows()
-        second = _historical_evidence_rows()
+        first_args, second_args = {}, {}
+        first = (_historical_evidence_rows(verification_requests=first_args)
+                 if _verification_requests is not None else _historical_evidence_rows())
+        second = (_historical_evidence_rows(verification_requests=second_args)
+                  if _verification_requests is not None else _historical_evidence_rows())
         after_stat = ROOT.stat()
     except OSError:
         return {**base, "state": "SNAPSHOT_UNSTABLE"}
     identity = (before.st_dev, before.st_ino)
-    if identity != (after_stat.st_dev, after_stat.st_ino) or first != second:
+    if identity != (after_stat.st_dev, after_stat.st_ino) or first != second or first_args != second_args:
         return {**base, "state": "SNAPSHOT_UNSTABLE"}
     token = _batch_request_digest({"root": identity, "rows": first})
     if snapshot and snapshot != token:
         return {**base, "state": "SNAPSHOT_CHANGED"}
     rows = [row for row in first if row["job_id"] > after]
     page = rows[:limit]
+    if _verification_requests is not None:
+        _verification_requests.update({row["job_id"]: first_args[row["job_id"]] for row in page
+                                       if row["job_id"] in first_args})
     return {**base, "state": "OBSERVED", "items": page,
             "next_after": page[-1]["job_id"] if len(rows) > limit else None,
             "snapshot": token, "snapshot_consistent": not after or bool(snapshot),

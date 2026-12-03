@@ -1538,7 +1538,7 @@ def _historical_verifier_receipt(task, node, original_attempt, original_job_id):
         return {**base, "state": "VERIFIER_RECEIPT_UNAVAILABLE"}
 
 
-def historical_effect_contexts(rows):
+def historical_effect_contexts(rows, *, verification_requests=None):
     """Correlate historical members to existing immutable workflow verifiers.
 
     A matching expectation is not an observed effect, execution receipt or
@@ -1569,6 +1569,8 @@ def historical_effect_contexts(rows):
                                 or attempt.get("job_id") not in (None, job_id)
                                 or job_id in contexts):
                             contexts[job_id] = {"state": "WORKFLOW_IDENTITY_CONFLICT"}
+                            if verification_requests is not None:
+                                verification_requests.pop(job_id, None)
                             continue
                         context = {"state": "MATCHED_WORKFLOW_ATTEMPT",
                                    "plan_id": record["plan_id"], "revision": record["revision"],
@@ -1596,12 +1598,16 @@ def historical_effect_contexts(rows):
                                 effect_verified=False,
                                 execution_authorized=False,
                                 automatic_retry=False)
+                            if verification_requests is not None:
+                                verification_requests[job_id] = verifier["args"]
                         if task["kind"] == "shell" and attempt["phase"] == "execute":
                             context["historical_verifier_receipt"] = _historical_verifier_receipt(
                                 task, node, attempt, job_id)
                         contexts[job_id] = context
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # An incomplete scan must not certify uniqueness of a binding.
+        if verification_requests is not None:
+            verification_requests.clear()
         return {job_id: {"state": "WORKFLOW_INDEX_UNAVAILABLE"}
                 for entries in members.values() for job_id, _ in entries}
     return contexts

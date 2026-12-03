@@ -586,3 +586,16 @@ submission uses existing scoped preflight, admission and replay behavior. No
 historical command is replayed and no admission result proves historical effect.
 Arguments and stream content are omitted from the new response. The caller must
 supply matching request arguments; opaque historical jobs remain outside dispatch.
+
+
+### Bound verification argument discovery and grouped receipt assessment
+
+Selected groups may omit operation arguments. A private, per-scan map is
+populated from already validated batch and workflow intent, and must agree
+across both snapshot observations. Conflicting or missing arguments never
+select a readback. Public historical projections contain hashes only.
+Grouped assessment revalidates the current group selection, deterministic
+batch identity and complete retained member receipts. A matching digest is
+an observed predicate, not causal, current-effect or original execution
+proof. No claim release or settlement mutation is performed. Group membership
+changes require separate review rather than silently reusing a receipt.

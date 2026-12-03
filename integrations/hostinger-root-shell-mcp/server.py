@@ -898,8 +898,9 @@ async def submit_historical_verification_batch(snapshot: str, selections: list[d
                                                 apply: bool = False) -> dict:
     """Preview or submit exact bound historical readbacks using the existing batch engine.
 
-    Each selection contains group_sha256 and its original registered operation
-    arguments. The snapshot and full request hashes must match. The default
+    Each selection contains group_sha256 and optionally its original registered
+    operation arguments. Omitted arguments are discovered from bound intent.
+    The snapshot and full request hashes must match. The default
     is preview only; apply submits fresh readbacks, never the original action.
     No historical effect or settlement is inferred from admission.
     """
@@ -921,6 +922,18 @@ async def submit_historical_verification_batch(snapshot: str, selections: list[d
     return {**prepared, "state": "BATCH_OBSERVED", "submission_requested": True,
             "execution_dispatched": None, "members": members,
             "historical_effect_verified": False, "original_claim_released": False}
+
+
+@server.tool()
+def assess_historical_verification_batch(snapshot: str, selections: list[dict],
+                                        verification_batch_id: str, after: str = "", limit: int = 100) -> dict:
+    """Assess retained grouped readbacks against the same bound predicates.
+
+    Use a current snapshot and the same group membership and request identity.
+    No dispatch, causal proof, claim release or automatic retry.
+    """
+    from shell_jobs import assess_historical_verification_batch as assess
+    return assess(snapshot, selections, verification_batch_id, after, limit)
 
 
 @server.tool()
