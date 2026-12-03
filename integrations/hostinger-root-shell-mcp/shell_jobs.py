@@ -522,6 +522,55 @@ def _observe_failed_worker_reservation(directory, metadata, receipt):
         return base
 
 
+class EvidenceRuntimeMetrics:
+    """Bounded process-local timing histograms; never a policy or evidence source."""
+
+    ROUTES = ("historical", "receipt_recovery", "local_compaction", "remote_retention")
+    MODES = ("direct", "cold", "shared", "error")
+    RECORDS = ("status.json", "result.json")
+    BOUNDS_US = (10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 50000)
+    SAMPLE_EVERY = 16
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.scopes = {}
+        self.series = {}
+
+    def sample_scope(self, route):
+        if route not in self.ROUTES:
+            return False
+        with self.lock:
+            count = self.scopes.get(route, 0) + 1
+            self.scopes[route] = count
+            return count % self.SAMPLE_EVERY == 1
+
+    def record(self, route, record, mode, elapsed_ns):
+        if (route not in self.ROUTES or record not in self.RECORDS or mode not in self.MODES
+                or type(elapsed_ns) is not int or elapsed_ns < 0):
+            return
+        bucket = next((i for i, bound in enumerate(self.BOUNDS_US)
+                       if elapsed_ns <= bound * 1000), len(self.BOUNDS_US))
+        with self.lock:
+            counts = self.series.setdefault((route, record, mode), [0] * (len(self.BOUNDS_US) + 1))
+            counts[bucket] += 1
+
+    def snapshot(self):
+        with self.lock:
+            return {"contract": "registry.evidence-runtime-metrics.v1",
+                    "scope": "sampled_current_process_advisory_reads",
+                    "sample_every_scopes": self.SAMPLE_EVERY,
+                    "scopes_observed": dict(self.scopes),
+                    "histogram_upper_bounds_us": list(self.BOUNDS_US) + [None],
+                    "series": [{"route": route, "record": record, "mode": mode,
+                                "counts": list(counts), "samples": sum(counts)}
+                               for (route, record, mode), counts in sorted(self.series.items())],
+                    "paired_performance_comparison": False,
+                    "live_policy_changed": False, "execution_authorized": False}
+
+
+_evidence_runtime_metrics = EvidenceRuntimeMetrics()
+
+
 class EvidenceReadScope:
     """Reuse unchanged JSON records within one advisory job projection only."""
 
@@ -529,8 +578,10 @@ class EvidenceReadScope:
     MIN_ADAPTIVE_CHARS = 16 * 1024
     MAX_ADAPTIVE_CONTAINER_MARKERS = 32
 
-    def __init__(self, directory, *, adaptive=False):
+    def __init__(self, directory, *, adaptive=False, route=None):
         self.directory = directory
+        self.route = route
+        self.sampled = _evidence_runtime_metrics.sample_scope(route)
         self.adaptive = adaptive
         self.direct_only = set()
         self.entries = {}
@@ -551,6 +602,20 @@ class EvidenceReadScope:
             return None
 
     def read(self, path):
+        if not self.sampled:
+            return self._read(path)
+        start = time.perf_counter_ns()
+        before_hits = self.hits
+        mode = "error"
+        try:
+            value = self._read(path)
+            mode = ("shared" if self.hits > before_hits else
+                    "direct" if path.name in self.direct_only else "cold")
+            return value
+        finally:
+            _evidence_runtime_metrics.record(self.route, path.name, mode, time.perf_counter_ns() - start)
+
+    def _read(self, path):
         if path.parent != self.directory or path.name not in ("status.json", "result.json"):
             raise ValueError("invalid_evidence_read_scope")
         if path.name in self.direct_only:
@@ -1060,6 +1125,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "total_memory_reservation_bytes": reserved_memory,
             "remote_execution_verified": False, "release_performed": False,
             "scope": "local_capacity_scan_not_transactional"}
+        result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
         result["settlement_observability"] = {
             "contract": "registry.settlement-observability.v1",
             "scope": "retained_validated_local_settlement_certificates",
@@ -1720,7 +1786,7 @@ def _receipt_recovery_candidates(now):
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
-            read_scope = EvidenceReadScope(directory, adaptive=True)
+            read_scope = EvidenceReadScope(directory, adaptive=True, route="receipt_recovery")
             metadata = _read_evidence_json(directory / "status.json", read_scope)
             if (not isinstance(metadata, dict) or metadata.get("job_id") != directory.name
                     or not (metadata.get("containment_backend") == "systemd" or _legacy_receipt_enabled(metadata))
@@ -2182,7 +2248,7 @@ def local_compaction_candidates(min_age_seconds):
                     or now - result.stat().st_mtime < min_age_seconds
                     or receipt.is_symlink() or not receipt.is_file()):
                 continue
-            read_scope = EvidenceReadScope(directory, adaptive=True)
+            read_scope = EvidenceReadScope(directory, adaptive=True, route="local_compaction")
             for stream in ("stdout", "stderr"):
                 log = directory / (stream + ".log")
                 prefix = directory / (stream + ".prefix")
@@ -2306,7 +2372,7 @@ def remote_retention_candidates(min_age_seconds):
             result = directory / "result.json"
             if result.is_symlink() or not result.is_file() or now - result.stat().st_mtime < min_age_seconds:
                 continue
-            read_scope = EvidenceReadScope(directory, adaptive=True)
+            read_scope = EvidenceReadScope(directory, adaptive=True, route="remote_retention")
             metadata = _read_evidence_json(directory / "status.json", read_scope)
             if metadata.get("containment_backend") != "systemd":
                 continue
@@ -3152,7 +3218,7 @@ def _historical_evidence_rows():
                 continue
         except (OSError, ValueError):
             continue
-        read_scope = EvidenceReadScope(directory, adaptive=True)
+        read_scope = EvidenceReadScope(directory, adaptive=True, route="historical")
         try:
             data = status(directory.name, include_logs=False, _read_scope=read_scope)
             evidence = data["execution_evidence"]
