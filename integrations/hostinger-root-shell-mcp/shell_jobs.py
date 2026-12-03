@@ -569,6 +569,8 @@ class EvidenceRuntimeMetrics:
 
 
 _evidence_runtime_metrics = EvidenceRuntimeMetrics()
+from evidence_read_pairing import PairedEvidenceReview
+_evidence_paired_review = PairedEvidenceReview(EvidenceRuntimeMetrics.ROUTES, EvidenceRuntimeMetrics.RECORDS)
 
 _evidence_runtime_epoch = uuid.uuid4().hex
 _evidence_checkpoint_lock = threading.Lock()
@@ -625,6 +627,10 @@ class EvidenceReadScope:
         self.directory = directory
         self.route = route
         self.sampled = _evidence_runtime_metrics.sample_scope(route)
+        self.pair_review = self.sampled and adaptive and os.environ.get("SHELL_EVIDENCE_PAIRED_REVIEW") == "1"
+        self.pair_done = False
+        self.pair_first = {}
+        self.pair_cold = {}
         self.adaptive = adaptive
         self.direct_only = set()
         self.entries = {}
@@ -654,9 +660,37 @@ class EvidenceReadScope:
             value = self._read(path)
             mode = ("shared" if self.hits > before_hits else
                     "direct" if path.name in self.direct_only else "cold")
+            elapsed = time.perf_counter_ns() - start
+            if self.pair_review and not self.pair_done:
+                if mode == "cold" and path.name in self.pair_first:
+                    self.pair_cold[path.name] = elapsed
+                elif mode == "shared" and path.name in self.pair_cold:
+                    self._review_pair(path, elapsed)
             return value
         finally:
-            _evidence_runtime_metrics.record(self.route, path.name, mode, time.perf_counter_ns() - start)
+            _evidence_runtime_metrics.record(self.route, path.name, mode,
+                                             elapsed if mode != "error" else time.perf_counter_ns() - start)
+
+    def _review_pair(self, path, hit_ns):
+        # At most one extra local read per sampled, explicitly opted-in scope.
+        # Its result is never used as execution evidence or a policy grant.
+        self.pair_done = True
+        try:
+            signature, _ = self.entries[path.name]
+            first_ns, first_digest = self.pair_first[path.name]
+            if self.signature(path) != signature:
+                return
+            start = time.perf_counter_ns()
+            raw = path.read_text()
+            json.loads(raw)
+            direct_ns = time.perf_counter_ns() - start
+            if (self.signature(path) != signature
+                    or hashlib.sha256(raw.encode()).hexdigest() != first_digest):
+                return
+            _evidence_paired_review.record(self.route, path.name,
+                first_ns + direct_ns, self.pair_cold[path.name] + hit_ns)
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+            return
 
     def _read(self, path):
         if path.parent != self.directory or path.name not in ("status.json", "result.json"):
@@ -671,8 +705,15 @@ class EvidenceReadScope:
             return copy.deepcopy(entry[1])
         self.entries.pop(path.name, None)
         self.reads += 1
+        measure_first = self.pair_review and not self.pair_done
+        if measure_first:
+            self.pair_first.pop(path.name, None)
+            self.pair_cold.pop(path.name, None)
+            direct_start = time.perf_counter_ns()
         raw = path.read_text()
         value = json.loads(raw)
+        if measure_first:
+            direct_first_ns = time.perf_counter_ns() - direct_start
         # Conservative cost proxy only. Markers inside strings may cause
         # a false exclusion, which merely selects fresh direct reads.
         if self.adaptive and (len(raw) < self.MIN_ADAPTIVE_CHARS
@@ -681,6 +722,8 @@ class EvidenceReadScope:
             return value
         if before is not None and self.signature(path) == before:
             self.entries[path.name] = (before, copy.deepcopy(value))
+            if measure_first:
+                self.pair_first[path.name] = (direct_first_ns, hashlib.sha256(raw.encode()).hexdigest())
         return value
 
 
@@ -1169,6 +1212,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "remote_execution_verified": False, "release_performed": False,
             "scope": "local_capacity_scan_not_transactional"}
         result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
+        result["evidence_paired_review"] = _evidence_paired_review.snapshot()
         result["evidence_runtime_checkpoint"] = copy.deepcopy(_evidence_checkpoint_summary)
         result["settlement_observability"] = {
             "contract": "registry.settlement-observability.v1",
