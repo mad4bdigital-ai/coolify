@@ -3,7 +3,9 @@
 Run from integration root: python tests/benchmark_evidence_reads.py
 Timing is descriptive, not a CI pass/fail threshold.
 """
+import argparse
 import hashlib
+import platform
 import json
 from pathlib import Path
 import statistics
@@ -13,7 +15,9 @@ import time
 import tracemalloc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shell_jobs import EvidenceReadScope
+from shell_jobs import EvidenceReadScope, local_compute_capacity
+from evidence_performance_profiles import persist_profile
+import evidence_performance_profiles
 
 
 def measure(root, jobs, repeat, mode):
@@ -84,7 +88,30 @@ def calibrate(samples, *, minimum_gain=0.10):
             "baseline_median_ms": round(base, 6), "selected_median_ms": round(median, 6)}
 
 
+def profile_context():
+    resources = local_compute_capacity()
+    cpu = resources.get("effective_cpu_count") or 1
+    memory = resources.get("available_memory_bytes")
+    load = resources.get("host_load_1m")
+    memory_band = ("unknown" if memory is None else "low" if memory < 512 * 1024**2
+                   else "medium" if memory < 4 * 1024**3 else "high")
+    load_band = ("unknown" if load is None else "light" if load / cpu < .5
+                 else "moderate" if load / cpu < 1 else "high")
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"source_sha256": sha(Path(__file__).resolve().parents[1] / "shell_jobs.py"),
+            "benchmark_sha256": sha(Path(__file__)),
+            "profile_source_sha256": sha(Path(evidence_performance_profiles.__file__)),
+            "runtime": sys.version, "machine": platform.system() + ":" + platform.machine(),
+            "cpu_count": cpu, "memory_band": memory_band, "load_band": load_band}
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", type=Path, help="Explicit output path for the advisory synthetic profile")
+    args = parser.parse_args()
+    context = profile_context() if args.profile else None
+    records = []
     jobs = 120
     modes = ("direct", "shared", "adaptive")
     with tempfile.TemporaryDirectory() as tmp:
@@ -115,11 +142,20 @@ def main():
                     summary[mode] = {"median_ms": round(statistics.median(v["elapsed_ms"] for v in values[1:]), 3),
                                      "reads": values[-1]["reads"], "hits": values[-1]["hits"],
                                      "peak_python_bytes": peak}
-                print(json.dumps({"fixture": label, "record_bytes": len(raw.encode()),
+                record = {"fixture": label, "record_bytes": len(raw.encode()),
                                   "jobs": jobs, "repeats": repeat, "strategies": summary,
                                   "calibration": calibrate({m: v[1:] for m, v in samples.items()}),
                                   "source_sha256": hashlib.sha256((Path(__file__).resolve().parents[1] / "shell_jobs.py").read_bytes()).hexdigest(),
-                                  "scope": "synthetic_local_fixture", "live_performance_verified": False}))
+                                  "scope": "synthetic_local_fixture", "live_performance_verified": False}
+                print(json.dumps(record))
+                records.append(record)
+    if args.profile:
+        if profile_context() != context:
+            raise SystemExit("profile_context_changed_during_benchmark")
+        result = persist_profile(args.profile, records, context)
+        print(json.dumps({"profile_sha256": result["profile_sha256"],
+                          "previous_profile_state": result["previous_profile_state"],
+                          "records": len(result["records"]), "live_policy_changed": False}))
 
 
 if __name__ == "__main__":
