@@ -907,6 +907,22 @@ def assess_historical_readback(job_id: str, verification_batch_id: str,
 
 
 @server.tool()
+def assess_registry_deployment_settlement(candidate_sha: str, after: str = "",
+                                          limit: int = 100, snapshot: str = "") -> dict:
+    """Inspect retained execution evidence against an exact paused candidate.
+
+    Reuse the snapshot on subsequent pages. No SSH, replay, deployment
+    authorization, or remote process-tree settlement certificate.
+    """
+    from shell_jobs import deployment_settlement_page
+    try:
+        return deployment_settlement_page(candidate_sha, after, limit, snapshot)
+    except ValueError:
+        return {"error": "invalid_deployment_settlement_request", "automatic_retry": False,
+                "deployment_authorized": False}
+
+
+@server.tool()
 def get_registry_deployment_status() -> dict:
     """Observe local active jobs and unresolved evidence before service replacement.
 

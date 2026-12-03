@@ -154,3 +154,51 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertTrue(admit())
             self.change("pause")
             self.assertFalse(admit())
+
+    def test_deployment_settlement_requires_matching_fence_and_stable_projection(self):
+        self.assertEqual(jobs.deployment_settlement_page(self.sha)["state"], "FENCE_REQUIRED_OR_MISMATCH")
+        self.change("pause")
+        self.assertEqual(jobs.deployment_settlement_page("c"*40)["state"], "FENCE_REQUIRED_OR_MISMATCH")
+        rows = [{"job_id": "1"*32, "next_evidence_route": "remote_containment_review"},
+                {"job_id": "2"*32, "next_evidence_route": "existing_remote_receipt_readback"}]
+        with patch.object(jobs, "_deployment_settlement_rows", return_value=rows):
+            first = jobs.deployment_settlement_page(self.sha, limit=1)
+            self.assertEqual(first["snapshot_total"], 2)
+            self.assertEqual(first["next_after"], "1"*32)
+            self.assertFalse(first["remote_settlement_verified"])
+            second = jobs.deployment_settlement_page(self.sha, after=first["next_after"],
+                                                      snapshot=first["snapshot"])
+            self.assertEqual(second["items"], rows[1:])
+            self.assertFalse(second["deployment_authorized"])
+        with patch.object(jobs, "_deployment_settlement_rows", side_effect=[rows, rows[:1]]):
+            self.assertEqual(jobs.deployment_settlement_page(self.sha)["state"], "SNAPSHOT_UNSTABLE")
+        with self.assertRaisesRegex(ValueError, "invalid_deployment_settlement_request"):
+            jobs.deployment_settlement_page(self.sha, after="1"*32)
+
+    def test_completed_local_receipt_is_not_remote_settlement(self):
+        job_id = "1"*32
+        (self.root / job_id).mkdir()
+        data = {"job_id": job_id, "diagnostics": {"issues": []},
+                "execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+                                       "remote_receipt_state": "MISSING", "application_effect_state": "UNKNOWN"},
+                "containment_backend": "systemd", "remote_intent_sha256": "a"*64,
+                "latest_remote_state_observation": {"state": "UNIT_NOT_OBSERVED"}}
+        with patch.object(jobs, "status", return_value=data):
+            row = jobs._deployment_settlement_rows()[0]
+            self.assertEqual(row["remote_exit_state"], "UNCONFIRMED")
+            self.assertEqual(row["next_evidence_route"], "existing_remote_receipt_readback")
+            self.assertEqual(row["containment_state"], "LIMITED_HISTORICAL_OBSERVATION")
+            self.assertFalse(row["remote_process_tree_verified"])
+            data["execution_evidence"]["remote_receipt_state"] = "AVAILABLE"
+            row = jobs._deployment_settlement_rows()[0]
+            self.assertEqual(row["remote_exit_state"], "REMOTE_EXIT_RECORDED")
+            self.assertEqual(row["next_evidence_route"], "remote_containment_review")
+            self.assertFalse(row["remote_process_tree_verified"])
+
+    def test_empty_retained_projection_never_authorizes_replacement(self):
+        self.change("pause")
+        report = jobs.deployment_settlement_page(self.sha)
+        self.assertEqual(report["state"], "OBSERVED")
+        self.assertEqual(report["snapshot_total"], 0)
+        self.assertFalse(report["deployment_authorized"])
+        self.assertFalse(report["remote_settlement_verified"])

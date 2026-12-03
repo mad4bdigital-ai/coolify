@@ -4431,6 +4431,120 @@ def assess_independent_readback(job_id, verification_batch_id, operation, expect
         return {**base, "reason": "assessment_evidence_unavailable"}
 
 
+def _deployment_settlement_rows():
+    """Classify every retained job, not just rows with local receipt gaps."""
+    rows = []
+    for directory in sorted(ROOT.iterdir(), key=lambda path: path.name):
+        if not _valid_fence_identity(directory.name, 32):
+            continue
+        row = {"job_id": directory.name, "execution_state": "UNKNOWN",
+               "remote_exit_state": "UNCONFIRMED",
+               "containment_state": "UNCONFIRMED",
+               "application_effect_state": "UNKNOWN",
+               "next_evidence_route": "record_integrity_review",
+               "remote_process_tree_verified": False}
+        try:
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError("invalid_job_directory")
+            data = status(directory.name, include_logs=False)
+            evidence = data["execution_evidence"]
+            issues = data["diagnostics"]["issues"]
+            if data.get("job_id") != directory.name or issues:
+                rows.append(row)
+                continue
+            execution = evidence["execution_state"]
+            remote = evidence.get("remote_receipt_state")
+            row["execution_state"] = execution
+            row["application_effect_state"] = evidence.get("application_effect_state", "UNKNOWN")
+            if (remote == "AVAILABLE" and execution in ("COMPLETED", "FAILED_REPORTED")
+                    and evidence.get("receipt_state") == "AVAILABLE"):
+                row["remote_exit_state"] = "REMOTE_EXIT_RECORDED"
+            elif data.get("failure_stage") == "worker_spawn" and execution == "FAILED_REPORTED":
+                row["remote_exit_state"] = "LOCAL_SPAWN_FAILURE_REPORTED"
+            observation = data.get("latest_remote_state_observation") or {}
+            state = observation.get("state")
+            if state in ("UNIT_ACTIVITY_OBSERVED", "TRACKED_LEADER_OBSERVED",
+                         "PROCESS_GROUP_OR_SESSION_OBSERVED"):
+                row["containment_state"] = "ACTIVITY_PREVIOUSLY_OBSERVED"
+            elif state in ("UNIT_TERMINAL_STATE_OBSERVED", "UNIT_NOT_OBSERVED",
+                           "TRACKED_GROUP_AND_SESSION_NOT_OBSERVED", "PROCESS_MARKER_NOT_OBSERVED"):
+                row["containment_state"] = "LIMITED_HISTORICAL_OBSERVATION"
+            cancel = data.get("latest_remote_cancel_observation")
+            if (data.get("containment_backend") == "systemd"
+                    and cancel == _remote_cancel_evidence(14)
+                    and row["containment_state"] != "ACTIVITY_PREVIOUSLY_OBSERVED"):
+                row["containment_state"] = "CONTAINMENT_SCOPE_EMPTY_PREVIOUSLY_OBSERVED"
+            if execution in ("ACCEPTED", "RUNNING_REPORTED"):
+                route = "wait_existing_execution"
+            elif remote == "INVALID":
+                route = "record_integrity_review"
+            elif (row["remote_exit_state"] == "UNCONFIRMED"
+                    and (data.get("containment_backend") == "systemd" or _legacy_receipt_enabled(data))
+                    and data.get("remote_intent_sha256")):
+                route = "existing_remote_receipt_readback"
+            elif row["remote_exit_state"] == "LOCAL_SPAWN_FAILURE_REPORTED":
+                route = "review_pre_dispatch_failure"
+            elif row["application_effect_state"] == "VERIFIED":
+                route = "review_native_execution_scope"
+            else:
+                route = "remote_containment_review"
+            row["next_evidence_route"] = route
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        rows.append(row)
+    return rows
+
+
+def deployment_settlement_page(candidate_sha, after="", limit=100, snapshot=""):
+    """Exact-fence-bound advisory assessment; no dispatch or certificate.
+
+    The complete retained projection is compared twice without holding the
+    admission lock over the scan. Prior pruned jobs and untracked processes
+    are outside this scope; an empty result never certifies remote settlement.
+    """
+    if (not _valid_fence_identity(candidate_sha, 40)
+            or (after and not _valid_fence_identity(after, 32))
+            or type(limit) is not int or not 1 <= limit <= 1000
+            or not isinstance(snapshot, str)
+            or (snapshot and not _valid_fence_identity(snapshot, 64))
+            or (after and not snapshot)):
+        raise ValueError("invalid_deployment_settlement_request")
+    base = {"contract": "registry.deployment-settlement-assessment.v1",
+            "candidate_sha": candidate_sha, "items": [], "next_after": None,
+            "scope": "retained_jobs_only", "snapshot_consistent": False,
+            "remote_settlement_verified": False, "remote_process_tree_verified": False,
+            "application_effect_verified": False, "deployment_authorized": False,
+            "mutation_performed": False, "automatic_retry": False}
+    try:
+        if not ROOT.is_dir() or ROOT.is_symlink():
+            return {**base, "state": "UNAVAILABLE"}
+        before = ROOT.stat()
+        fence = _read_deployment_fence()
+        if fence is None or fence["candidate_sha"] != candidate_sha:
+            return {**base, "state": "FENCE_REQUIRED_OR_MISMATCH"}
+        first = _deployment_settlement_rows()
+        second = _deployment_settlement_rows()
+        current = _read_deployment_fence()
+        end = ROOT.stat()
+        if (current != fence or (before.st_dev, before.st_ino) != (end.st_dev, end.st_ino)
+                or first != second):
+            return {**base, "state": "SNAPSHOT_UNSTABLE"}
+        token = _batch_request_digest({"root": [before.st_dev, before.st_ino],
+                                       "fence": fence, "rows": first})
+        if snapshot and snapshot != token:
+            return {**base, "state": "SNAPSHOT_CHANGED"}
+        from collections import Counter
+        counts = dict(Counter(row["next_evidence_route"] for row in first))
+        rows = [row for row in first if row["job_id"] > after]
+        page = rows[:limit]
+        return {**base, "state": "OBSERVED", "snapshot": token,
+                "snapshot_consistent": True, "snapshot_total": len(first),
+                "route_counts": counts, "items": page,
+                "next_after": page[-1]["job_id"] if len(rows) > limit else None}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {**base, "state": "UNAVAILABLE"}
+
+
 def historical_evidence_page(after="", limit=100, snapshot=""):
     """Optimistically validate a complete projection and bind every page to it.
 
