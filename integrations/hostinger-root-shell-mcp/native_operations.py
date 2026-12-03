@@ -119,6 +119,11 @@ _ADAPTERS["coolify_deployment_readback"] = {
         "expected_commit": request["expected_commit"], "required_status": "finished"}]}
 
 
+import repository_validation_provider
+
+_ADAPTERS[repository_validation_provider.OPERATION] = repository_validation_provider.adapter()
+
+
 def ready(operation):
     adapter = _ADAPTERS.get(operation)
     return adapter is not None and ("ready" not in adapter or adapter["ready"]())
