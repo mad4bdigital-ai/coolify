@@ -453,9 +453,40 @@ def docker_dependency_observations(first, second, paths, volume_names):
     return results
 
 
+def _inventory_execution_diagnostic(result):
+    """Fixed diagnostic codes; never echo raw transport errors or infer success."""
+    if not isinstance(result, dict):
+        return "INVALID_EXECUTION_RESPONSE"
+    if result.get("selection_required") is True:
+        return "CONNECTION_IDENTITY_SELECTION_REQUIRED"
+    if result.get("error") == "batch_id_conflict":
+        return "REQUEST_IDENTITY_CONFLICT"
+    if result.get("state") == "rejected":
+        return "ADMISSION_REJECTED"
+    if result.get("wait_budget_exhausted") is True:
+        return "WAIT_BUDGET_EXHAUSTED"
+    if result.get("state") in ("queued", "running", "admission_unconfirmed"):
+        return "EXECUTION_PENDING_OR_UNCONFIRMED"
+    if result.get("state") != "completed":
+        return "EXECUTION_NOT_CONFIRMED"
+    if type(result.get("exit_code")) is not int:
+        return "EXIT_STATUS_UNAVAILABLE"
+    if result["exit_code"] != 0:
+        return "NONZERO_EXIT_RECORDED"
+    evidence = result.get("execution_evidence")
+    if not isinstance(evidence, dict) or evidence.get("execution_state") != "COMPLETED":
+        return "COMPLETION_EVIDENCE_UNCONFIRMED"
+    if result.get("output_state") != "available":
+        return "OUTPUT_UNAVAILABLE"
+    if result.get("stdout_truncated") is True:
+        return "OUTPUT_TRUNCATED"
+    if result.get("stdout_truncated") is not False:
+        return "OUTPUT_COMPLETENESS_UNCONFIRMED"
+    return "COMPLETED_OUTPUT_AVAILABLE"
+
+
 async def observe_root_docker_inventory(execute, key_name="", request_id="", *, paths=None, volume_names=None):
     """Use existing root SSH receipts; no caller-selected socket or command."""
-    import json
     base = {"contract": "registry.docker-inventory.v1", "state": "UNAVAILABLE",
             "containers": [], "snapshot_consistent": False,
             "snapshot_scope": "optimistic_container_mount_projection",
@@ -465,17 +496,30 @@ async def observe_root_docker_inventory(execute, key_name="", request_id="", *, 
         paths, volume_names = _dependency_selectors(paths, volume_names)
     except ValueError:
         return {**base, "reason": "invalid_dependency_selectors"}
+    if request_id and re.fullmatch(r"[0-9a-f]{32}", request_id):
+        base["request_id"] = request_id
     try:
         result = await execute(_DOCKER_INVENTORY_COMMAND, key_name, 30, request_id)
     except (OSError, ValueError, TimeoutError):
-        return {**base, "reason": "probe_execution_unconfirmed"}
-    for field in ("request_id", "job_id", "selection_required", "choices"):
-        if field in result:
-            base[field] = result[field]
-    if (result.get("state") != "completed" or type(result.get("exit_code")) is not int
-            or result["exit_code"] != 0 or result.get("output_state") != "available"
-            or result.get("stdout_truncated") is not False
-            or (result.get("execution_evidence") or {}).get("execution_state") != "COMPLETED"):
+        return {**base, "reason": "probe_execution_unconfirmed",
+                "probe_diagnostic": "TRANSPORT_OBSERVATION_UNAVAILABLE"}
+    diagnostic = _inventory_execution_diagnostic(result)
+    if isinstance(result, dict):
+        observed_request = result.get("request_id")
+        if (base.get("request_id") and observed_request is not None
+                and observed_request != base["request_id"]):
+            return {**base, "reason": "probe_execution_unconfirmed",
+                    "probe_diagnostic": "REQUEST_IDENTITY_CONFLICT"}
+        for field in ("request_id", "job_id"):
+            value = result.get(field)
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
+                base[field] = value
+        if result.get("selection_required") is True:
+            base["selection_required"] = True
+            if isinstance(result.get("choices"), list):
+                base["choices"] = result["choices"]
+    base["probe_diagnostic"] = diagnostic
+    if diagnostic != "COMPLETED_OUTPUT_AVAILABLE":
         return {**base, "reason": "probe_execution_unconfirmed"}
     return _parse_docker_projection_pair(result.get("stdout"), base, paths, volume_names)
 

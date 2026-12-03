@@ -480,6 +480,40 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
             execute.assert_awaited_once()
 
 
+    async def test_inventory_execution_diagnostics_preserve_original_identity(self):
+        rid = "a"*32
+        cases = [
+            ({"selection_required": True, "choices": ["fixture"]}, "CONNECTION_IDENTITY_SELECTION_REQUIRED"),
+            ({"error": "batch_id_conflict"}, "REQUEST_IDENTITY_CONFLICT"),
+            ({"state": "rejected", "error": "private detail"}, "ADMISSION_REJECTED"),
+            ({"state": "running", "wait_budget_exhausted": True}, "WAIT_BUDGET_EXHAUSTED"),
+            ({"state": "queued"}, "EXECUTION_PENDING_OR_UNCONFIRMED"),
+            ({**self.receipt([]), "exit_code": 22}, "NONZERO_EXIT_RECORDED"),
+            ({**self.receipt([]), "exit_code": None}, "EXIT_STATUS_UNAVAILABLE"),
+            ({**self.receipt([]), "execution_evidence": []}, "COMPLETION_EVIDENCE_UNCONFIRMED"),
+            ({**self.receipt([]), "output_state": "expired_or_unavailable"}, "OUTPUT_UNAVAILABLE"),
+            ({**self.receipt([]), "stdout_truncated": True}, "OUTPUT_TRUNCATED"),
+            ({**self.receipt([]), "stdout_truncated": None}, "OUTPUT_COMPLETENESS_UNCONFIRMED"),
+            ({**self.receipt([]), "request_id": "b"*32}, "REQUEST_IDENTITY_CONFLICT"),
+            (None, "INVALID_EXECUTION_RESPONSE"),
+        ]
+        for receipt, expected in cases:
+            with self.subTest(expected=expected):
+                execute = AsyncMock(return_value=receipt)
+                report = await rr.observe_root_docker_inventory(execute, request_id=rid)
+                self.assertEqual(report["probe_diagnostic"], expected)
+                self.assertEqual(report["request_id"], rid)
+                self.assertEqual(report["state"], "UNAVAILABLE")
+                self.assertFalse(report["automatic_retry"])
+                self.assertFalse(report["dependency_absence_verified"])
+                self.assertNotIn("private detail", str(report))
+                execute.assert_awaited_once()
+        execute = AsyncMock(side_effect=TimeoutError("private detail"))
+        report = await rr.observe_root_docker_inventory(execute, request_id=rid)
+        self.assertEqual(report["probe_diagnostic"], "TRANSPORT_OBSERVATION_UNAVAILABLE")
+        self.assertEqual(report["request_id"], rid)
+        self.assertNotIn("private detail", str(report))
+
     async def test_selective_delta_preserves_both_sides_and_ignores_unchanged(self):
         import json
         bind = {"Type": "bind", "Source": "/fixture/old", "Destination": "/app"}
