@@ -322,7 +322,8 @@ def parse_docker_inventory(raw):
             if (not isinstance(kind, str) or not kind
                     or not isinstance(destination, str) or not destination.startswith("/")
                     or not isinstance(source, str)
-                    or (kind in ("bind", "volume") and not source.startswith("/"))):
+                    or (kind == "bind" and not source.startswith("/"))
+                    or (kind == "volume" and source != "" and not source.startswith("/"))):
                 raise ValueError("invalid_docker_mount")
             projected = {"type": kind, "source": source, "destination": destination}
             if kind == "volume":
@@ -483,6 +484,11 @@ def _parse_docker_projection_pair(raw, base, paths, volume_names):
         return {**base, "reason": "invalid_docker_inventory"}
     hints = _docker_event_hints(pair.get("events"), first, containers)
     base["event_hints"] = hints
+    unresolved_volume_sources = sorted({mount["name"] for row in first + containers
+                                        for mount in row["mounts"]
+                                        if mount["type"] == "volume" and mount["source"] == ""})
+    base["unresolved_volume_sources"] = unresolved_volume_sources
+    base["volume_source_paths_complete"] = not unresolved_volume_sources
     if paths or volume_names:
         base["dependency_observations"] = docker_dependency_observations(first, containers, paths, volume_names)
         for row in base["dependency_observations"]:
