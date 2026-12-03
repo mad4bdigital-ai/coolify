@@ -88,6 +88,35 @@ class ReadbackAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private", str(result))
                 self.assertFalse(result["automatic_retry"])
 
+    def test_inspector_observes_existing_inventory_cursor_defaults_without_modifying_request(self):
+        request = {k: v for k, v in REQUEST.items() if k != "post_id"}
+        with patch.object(adapter, "validate_inventory_operation", wraps=adapter.validate_inventory_operation) as validate:
+            result = adapter.inspect_readback_request_contract(request)
+            validate.assert_called_once_with("query_inventory", 0)
+        self.assertEqual(result["state"], "CONTRACT_SHAPE_VALIDATED")
+        self.assertTrue(result["inventory_cursor_validated"])
+        self.assertTrue(result["inventory_cursor_defaulted_by_existing_contract"])
+        self.assertNotIn("post_id", request)
+        self.assertFalse(result["request_modified"])
+        self.assertFalse(result["provider_validation_performed"])
+
+    def test_inspector_inventory_cursor_matches_execution_contract(self):
+        for cursor in (0, 1, 2147483647, -1, 2147483648, "1"):
+            with self.subTest(cursor=cursor):
+                request = {**REQUEST, "post_id": cursor}
+                result = adapter.inspect_readback_request_contract(request)
+                try:
+                    adapter.validate_inventory_operation("query_inventory", cursor)
+                except ValueError:
+                    self.assertEqual(result["state"], "INVALID")
+                    self.assertEqual(result["reason"], "invalid_cursor")
+                    self.assertNotIn("inventory_cursor_validated", result)
+                else:
+                    self.assertEqual(result["state"], "CONTRACT_SHAPE_VALIDATED")
+                    self.assertTrue(result["inventory_cursor_validated"])
+                    self.assertFalse(result["inventory_cursor_defaulted_by_existing_contract"])
+                self.assertEqual(request["post_id"], cursor)
+
     def test_legacy_classification_uses_registered_catalog(self):
         self.assertTrue(adapter.is_registered_durable_readback("core_version"))
         self.assertFalse(adapter.is_registered_durable_readback("unknown"))

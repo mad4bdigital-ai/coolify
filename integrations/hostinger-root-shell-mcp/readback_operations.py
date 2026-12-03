@@ -79,18 +79,28 @@ def inspect_readback_request_contract(request, default_timeout_seconds=None):
     from request_inspection import inspection_base
     base = {**inspection_base("registry.readback-request-contract-inspection.v1"),
             "provider_validation_performed": False}
+    cursor_observation = {}
     try:
         validate_assessment_request(request, default_timeout_seconds)
         context = acceptance_contract_context(request["operation"])
+        if context["family"] == "inventory":
+            # Match the existing inventory batch's local cursor contract.
+            # Do not change the caller's request or evaluate provider access.
+            validate_inventory_operation(request["operation"], request.get("post_id", 0))
+            cursor_observation = {
+                "inventory_cursor_validated": True,
+                "inventory_cursor_defaulted_by_existing_contract": "post_id" not in request,
+            }
     except ValueError as exc:
         allowed = {"invalid_readback_item", "operation_not_allowed",
-                   "invalid_readback_timeout", "invalid_expected_payload_bytes"}
+                   "invalid_readback_timeout", "invalid_expected_payload_bytes",
+                   "invalid_cursor"}
         reason = str(exc) if str(exc) in allowed else "readback_shape_validation_failed"
         return {**base, "state": "INVALID", "reason": reason}
     except (TypeError, KeyError):
         return {**base, "state": "INVALID", "reason": "readback_shape_validation_failed"}
-    return {**base, "state": "CONTRACT_SHAPE_VALIDATED", "registered_contract": context,
-            "authorization_verified": False}
+    return {**base, **cursor_observation, "state": "CONTRACT_SHAPE_VALIDATED",
+            "registered_contract": context, "authorization_verified": False}
 
 
 def acceptance_contract_context(operation):
