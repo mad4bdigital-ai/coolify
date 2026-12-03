@@ -557,3 +557,60 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(result["state"] == "OBSERVED" for result in results))
             self.assertEqual(ssh.await_count, 3)
             self.assertFalse(rr._DEPENDENCY_FLIGHTS)
+
+
+    async def test_docker_event_hints_detect_transient_change_with_equal_snapshots(self):
+        import json
+        rows = [self.row("a", [{"Type": "bind", "Source": "/fixture/tree", "Destination": "/app"}]),
+                self.row("b", [{"Type": "bind", "Source": "/fixture/other", "Destination": "/app"}])]
+        events = [{"type": "container", "id": "a"*64, "action": "start", "time_ns": 100},
+                  {"type": "container", "id": "a"*64, "action": "die", "time_ns": 200},
+                  {"type": "volume", "id": "transient-volume", "action": "destroy", "time_ns": 300}]
+        receipt = self.receipt(rows)
+        receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+                                        "first": rows, "second": rows,
+                                        "events": {"state": "OBSERVED", "items": events + [events[0]]}})
+        observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt),
+            paths=["/fixture/tree", "/fixture/other", "/fixture/unrelated"],
+            volume_names=["transient-volume", "other-volume"])
+        self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+        self.assertEqual(observed["reason"], "docker_event_observed")
+        self.assertEqual(observed["containers"], [])
+        self.assertEqual(observed["event_hints"]["event_count"], 3)
+        self.assertFalse(observed["event_hints"]["coverage_verified"])
+        self.assertEqual(observed["delta"]["changed"], [])
+        states = {row["value"]: row["state"] for row in observed["dependency_observations"]}
+        self.assertEqual(states, {"/fixture/tree": "CHANGED", "/fixture/other": "MATCH_OBSERVED",
+                                 "/fixture/unrelated": "NO_OBSERVED_MATCH",
+                                 "transient-volume": "CHANGED", "other-volume": "NO_OBSERVED_MATCH"})
+        self.assertFalse(observed["dependency_absence_verified"])
+
+    async def test_unresolved_transient_container_event_remains_explicit(self):
+        import json
+        receipt = self.receipt([])
+        receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+            "first": [], "second": [], "events": {"state": "OBSERVED", "items": [
+                {"type": "container", "id": "f"*64, "action": "destroy", "time_ns": 100}]}})
+        observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt),
+                                                          paths=["/fixture/tree"])
+        self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+        self.assertTrue(observed["event_hints"]["unresolved_container_event"])
+        self.assertFalse(observed["dependency_absence_verified"])
+        self.assertFalse(observed["event_hints"]["coverage_verified"])
+
+    async def test_missing_or_invalid_event_history_preserves_projection_evidence(self):
+        import json
+        before = [self.row("a", [{"Type": "bind", "Source": "/fixture/tree", "Destination": "/app"}])]
+        for events in (None, {"state": "UNAVAILABLE", "items": []},
+                       {"state": "OBSERVED", "items": [{"type": "container", "id": "bad",
+                                                        "action": "start", "time_ns": 100}]}):
+            receipt = self.receipt(before)
+            receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+                "first": before, "second": [], "events": events})
+            observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt),
+                                                              paths=["/fixture/tree"])
+            self.assertEqual(observed["state"], "SNAPSHOT_UNSTABLE")
+            self.assertEqual(observed["dependency_observations"][0]["state"], "CHANGED")
+            self.assertEqual(observed["event_hints"]["state"], "UNAVAILABLE")
+            self.assertFalse(observed["event_hints"]["coverage_verified"])
+            self.assertFalse(observed["dependency_absence_verified"])
