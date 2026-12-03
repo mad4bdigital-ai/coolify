@@ -205,8 +205,94 @@ def _dispatch_inflight(record, attempt):
         os.close(fd)
 
 
+def _fsync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _evidence_store(*, create=False):
+    directory = jobs.ROOT / "_acceptance_evidence"
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        _fsync_directory(jobs.ROOT)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("acceptance_evidence_store_unavailable")
+    return directory
+
+
+def _evidence_path(directory, key):
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise ValueError("invalid_source_evidence_key")
+    return directory / (key + ".json")
+
+
+def _read_evidence(directory, key):
+    path = _evidence_path(directory, key)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("invalid_source_evidence_file")
+        snapshot = json.load(stream)
+    if not isinstance(snapshot, dict) or _digest(snapshot) != key:
+        raise ValueError("invalid_source_evidence_digest")
+    return snapshot
+
+
+def _publish_evidence(directory, key, snapshot):
+    if _digest(snapshot) != key:
+        raise ValueError("invalid_source_evidence_digest")
+    path = _evidence_path(directory, key)
+    try:
+        _read_evidence(directory, key)
+    except FileNotFoundError:
+        temp = jobs._prepare_json_record(directory, snapshot)
+        try:
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                pass  # A concurrent publisher may have won; verify below.
+            _read_evidence(directory, key)
+        finally:
+            temp.unlink(missing_ok=True)
+    _fsync_directory(directory)
+
+
+def _checkpoint_for_storage(record):
+    """Publish immutable shared objects before the atomic reference update."""
+    evidence = record.get("acceptance_source_evidence")
+    if not evidence:
+        return record
+    _validate_source_evidence(record)
+    directory = _evidence_store(create=True)
+    for key, snapshot in evidence.items():
+        _publish_evidence(directory, key, snapshot)
+    stored = {key: value for key, value in record.items() if key != "acceptance_source_evidence"}
+    stored["acceptance_source_evidence_refs"] = sorted(evidence)
+    return stored
+
+
+def _hydrate_source_evidence(record):
+    """Read legacy inline checkpoints and shared-reference checkpoints alike."""
+    if "acceptance_source_evidence_refs" not in record:
+        return
+    refs = record.pop("acceptance_source_evidence_refs")
+    if ("acceptance_source_evidence" in record or not isinstance(refs, list) or not refs
+            or any(not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key) for key in refs)
+            or refs != sorted(set(refs))):
+        raise ValueError("invalid_source_evidence_refs")
+    try:
+        directory = _evidence_store()
+        record["acceptance_source_evidence"] = {key: _read_evidence(directory, key) for key in refs}
+    except (OSError, UnicodeError):
+        raise ValueError("acceptance_source_evidence_unavailable") from None
+
+
 def _save(directory, record):
-    jobs._write(directory / "checkpoint.json", record)
+    jobs._write(directory / "checkpoint.json", _checkpoint_for_storage(record))
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -260,6 +346,7 @@ def _load(directory):
                         or not isinstance(binding["acceptance_sha256"], str)
                         or not re.fullmatch(r"[0-9a-f]{64}", binding["acceptance_sha256"])):
                     raise ValueError
+        _hydrate_source_evidence(record)
         _validate_source_evidence(record)
         for task in tasks:
             name = task["id"]

@@ -754,14 +754,51 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         directory = w._directory(self.id)
         record = w._load(directory)
         key = record["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        import json
+        path = w._evidence_path(w._evidence_store(), key)
         record["acceptance_source_evidence"][key]["candidate_graph"]["complete"] = True
-        w._save(directory, record)
+        with self.assertRaises(ValueError):
+            w._save(directory, record)
+        path.write_text(json.dumps(record["acceptance_source_evidence"][key]))
         with self.assertRaisesRegex(ValueError, "workflow_checkpoint_invalid"):
             w._load(directory)
-        record["acceptance_source_evidence"].clear()
-        w._save(directory, record)
+        path.unlink()
         with self.assertRaisesRegex(ValueError, "workflow_checkpoint_invalid"):
             w._load(directory)
+
+    def test_shared_evidence_is_deduplicated_across_plans_and_legacy_reads(self):
+        import json
+        self.create([read("a")])
+        other = "b"*32
+        self.create([read("b")], plan_id=other)
+        first = w._directory(self.id)
+        second = w._directory(other)
+        original = w._load(first)
+        refs = json.loads((first / "checkpoint.json").read_text())["acceptance_source_evidence_refs"]
+        self.assertEqual(refs, json.loads((second / "checkpoint.json").read_text())["acceptance_source_evidence_refs"])
+        self.assertEqual(len(list(w._evidence_store().glob("*.json"))), 1)
+        self.assertNotIn("acceptance_source_evidence", json.loads((first / "checkpoint.json").read_text()))
+        # A historical inline checkpoint hydrates unchanged and migrates on save.
+        jobs._write(first / "checkpoint.json", original)
+        self.assertEqual(w._load(first), original)
+        w._save(first, original)
+        self.assertEqual(w._load(first), original)
+        self.assertEqual(len(list(w._evidence_store().glob("*.json"))), 1)
+
+    def test_shared_evidence_symlink_is_not_followed_or_replaced(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        key = record["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        path = w._evidence_path(w._evidence_store(), key)
+        other = path.with_suffix(".original")
+        path.rename(other)
+        path.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "workflow_checkpoint_invalid"):
+            w._load(directory)
+        with self.assertRaises(OSError):
+            w._save(directory, record)
+        self.assertTrue(path.is_symlink())
 
     def test_source_review_preserves_original_evidence_on_drift(self):
         self.create([read("a")])
