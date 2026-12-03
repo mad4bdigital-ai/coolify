@@ -156,3 +156,28 @@ and manifest, not a deployed package. Verify CI, actual installed source,
 and authorized Coolify release separately before Refresh tools and live
 acceptance. No live control-plane replacement, shell access or credentials
 are provisioned by this change.
+
+
+### Qualified runtime diagnostics release handoff — 2026-12-03
+
+Qualified source: `6a839438275b3858cd4c3a8bf916aa1423f39ec6`.
+CI run 47195106998 completed both Registry jobs successfully. The exact
+Coolify 4.7.10 diagnostics compatibility candidate is retained as artifact
+15768922545 (archive SHA-256
+`ea5faa74c84d31e4d7da6961d7efc9dcdfd2e16df6b3f8ba3dc6292e1a733355`).
+This handoff preserves the qualified code and uses a normal release-bearing
+push with no deployment suppression marker.
+
+The Registry application webhook and Coolify control-plane release are
+distinct. A normal push may deploy the Registry application, but does not
+install PHP tools into the running Coolify management service. The branch's
+upstream Coolify image build workflows target main, next or release branches,
+not this feature branch. Do not infer management catalog installation from
+Registry deployment, or publish upstream image tags from this fork.
+Use the existing authorized Coolify control-plane release channel with the
+exact compatibility artifact and installed-baseline validation, preserve
+existing access controls and persistent state, then verify tool discovery
+and actual runtime diagnostics. The management connector returned an internal
+transport error during qualification; live deployment status and application
+acceptance remain unverified. No control-plane replacement or credentials
+are introduced by this handoff.
