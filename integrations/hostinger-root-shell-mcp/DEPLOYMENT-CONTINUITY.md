@@ -432,3 +432,8 @@ The additive `remote_receipt_observation` distinguishes `PENDING_READBACK`,
 `AVAILABLE` and `INVALID` without redefining the existing local-copy
 `remote_receipt_state` contract. It does not establish remote absence, application
 effect or descendant termination. No extra scheduler or service is required.
+
+
+## Unified hold-only release eligibility
+
+The read-only `assess_registry_release_eligibility` tool requires a published exact preparation and revalidates it before and after two local deployment observations. The existing workflow telemetry, worker counts, direct markers and evidence-debt projections are reused without holding admission and workflow locks simultaneously. Observed drift or incomplete/mismatched inventory stays blocked. Stable aggregate counts are advisory, not a complete execution history or atomic cross-store snapshot. Independent global remote settlement is a mandatory blocker regardless of any retained receipt, empty scope or caller assertion. No release authorization, consumption, or Native Interlock change is introduced.

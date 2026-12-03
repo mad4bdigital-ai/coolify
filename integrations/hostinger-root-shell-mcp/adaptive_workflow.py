@@ -150,6 +150,89 @@ def deployment_observation():
             "automatic_retry": False}
 
 
+def _release_local_projection(observation, candidate_sha):
+    """Bound the release review to stable, non-secret local advisory fields."""
+    if observation.get("contract") != "registry.deployment-observation.v1":
+        raise ValueError("invalid_deployment_observation")
+    fence = observation["deployment_admission_fence"]
+    direct = observation["direct_execution"]
+    continuity = observation["execution_continuity"]
+    debt = observation["execution_evidence_debt"]
+    counts = {key: observation[key] for key in (
+        "jobs_seen", "active_jobs_observed", "unknown_execution_jobs",
+        "jobs_with_evidence_gaps", "active_workflow_tasks", "unknown_workflow_tasks",
+        "autorun_enabled_plans")}
+    if any(value is not None and (type(value) is not int or value < 0)
+           for value in counts.values()):
+        raise ValueError("invalid_release_observation_counts")
+    return {"candidate_matches": fence.get("state") == "PAUSED"
+            and fence.get("candidate_sha") == candidate_sha,
+            "direct_state": direct.get("state"),
+            "direct_count": direct.get("outstanding_count"),
+            "continuity_state": continuity.get("state"),
+            "local_observation_complete": continuity.get("local_observation_complete") is True,
+            "evidence_debt_state": debt.get("state"), "counts": counts}
+
+
+def assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot):
+    """Review an existing exact preparation without granting release authority.
+
+    The preparation lock and workflow lock are never held together here.
+    Matching observations describe retained data, not a global transaction.
+    """
+    base = {"contract": "registry.release-eligibility.v1",
+            "candidate_sha": candidate_sha, "transaction_id": transaction_id,
+            "state": "UNAVAILABLE", "snapshot_consistent": False,
+            "deployment_authorized": False, "remote_settlement_verified": False,
+            "remote_process_tree_verified": False, "application_effect_verified": False,
+            "automatic_retry": False, "mutation_performed": False}
+    try:
+        first = jobs.prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)
+        if first["state"] != "PREPARATION_MATCHED":
+            return {**base, "state": "HOLD", "blockers": ["release_preparation_unmatched"],
+                    "preparation_state": first["state"]}
+        one = _release_local_projection(deployment_observation(), candidate_sha)
+        two = _release_local_projection(deployment_observation(), candidate_sha)
+        last = jobs.prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)
+        if (last["state"] != "PREPARATION_MATCHED"
+                or first["preparation_sha256"] != last.get("preparation_sha256")
+                or one != two):
+            return {**base, "state": "HOLD", "blockers": ["release_observation_changed"]}
+        counts = one["counts"]
+        blockers = []
+        if not one["candidate_matches"]:
+            blockers.append("exact_candidate_fence_unconfirmed")
+        if (one["direct_state"] != "NO_MARKERS_OBSERVED"
+                or type(one["direct_count"]) is not int or one["direct_count"] != 0):
+            blockers.append("direct_execution_unsettled")
+        if (not one["local_observation_complete"] or any(v is None for v in counts.values())
+                or counts["jobs_seen"] != first["retained_jobs"]):
+            blockers.append("local_inventory_unconfirmed")
+        if counts["active_jobs_observed"] or counts["active_workflow_tasks"]:
+            blockers.append("active_execution_observed")
+        if counts["autorun_enabled_plans"]:
+            blockers.append("workflow_autorun_enabled")
+        if (one["evidence_debt_state"] != "NO_LOCAL_GAPS_OBSERVED"
+                or counts["unknown_execution_jobs"] or counts["unknown_workflow_tasks"]
+                or counts["jobs_with_evidence_gaps"]):
+            blockers.append("unresolved_execution_evidence")
+        if one["continuity_state"] != "NO_LOCAL_ACTIVE_EXECUTION_OBSERVED":
+            blockers.append("local_continuity_unconfirmed")
+        # A retained exit receipt, observer-only stop hook, or empty historical
+        # scope cannot establish global settlement. No caller-provided flag
+        # or zero-row snapshot is allowed to remove this mandatory blocker.
+        local_blockers = list(blockers)
+        blockers.append("independent_remote_settlement_required")
+        return {**base, "state": "HOLD", "snapshot_consistent": True,
+                "preparation_sha256": first["preparation_sha256"],
+                "settlement_snapshot": snapshot, "local_observation": one,
+                "retained_evidence_routes": first["evidence_routes"],
+                "local_readiness": "NO_LOCAL_BLOCKERS_OBSERVED" if not local_blockers else "BLOCKED",
+                "blockers": blockers}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "blockers": ["release_observation_unavailable"]}
+
+
 def _directory(plan_id):
     jobs._path(plan_id)
     return jobs.ROOT / "_workflows" / plan_id

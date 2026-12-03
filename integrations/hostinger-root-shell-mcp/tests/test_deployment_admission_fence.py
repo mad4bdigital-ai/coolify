@@ -433,3 +433,50 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
         path.write_text("{}")
         self.assertEqual(jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot)["state"],
                          "PREPARATION_IDENTITY_CONFLICT")
+
+
+    def test_release_eligibility_keeps_remote_blocker_even_when_local_quiet(self):
+        import adaptive_workflow as workflow
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        observation = {"contract": "registry.deployment-observation.v1",
+            "deployment_admission_fence": {"state": "PAUSED", "candidate_sha": self.sha},
+            "direct_execution": {"state": "NO_MARKERS_OBSERVED", "outstanding_count": 0},
+            "execution_continuity": {"state": "NO_LOCAL_ACTIVE_EXECUTION_OBSERVED",
+                                     "local_observation_complete": True},
+            "execution_evidence_debt": {"state": "NO_LOCAL_GAPS_OBSERVED"},
+            **{key: 0 for key in ("jobs_seen", "active_jobs_observed", "unknown_execution_jobs",
+                "jobs_with_evidence_gaps", "active_workflow_tasks", "unknown_workflow_tasks",
+                "autorun_enabled_plans")}}
+        # Even an asserted success outside the accepted observation contract is ignored.
+        observation["remote_settlement_verified"] = True
+        with patch.object(workflow, "deployment_observation", return_value=observation):
+            report = workflow.assess_release_eligibility(self.identity, self.sha, tx, snapshot)
+            self.assertEqual(report["state"], "HOLD")
+            self.assertEqual(report["local_readiness"], "NO_LOCAL_BLOCKERS_OBSERVED")
+            self.assertEqual(report["blockers"], ["independent_remote_settlement_required"])
+            self.assertFalse(report["deployment_authorized"])
+            observation["active_workflow_tasks"] = 1
+            observation["autorun_enabled_plans"] = 1
+            report = workflow.assess_release_eligibility(self.identity, self.sha, tx, snapshot)
+            self.assertIn("active_execution_observed", report["blockers"])
+            self.assertIn("workflow_autorun_enabled", report["blockers"])
+            self.assertEqual(report["local_readiness"], "BLOCKED")
+        changed = {**observation, "active_workflow_tasks": 2}
+        with patch.object(workflow, "deployment_observation", side_effect=[observation, changed]):
+            report = workflow.assess_release_eligibility(self.identity, self.sha, tx, snapshot)
+            self.assertEqual(report["blockers"], ["release_observation_changed"])
+            self.assertFalse(report["snapshot_consistent"])
+
+    def test_release_eligibility_requires_published_exact_preparation(self):
+        import adaptive_workflow as workflow
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        with patch.object(workflow, "deployment_observation") as observe:
+            report = workflow.assess_release_eligibility(self.identity, self.sha, tx, snapshot)
+            self.assertEqual(report["preparation_state"], "PREPARATION_NOT_PUBLISHED")
+            self.assertFalse(report["deployment_authorized"])
+            observe.assert_not_called()

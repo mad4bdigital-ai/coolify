@@ -935,6 +935,18 @@ def assess_registry_deployment_settlement(candidate_sha: str, after: str = "",
 
 
 @server.tool()
+async def assess_registry_release_eligibility(fence_id: str, candidate_sha: str,
+                                               transaction_id: str, snapshot: str) -> dict:
+    """Review a published preparation against local and retained remote evidence.
+
+    Read-only, hold-only, no release authority or remote execution.
+    """
+    from adaptive_workflow import assess_release_eligibility
+    return await asyncio.to_thread(assess_release_eligibility, fence_id, candidate_sha,
+                                   transaction_id, snapshot)
+
+
+@server.tool()
 def get_registry_deployment_status() -> dict:
     """Observe local active jobs and unresolved evidence before service replacement.
 
