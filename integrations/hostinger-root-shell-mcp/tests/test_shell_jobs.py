@@ -321,6 +321,55 @@ class DurableJobTests(unittest.TestCase):
             cache.begin(root / "other")
             self.assertFalse(cache.entries)
 
+    def test_advisory_evidence_scope_reuses_records_without_aliasing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                                                    "nested": {"value": 1}})
+            shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "failed", "exit_code": 1})
+            scope = shell_jobs.EvidenceReadScope(job)
+            result = shell_jobs.status(job.name, include_logs=False, _read_scope=scope)
+            result["nested"]["value"] = 2
+            accounting = shell_jobs._historical_reservation_accounting(job, read_scope=scope)
+            self.assertEqual(accounting, shell_jobs._historical_reservation_accounting(job))
+            self.assertEqual(scope.reads, 2)
+            self.assertEqual(scope.hits, 2)
+            self.assertEqual(scope.read(job / "status.json")["nested"]["value"], 1)
+
+    def test_advisory_evidence_scope_refreshes_changed_files_and_missing_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            scope = shell_jobs.EvidenceReadScope(job)
+            result = job / "result.json"
+            with self.assertRaises(FileNotFoundError):
+                scope.read(result)
+            shell_jobs._write(result, {"state": "failed"})
+            self.assertEqual(scope.read(result)["state"], "failed")
+            shell_jobs._write(result, {"state": "completed"})
+            self.assertEqual(scope.read(result)["state"], "completed")
+            result.unlink()
+            with self.assertRaises(FileNotFoundError):
+                scope.read(result)
+            self.assertEqual(scope.hits, 0)
+
+    def test_advisory_evidence_scope_does_not_cache_symlink_or_oversized_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            scope = shell_jobs.EvidenceReadScope(job)
+            scope.MAX_RECORD_BYTES = 10
+            (job / "status.json").write_text('{"state": "running"}')
+            scope.read(job / "status.json")
+            scope.read(job / "status.json")
+            self.assertEqual(scope.hits, 0)
+            scope.MAX_RECORD_BYTES = 1024
+            (job / "result.json").symlink_to(job / "status.json")
+            scope.read(job / "result.json")
+            scope.read(job / "result.json")
+            self.assertEqual(scope.hits, 0)
+            with self.assertRaisesRegex(ValueError, "invalid_evidence_read_scope"):
+                scope.read(job / "input.json")
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
