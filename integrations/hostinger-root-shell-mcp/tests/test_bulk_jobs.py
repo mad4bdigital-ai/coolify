@@ -87,6 +87,50 @@ class BulkJobTests(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_local_worker_observation_separates_context_and_incarnation(self):
+        import os
+        directory = shell_jobs.ROOT / ("e" * 32)
+        directory.mkdir()
+        identity, _ = shell_jobs._worker_identity(os.getpid())
+        metadata = {"job_id": directory.name, "worker_identity": identity}
+        self.assertEqual(shell_jobs._observe_local_worker(directory, metadata)["state"],
+                         "MATCHED_WORKER_OBSERVED")
+        with patch.object(shell_jobs, "_worker_identity") as lookup:
+            foreign = {**metadata, "worker_identity": {**identity, "pid_namespace": "fixture-other"}}
+            self.assertEqual(shell_jobs._observe_local_worker(directory, foreign)["state"],
+                             "DIFFERENT_PROCESS_CONTEXT")
+            lookup.assert_not_called()
+        for observed, expected in (({**identity, "start_ticks": identity["start_ticks"] + 1}, "IDENTITY_NOT_MATCHED"),
+                                   (identity, "MATCHED_ZOMBIE")):
+            with patch.object(shell_jobs, "_worker_identity", return_value=(observed, "Z")):
+                result = shell_jobs._observe_local_worker(directory, metadata)
+                self.assertEqual(result["state"], expected)
+                self.assertFalse(result["remote_process_tree_verified"])
+                self.assertFalse(result["automatic_retry"])
+        with patch.object(shell_jobs, "_worker_identity", side_effect=FileNotFoundError):
+            result = shell_jobs._observe_local_worker(directory, metadata)
+            self.assertEqual(result["state"], "RECORDED_WORKER_NOT_OBSERVED")
+            self.assertFalse(result["local_streams_drained"])
+        (directory / "worker.pid").write_text(str(os.getpid() + 1))
+        self.assertEqual(shell_jobs._observe_local_worker(directory, metadata)["state"], "IDENTITY_CONFLICT")
+
+    def test_worker_failure_observation_does_not_promote_execution_or_release_reservation(self):
+        import os
+        directory = shell_jobs.ROOT / ("c" * 32)
+        directory.mkdir()
+        identity, _ = shell_jobs._worker_identity(os.getpid())
+        (directory / "status.json").write_text(json.dumps({"job_id": directory.name,
+            "state": "running", "worker_identity": identity}))
+        (directory / "result.json").write_text(json.dumps({"state": "failed",
+            "failure_stage": "worker_runtime", "local_worker_exit_verified": False}))
+        with patch.object(shell_jobs, "_worker_identity", side_effect=FileNotFoundError):
+            report = shell_jobs.status(directory.name, include_logs=False)
+            self.assertEqual(report["local_worker_observation"]["state"], "RECORDED_WORKER_NOT_OBSERVED")
+            self.assertEqual(report["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertIn("LOCAL_SETTLEMENT_PENDING", report["diagnostics"]["issues"])
+            self.assertFalse(report["execution_evidence"]["automatic_retry"])
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
     def test_batch_uses_independent_durable_job_ids_and_replays_without_spawn(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
             first = shell_jobs.start_batch(self.batch_id, self.jobs)

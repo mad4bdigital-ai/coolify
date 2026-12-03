@@ -19,3 +19,6 @@ Record immutable HEAD, CI result, scope, observed time, counts, changed files, e
 
 ## Follow-up: manual recovery image contract
 CI run 47000267637 built the image and failed the MCP tool smoke because the manual handler referenced a service-local settings import. Commit 48d565d59a8b4fc8d6a680dcdcea9b0b28258a1f imports the existing settings validator in the handler and adds a handler regression test. Preserve the missing-job error contract. Reject missing or symlinked job records before creating recovery progress. Reuse a stored receipt only after validated projection and stable byte readback. The previous failure is not evidence of a production worker failure; the change remains source-only pending CI and controlled deployment.
+
+## Local worker settlement observation
+CI for 4c350f2ee7bfa3aaedb08b740d293da0803555f2 passed (47001038312). Add a local worker observation to unsettled records and historical projections: exact worker incarnation, missing worker, changed PID context, conflicting marker or unavailable observation. This is live local metadata only; it does not attest remote process termination, complete streams, release reservations, or alter execution acceptance. Tests use synthetic local process observations; production worker-failure records remain unresolved until independent evidence supports settlement.

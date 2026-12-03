@@ -2234,6 +2234,7 @@ def _historical_evidence_rows():
                      "remote_receipt_capable": receipt_capable,
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
+                     "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
                      "tracked_process_observation": tracking,
                      "latest_remote_state": (data.get("latest_remote_state_observation") or {}).get("state", "UNOBSERVED"),
                      "remote_process_tree_verified": False,
@@ -2308,6 +2309,37 @@ def _worker_identity(pid):
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         "pid_namespace": os.readlink("/proc/self/ns/pid"),
     }, fields[0]
+
+
+def _observe_local_worker(directory, data):
+    """Observe only the recorded worker incarnation in the current PID namespace."""
+    base = {"state": "IDENTITY_UNAVAILABLE", "remote_process_tree_verified": False,
+            "local_streams_drained": False, "automatic_retry": False}
+    recorded = data.get("worker_identity")
+    if (data.get("job_id") != directory.name or not isinstance(recorded, dict)
+            or type(recorded.get("pid")) is not int or recorded["pid"] <= 1
+            or type(recorded.get("start_ticks")) is not int or recorded["start_ticks"] < 0
+            or not isinstance(recorded.get("boot_id"), str)
+            or not isinstance(recorded.get("pid_namespace"), str)):
+        return base
+    try:
+        marker = directory / "worker.pid"
+        if marker.is_symlink():
+            return {**base, "state": "IDENTITY_CONFLICT"}
+        if marker.exists() and int(marker.read_text()) != recorded["pid"]:
+            return {**base, "state": "IDENTITY_CONFLICT"}
+        if (recorded["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                or recorded["pid_namespace"] != os.readlink("/proc/self/ns/pid")):
+            return {**base, "state": "DIFFERENT_PROCESS_CONTEXT"}
+        identity, process_state = _worker_identity(recorded["pid"])
+        if identity != recorded:
+            return {**base, "state": "IDENTITY_NOT_MATCHED"}
+        return {**base, "state": "MATCHED_ZOMBIE" if process_state in ("Z", "X", "x")
+                else "MATCHED_WORKER_OBSERVED"}
+    except FileNotFoundError:
+        return {**base, "state": "RECORDED_WORKER_NOT_OBSERVED"}
+    except (OSError, ValueError, TypeError, IndexError):
+        return {**base, "state": "OBSERVATION_UNAVAILABLE"}
 
 
 def _reconcile_remote_execution(directory, data, evidence, issues):
@@ -2461,6 +2493,10 @@ def status(job_id, *, include_logs=True):
                 data[stream + "_retained_bytes"] = 0
                 data[stream + "_response_truncated"] = False
     data["local_drain"] = _local_drain_evidence(directory)
+    # Distinguish local settlement from the remote receipt. Never upgrade
+    # execution outcome, release storage or infer descendant termination.
+    if not receipt_present or (data.get("local_worker_exit_verified") is False and not data["local_drain"]):
+        data["local_worker_observation"] = _observe_local_worker(directory, data)
     try:
         observation = json.loads((directory / "cancel-observation.json").read_text())
         code = observation.get("remote_exit_code")
