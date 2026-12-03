@@ -2628,6 +2628,25 @@ _RECEIPT_RECOVERY_REASONS = frozenset((
     "remote_receipt_conflict", "receipt_readback_error"))
 
 
+# Bound optional follow-up reads separately from normal receipt recovery.
+_STOP_SCOPE_FOLLOWUP_LIMIT = 3
+
+
+def _stop_scope_followup_needed(directory, metadata):
+    if (metadata.get("containment_backend") != "systemd"
+            or metadata.get("stop_scope_capture") != "systemd_stop_hook_v1"):
+        return False
+    receipt = directory / "remote-receipt.json"
+    scope = directory / "remote-stop-scope.json"
+    return (receipt.is_file() and not receipt.is_symlink()
+            and not scope.exists() and not scope.is_symlink())
+
+
+def _scope_followup_budget(progress):
+    attempts = progress.get("scope_followup_attempts", 0)
+    return type(attempts) is int and 0 <= attempts < _STOP_SCOPE_FOLLOWUP_LIMIT
+
+
 def _receipt_recovery_progress(directory):
     """Validate retained scheduling metadata; never infer execution or current eligibility."""
     base = {"contract": "registry.receipt-recovery-observation.v1",
@@ -2657,9 +2676,17 @@ def _receipt_recovery_progress(directory):
         reason = record.get("reason")
         if reason is not None and (not isinstance(reason, str) or reason not in _RECEIPT_RECOVERY_REASONS):
             raise ValueError("invalid_recovery_reason")
+        scope_attempts = record.get("scope_followup_attempts", 0)
+        scope_state = record.get("stop_scope_recovery_state")
+        if (type(scope_attempts) is not int or not 0 <= scope_attempts <= _STOP_SCOPE_FOLLOWUP_LIMIT
+                or scope_state not in (None, "PENDING", "AVAILABLE", "UNCONFIRMED_LIMIT",
+                                       "IDENTITY_CONFLICT", "READBACK_PENDING")):
+            raise ValueError("invalid_scope_recovery_progress")
         return {**base, "state": record["state"], "attempts": record["attempts"],
                 "next_due_unix": record["next_due"], "last_reason": reason,
-                "reason_state": "RECORDED" if reason else "NOT_RETAINED"}
+                "reason_state": "RECORDED" if reason else "NOT_RETAINED",
+                **({"scope_followup_attempts": scope_attempts,
+                    "stop_scope_recovery_state": scope_state} if scope_state is not None else {})}
     except FileNotFoundError:
         return {**base, "state": "NO_RETAINED_PROGRESS"}
     except (OSError, ValueError, TypeError, OverflowError, UnicodeError):
@@ -2683,14 +2710,17 @@ def _receipt_recovery_candidates(now, *, directories=None):
                     or not metadata.get("remote_intent_sha256")):
                 continue
             receipt = directory / "remote-receipt.json"
-            if receipt.exists() or receipt.is_symlink():
+            followup = _stop_scope_followup_needed(directory, metadata)
+            if (receipt.exists() or receipt.is_symlink()) and not followup:
                 continue
             data = status(directory.name, include_logs=False, _read_scope=read_scope)
             evidence = data["execution_evidence"]
             if (data.get("state") in ("queued", "running")
                     or data.get("failure_stage") == "worker_spawn"
                     or evidence.get("receipt_state") == "INVALID"
-                    or "JOB_ID_MISMATCH" in data["diagnostics"]["issues"]):
+                    or "JOB_ID_MISMATCH" in data["diagnostics"]["issues"]
+                    or (followup and (evidence.get("remote_receipt_state") != "AVAILABLE"
+                                     or data["diagnostics"]["issues"]))):
                 continue
             marker = directory / "receipt-recovery.json"
             if marker.is_symlink():
@@ -2703,7 +2733,8 @@ def _receipt_recovery_candidates(now, *, directories=None):
                     or type(progress.get("attempts")) is not int or progress["attempts"] < 0
                     or type(progress.get("next_due")) not in (int, float)
                     or not 0 <= progress["next_due"] < float("inf")
-                    or progress.get("state") == "IDENTITY_CONFLICT"):
+                    or progress.get("state") == "IDENTITY_CONFLICT"
+                    or (followup and not _scope_followup_budget(progress))):
                 continue
             if progress["next_due"] <= now:
                 # Prefer uncertain execution evidence, but age all candidates
@@ -2741,8 +2772,22 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
         if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
             return None
         receipt = directory / "remote-receipt.json"
+        followup = False
         if receipt.exists() or receipt.is_symlink():
-            return None
+            metadata = _read_evidence_json(directory / "status.json", None)
+            if not _stop_scope_followup_needed(directory, metadata):
+                return None
+            payload = _read_evidence_json(directory / "input.json", None)
+            data = status(job_id, include_logs=False)
+            evidence = data["execution_evidence"]
+            if (payload.get("stop_scope_capture") != metadata.get("stop_scope_capture")
+                    or payload.get("containment_backend") != "systemd"
+                    or data.get("job_id") != job_id or data.get("state") in ("queued", "running")
+                    or data.get("failure_stage") == "worker_spawn"
+                    or data["diagnostics"]["issues"]
+                    or evidence.get("remote_receipt_state") != "AVAILABLE"):
+                return None
+            followup = True
         marker = directory / "receipt-recovery.json"
         if marker.is_symlink():
             return None
@@ -2754,13 +2799,18 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
                 or type(previous.get("attempts")) is not int or previous["attempts"] < 0
                 or type(previous.get("next_due")) not in (int, float)
                 or not 0 <= previous["next_due"] <= now
-                or previous.get("state") == "IDENTITY_CONFLICT"):
+                or previous.get("state") == "IDENTITY_CONFLICT"
+                or (followup and not _scope_followup_budget(previous))):
             return None
         attempt = previous["attempts"] + 1
-        delay = min(max_delay, base_delay * (2 ** min(attempt - 1, 20)))
+        scope_attempt = previous.get("scope_followup_attempts", 0) + 1 if followup else 0
+        delay = min(max_delay, base_delay * (2 ** min((scope_attempt if followup else attempt) - 1, 20)))
         record = {"contract": "registry.receipt-recovery-progress.v1",
                   "job_id": job_id, "attempts": attempt, "next_due": now + delay,
                   "state": "READBACK_PENDING", "automatic_command_retry": False}
+        if followup:
+            record.update(scope_followup_attempts=scope_attempt,
+                          stop_scope_recovery_state="READBACK_PENDING")
         _write(marker, record)
         # The readback is safe to repeat after service loss. No original
         # command, cancellation, output cleanup or application effect check.
@@ -2775,6 +2825,21 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
             state = "IDENTITY_CONFLICT"
         else:
             state = "DEFERRED"
+        if followup:
+            # Optional evidence failure must not invalidate an existing exit
+            # receipt. Identity conflicts still terminate automatic readback.
+            if state == "IDENTITY_CONFLICT":
+                scope_state = "IDENTITY_CONFLICT"
+            else:
+                state = "RECOVERED"
+                try:
+                    current = status(job_id, include_logs=False)
+                    saved = _read_stop_scope(directory, current, current["execution_evidence"])
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    saved = None
+                scope_state = ("AVAILABLE" if saved else "UNCONFIRMED_LIMIT"
+                               if scope_attempt >= _STOP_SCOPE_FOLLOWUP_LIMIT else "PENDING")
+            record["stop_scope_recovery_state"] = scope_state
         record["state"] = state
         reason = result.get("reason")
         if isinstance(reason, str) and reason in _RECEIPT_RECOVERY_REASONS:
@@ -2811,7 +2876,10 @@ def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
         evidence = data.get("execution_evidence", {})
         if evidence.get("remote_receipt_state") != "AVAILABLE" or receipt.read_bytes() != before:
             return {**base, "reason": "remote_receipt_integrity"}
-        return json.loads(before)
+        cached = json.loads(before)
+        if _stop_scope_followup_needed(directory, data):
+            _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True)
+        return cached
     result = _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True)
     if result is not None:
         return {**base, **result}
@@ -3948,7 +4016,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         payload = {"argv": argv, "timeout": timeout}
         if proof_id is not None:
             payload.update(containment_backend="systemd", readiness_request_id=proof_id,
-                           remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
+                           remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES,
+                           stop_scope_capture="systemd_stop_hook_v1")
         if legacy_invocation is not None:
             payload.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256,
                            legacy_receipt_store="private_home")
@@ -3964,7 +4033,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
                 "effect_expectation_policy": effect_policy}
     if proof_id is not None:
         metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
-                        remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
+                        remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES,
+                        stop_scope_capture="systemd_stop_hook_v1")
     if legacy_invocation is not None:
         metadata.update(legacy_receipt_invocation=legacy_invocation, remote_intent_sha256=remote_intent_sha256,
                         legacy_receipt_store="private_home")

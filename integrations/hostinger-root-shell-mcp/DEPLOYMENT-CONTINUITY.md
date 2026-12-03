@@ -409,3 +409,8 @@ Optional `persist=true` saves a successfully observed terminal empty cgroup to a
 ## Automatic stop-hook scope observation
 
 New systemd jobs with simple absolute private storage paths attach a best-effort ExecStopPost hook to their existing transient service. It checks the matching normal-exit receipt and invocation, cgroup v2 identity and two observer-only process samples with no child cgroups. Its first-writer remote record is returned alongside the normal receipt using the existing recovery SSH call and saved separately. Missing, malformed or mismatched hook observations do not invalidate the normal receipt or authorize release. The hook is inside the observed cgroup and never proves it was empty, nor that escaped processes or application effects settled. No new scheduler or service; --collect remains enabled. A receipt recovered before the hook record exists may require a later explicit readback; live compatibility and end-to-end capture remain to be qualified.
+
+
+## Bounded late stop-scope recovery
+
+New systemd admissions persist the stop-hook capture contract in both status and input. When a valid exit receipt exists but the optional scope record is absent, existing receipt-recovery discovery and the per-job lock can perform up to three additional readbacks using the existing backoff, resource slots and read budget. Older untagged jobs do not acquire a new automatic retry obligation. Existing receipts remain immutable; identity conflicts stop further automatic reads. Exhausted optional evidence remains unconfirmed and does not authorize deployment. The manual receipt tool shares the same gate and still returns the cached receipt. No new execution, scheduler or remote mutation is introduced.

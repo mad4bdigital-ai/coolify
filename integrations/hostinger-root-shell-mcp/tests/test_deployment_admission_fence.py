@@ -328,3 +328,66 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertFalse(row["remote_process_tree_verified"])
             data["execution_evidence"]["remote_invocation_id"] = "4"*32
             self.assertNotIn("stop_scope_observation", jobs._deployment_settlement_rows()[0])
+
+
+    def test_late_stop_scope_recovery_reuses_existing_gate_and_receipt(self):
+        from unittest.mock import Mock
+        job_id, invocation, digest = "1"*32, "2"*32, "3"*64
+        boot = "12345678-1234-1234-1234-123456789abc"
+        directory = self.root / job_id
+        directory.mkdir()
+        metadata = {"job_id": job_id, "state": "completed", "containment_backend": "systemd",
+                    "remote_intent_sha256": digest, "stop_scope_capture": "systemd_stop_hook_v1"}
+        (directory / "status.json").write_text(json.dumps(metadata))
+        (directory / "input.json").write_text(json.dumps(
+            {**metadata, "argv": ["ssh", "root@fixture", "fixture-command"]}))
+        receipt_raw = f"MAD4B_REMOTE_RECEIPT_V1 {job_id} {digest} {invocation} 0\n".encode()
+        scope_raw = f"MAD4B_STOP_SCOPE_V1 {job_id} {digest} {invocation} {boot} OBSERVER_ONLY\n".encode()
+        data = {**metadata, "diagnostics": {"issues": []}, "execution_evidence": {
+            "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+            "remote_receipt_state": "AVAILABLE", "remote_invocation_id": invocation}}
+        responses = [Mock(returncode=0, stdout=receipt_raw),
+                     Mock(returncode=0, stdout=receipt_raw + scope_raw)]
+        with patch.object(jobs, "status", return_value=data), patch.object(
+                jobs.subprocess, "run", side_effect=responses) as remote:
+            jobs._recover_receipt_once(job_id, 1000, 60, 3600)
+            receipt = (directory / "remote-receipt.json").read_bytes()
+            self.assertEqual(jobs._receipt_recovery_candidates(1059), [])
+            self.assertEqual([x[1] for x in jobs._receipt_recovery_candidates(1060)], [job_id])
+            jobs._recover_receipt_once(job_id, 1060, 60, 3600)
+            self.assertEqual((directory / "remote-receipt.json").read_bytes(), receipt)
+            self.assertEqual(jobs._receipt_recovery_progress(directory)["stop_scope_recovery_state"], "AVAILABLE")
+            self.assertEqual(jobs._receipt_recovery_candidates(100000), [])
+            self.assertEqual(remote.call_count, 2)
+            self.assertNotIn("fixture-command", remote.call_args.args[0][-1])
+
+    def test_missing_stop_scope_has_bounded_followups_and_excludes_older_jobs(self):
+        from unittest.mock import Mock
+        job_id, invocation, digest = "1"*32, "2"*32, "3"*64
+        directory = self.root / job_id
+        directory.mkdir()
+        metadata = {"job_id": job_id, "state": "completed", "containment_backend": "systemd",
+                    "remote_intent_sha256": digest}
+        (directory / "status.json").write_text(json.dumps(metadata))
+        payload = {**metadata, "argv": ["ssh", "root@fixture", "fixture-command"]}
+        (directory / "input.json").write_text(json.dumps(payload))
+        raw = f"MAD4B_REMOTE_RECEIPT_V1 {job_id} {digest} {invocation} 0\n".encode()
+        data = {**metadata, "diagnostics": {"issues": []}, "execution_evidence": {
+            "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+            "remote_receipt_state": "AVAILABLE", "remote_invocation_id": invocation}}
+        with patch.object(jobs, "status", return_value=data), patch.object(
+                jobs.subprocess, "run", return_value=Mock(returncode=0, stdout=raw)) as remote:
+            jobs._recover_receipt_once(job_id, 1000, 60, 3600)
+            self.assertEqual(jobs._receipt_recovery_candidates(100000), [])
+            metadata["stop_scope_capture"] = payload["stop_scope_capture"] = "systemd_stop_hook_v1"
+            data.update(metadata)
+            (directory / "status.json").write_text(json.dumps(metadata))
+            (directory / "input.json").write_text(json.dumps(payload))
+            for now in (1060, 1120, 1240):
+                jobs._recover_receipt_once(job_id, now, 60, 3600)
+            progress = jobs._receipt_recovery_progress(directory)
+            self.assertEqual(progress["scope_followup_attempts"], 3)
+            self.assertEqual(progress["stop_scope_recovery_state"], "UNCONFIRMED_LIMIT")
+            self.assertEqual(jobs._receipt_recovery_candidates(100000), [])
+            self.assertIsNone(jobs._recover_receipt_once(job_id, 100000, 60, 3600))
+            self.assertEqual(remote.call_count, 4)
