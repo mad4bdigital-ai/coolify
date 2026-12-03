@@ -22,6 +22,21 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), json.dumps(data).encode("utf-8"))
             sync.assert_called_once()
 
+    def test_atomic_write_cleans_temporary_record_only_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "status.json"
+            original_unlink = Path.unlink
+            with patch.object(Path, "unlink", autospec=True, side_effect=original_unlink) as unlink:
+                shell_jobs._write(path, {"state": "queued"})
+                unlink.assert_not_called()
+                with patch.object(shell_jobs.os, "replace", side_effect=OSError("fixture")):
+                    with self.assertRaisesRegex(OSError, "fixture"):
+                        shell_jobs._write(path, {"state": "running"})
+                unlink.assert_called_once()
+            self.assertEqual(json.loads(path.read_text()), {"state": "queued"})
+            self.assertEqual(list(root.iterdir()), [path])
+
     def test_large_and_nested_records_keep_streaming_path_and_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

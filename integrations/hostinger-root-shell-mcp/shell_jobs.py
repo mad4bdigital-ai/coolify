@@ -1717,10 +1717,13 @@ def _write(path, data):
     temp = _prepare_json_record(path.parent, data)
     try:
         os.replace(temp, path)
-        if path.name in ("local-drain.json", "remote-state-observation.json", "remote-recovery-required.json"):
-            _notify_evidence_change()
-    finally:
+    except BaseException:
         temp.unlink(missing_ok=True)
+        raise
+    # A successful rename consumes the temporary pathname. Do not issue
+    # another unlink for every status publication on the admission path.
+    if path.name in ("local-drain.json", "remote-state-observation.json", "remote-recovery-required.json"):
+        _notify_evidence_change()
 
 def _publish_result(directory, data):
     """Atomically publish the first receipt; never replace a concurrent result."""
