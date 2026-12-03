@@ -482,3 +482,8 @@ An incomplete workflow index cannot be bypassed by a batch expectation.
 A single valid bound predicate remains visible when the other source has no
 predicate. Agreement only establishes the retained expectation; it does not
 prove execution, current effect, causal association or release authority.
+
+
+## Consolidated operator review and qualification boundary
+
+Run the existing module locally as `python -m adaptive_workflow --fence-id ID --candidate-sha SHA --transaction-id ID --snapshot SHA256` after an exact candidate has been paused and assessed. Default is read-only. Explicit `--apply` publishes the hold-only preparation and collects at most two pages of two connections by default; `--max-pages` and `--page-size` each accept 1–4. It stops on no progress, stale evidence or other unconfirmed outcomes, never changes the fence, retries a command, promotes a release or replaces a container. Existing MCP eligibility exposes a scoped qualification and actionable recovery routes. The native interlock remains hold-only: independent coverage of escaped, external, pre-retention and untracked work cannot be established by these retained records. There is intentionally no single-use release grant or automatic activation in this contract. Further production qualification is a distinct operator-reviewed task; do not enable the hold-only opt-in on live workloads without an operational handoff. Release-channel source qualification and webhook testing remain separate from service replacement authority.

@@ -675,3 +675,57 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             report = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot, apply=True)
             self.assertEqual(report["reason"], "inventory_page_unconfirmed")
             self.assertFalse((self.root / ("_release-inventory-manifest-" + tx + ".json")).exists())
+
+
+    def test_settlement_qualification_routes_and_never_authorizes(self):
+        import adaptive_workflow as workflow
+        coverage = {"state": "INCOMPLETE", "known_gap_markers": {"pruned_job_history": "RECORDED"}}
+        manifest = {"state": "REVIEW_REQUIRED", "unconfirmed_connections": ["a"],
+                    "connections_with_loaded_units": ["b"]}
+        report = workflow._settlement_qualification(coverage, manifest,
+                    {"existing_remote_receipt_readback": 2, "remote_containment_review": 1})
+        self.assertIn("recover_existing_remote_receipts", report["required_actions"])
+        self.assertIn("review_exact_loaded_unit_invocations", report["required_actions"])
+        self.assertIn("review_known_historical_coverage_gaps", report["required_actions"])
+        self.assertFalse(report["deployment_authorized"])
+        quiet = workflow._settlement_qualification({}, {"state": "COLLECTED_HOLD_ONLY"}, {})
+        self.assertEqual(quiet["required_actions"], ["qualify_remote_execution_boundary_independently"])
+        self.assertFalse(quiet["remote_settlement_verified"])
+
+    def test_grouped_release_review_is_bounded_and_stops_without_progress(self):
+        import adaptive_workflow as workflow
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        with patch.object(jobs, "release_inventory_manifest") as collect:
+            preview = workflow.release_review_cycle(self.identity, self.sha, tx, snapshot)
+            self.assertFalse(preview["mutation_performed"])
+            collect.assert_not_called()
+        pending = {"state": "INCOMPLETE", "collected_connections": 0}
+        advanced = {"state": "INCOMPLETE", "collected_connections": 2, "mutation_performed": True}
+        failed = {"state": "UNCONFIRMED", "mutation_performed": False}
+        with patch.object(jobs, "release_inventory_manifest", side_effect=[pending, advanced, failed]) as collect, patch.object(
+                workflow, "assess_release_eligibility", return_value={"state": "HOLD"}):
+            report = workflow.release_review_cycle(self.identity, self.sha, tx, snapshot,
+                                                   apply=True, max_pages=4)
+            self.assertEqual(report["pages_published"], 1)
+            self.assertEqual(collect.call_count, 3)
+            self.assertFalse(report["deployment_authorized"])
+            self.assertTrue(report["mutation_performed"])
+            self.assertEqual(report["last_collection_observation"]["state"], "UNCONFIRMED")
+        with self.assertRaises(ValueError):
+            workflow.release_review_cycle(self.identity, self.sha, tx, snapshot, max_pages=5)
+
+    def test_grouped_release_review_default_does_not_collect_or_mutate(self):
+        import adaptive_workflow as workflow
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        with patch.object(jobs, "release_inventory_manifest", return_value={"state": "INCOMPLETE"}) as read, patch.object(
+                workflow, "assess_release_eligibility", return_value={"state": "HOLD"}):
+            report = workflow.release_review_cycle(self.identity, self.sha, tx, snapshot)
+            self.assertEqual(report["pages_published"], 0)
+            self.assertFalse(report["mutation_performed"])
+            self.assertFalse(report["fence_released"])
+            read.assert_called_once_with(self.identity, self.sha, tx, snapshot)

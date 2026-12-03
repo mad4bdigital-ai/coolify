@@ -174,6 +174,48 @@ def _release_local_projection(observation, candidate_sha):
             "evidence_debt_state": debt.get("state"), "counts": counts}
 
 
+def _settlement_qualification(coverage, manifest, routes):
+    """Classify actionable scoped evidence separately from global authorization."""
+    actions = []
+    state = manifest.get("state")
+    if state == "INCOMPLETE":
+        actions.append("collect_next_inventory_page")
+    elif state == "STALE":
+        actions.append("prepare_new_observation_transaction")
+    elif state == "UNCONFIRMED" or state not in ("REVIEW_REQUIRED", "COLLECTED_HOLD_ONLY"):
+        actions.append("review_inventory_binding_or_integrity")
+    if manifest.get("unconfirmed_connections"):
+        actions.append("recover_missing_receipt_anchors_or_review_connections")
+    if manifest.get("connections_with_loaded_units"):
+        actions.append("review_exact_loaded_unit_invocations")
+    if routes.get("existing_remote_receipt_readback"):
+        actions.append("recover_existing_remote_receipts")
+    if routes.get("wait_existing_execution"):
+        actions.append("observe_existing_execution_until_terminal")
+    if routes.get("record_integrity_review"):
+        actions.append("review_retained_record_integrity")
+    if routes.get("remote_containment_review"):
+        actions.append("review_remote_containment_scope")
+    if routes.get("review_pre_dispatch_failure"):
+        actions.append("review_pre_dispatch_failure_evidence")
+    if routes.get("review_native_execution_scope"):
+        actions.append("review_native_execution_scope")
+    if coverage.get("state") == "UNAVAILABLE":
+        actions.append("review_coverage_marker_integrity")
+    if any(v == "RECORDED" for v in coverage.get("known_gap_markers", {}).values()):
+        actions.append("review_known_historical_coverage_gaps")
+    # Neither an empty manifest nor a valid digest proves untracked/escaped
+    # work is absent. Keep the independent qualification requirement explicit.
+    actions.append("qualify_remote_execution_boundary_independently")
+    return {"contract": "registry.independent-settlement-qualification.v1",
+            "state": "HOLD", "inventory_state": state,
+            "retained_inventory_collected": state == "COLLECTED_HOLD_ONLY",
+            "prior_history_coverage_verified": False,
+            "untracked_execution_excluded": False,
+            "remote_settlement_verified": False, "deployment_authorized": False,
+            "required_actions": actions}
+
+
 def assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot):
     """Review an existing exact preparation without granting release authority.
 
@@ -231,10 +273,49 @@ def assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot
                 "retained_evidence_routes": first["evidence_routes"],
                 "settlement_coverage": coverage,
                 "remote_inventory_manifest": manifest,
+                "settlement_qualification": _settlement_qualification(
+                    coverage, manifest, first["evidence_routes"]),
                 "local_readiness": "NO_LOCAL_BLOCKERS_OBSERVED" if not local_blockers else "BLOCKED",
                 "blockers": blockers}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {**base, "blockers": ["release_observation_unavailable"]}
+
+
+def release_review_cycle(fence_id, candidate_sha, transaction_id, snapshot,
+                         *, apply=False, max_pages=2, page_size=2):
+    """Operator-local grouped evidence review; no pause, resume, release or retry."""
+    if (type(apply) is not bool or type(max_pages) is not int or not 1 <= max_pages <= 4
+            or type(page_size) is not int or not 1 <= page_size <= 4):
+        raise ValueError("invalid_release_review_budget")
+    base = {"contract": "registry.release-review-cycle.v1",
+            "candidate_sha": candidate_sha, "transaction_id": transaction_id,
+            "deployment_authorized": False, "remote_settlement_verified": False,
+            "fence_released": False, "automatic_retry": False}
+    preparation = jobs.prepare_deployment_release(fence_id, candidate_sha, transaction_id,
+                                                  snapshot, apply=apply)
+    mutated = preparation.get("mutation_performed") is True
+    if preparation["state"] not in ("PREPARED_HOLD_ONLY", "PREPARATION_MATCHED"):
+        return {**base, "state": "HOLD", "preparation": preparation,
+                "pages_published": 0, "mutation_performed": mutated}
+    manifest = jobs.release_inventory_manifest(fence_id, candidate_sha, transaction_id, snapshot)
+    pages = 0
+    if apply:
+        for _ in range(max_pages):
+            if manifest.get("state") != "INCOMPLETE":
+                break
+            before = manifest.get("collected_connections", 0)
+            manifest = jobs.release_inventory_manifest(fence_id, candidate_sha, transaction_id,
+                                                       snapshot, apply=True, limit=page_size)
+            changed = manifest.get("mutation_performed") is True
+            mutated = mutated or changed
+            if changed:
+                pages += 1
+            if not changed or manifest.get("collected_connections", 0) <= before:
+                break
+    eligibility = assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot)
+    return {**base, "state": "HOLD", "preparation": preparation,
+            "last_collection_observation": manifest, "eligibility": eligibility,
+            "pages_published": pages, "mutation_performed": mutated}
 
 
 def _directory(plan_id):
@@ -2518,3 +2599,20 @@ def recheck(plan_id, task_id):
         record["revision"] += 1
         _save(directory, record)
         return _view(record)
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Operator-local hold-only release evidence review")
+    parser.add_argument("--fence-id", required=True)
+    parser.add_argument("--candidate-sha", required=True)
+    parser.add_argument("--transaction-id", required=True)
+    parser.add_argument("--snapshot", required=True)
+    parser.add_argument("--apply", action="store_true", help="Persist preparation and bounded readback pages")
+    parser.add_argument("--max-pages", type=int, default=2)
+    parser.add_argument("--page-size", type=int, default=2)
+    args = parser.parse_args()
+    report = release_review_cycle(args.fence_id, args.candidate_sha, args.transaction_id,
+                                  args.snapshot, apply=args.apply, max_pages=args.max_pages,
+                                  page_size=args.page_size)
+    print(json.dumps(report, sort_keys=True))

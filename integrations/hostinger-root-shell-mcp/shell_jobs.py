@@ -5551,7 +5551,9 @@ def release_inventory_manifest(fence_id, candidate_sha, transaction_id, snapshot
         if not apply or projection["state"] != "INCOMPLETE":
             if prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)["state"] != "PREPARATION_MATCHED":
                 return {**base, "reason": "release_preparation_changed"}
-            if _read_deployment_fence() != fence or _deployment_connection_groups() != groups:
+            end = ROOT.stat()
+            if (_read_deployment_fence() != fence or _deployment_connection_groups() != groups
+                    or ROOT.is_symlink() or (root.st_dev, root.st_ino) != (end.st_dev, end.st_ino)):
                 return {**base, "reason": "inventory_binding_changed"}
             return {**base, **projection, "manifest_sha256": before["manifest_sha256"] if before else None}
         start = time.time()
