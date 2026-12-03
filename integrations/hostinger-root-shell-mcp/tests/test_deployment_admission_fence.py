@@ -254,6 +254,25 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertFalse(report["deployment_authorized"])
             self.assertNotIn("fixture-command", run.call_args.args[0][-1])
             self.assertIn("cgroup.events", run.call_args.args[0][-1])
+            import shlex
+            script = shlex.split(run.call_args.args[0][-1])[-1]
+            self.assertIn('pinned="/proc/$/fd/9"', script)
+            self.assertFalse(list(directory.glob("deployment-scope-*.json")))
+            saved = jobs.observe_deployment_job_scope(self.sha, job_id, persist=True)
+            self.assertEqual(saved["persistent_evidence_state"], "AVAILABLE")
+            self.assertTrue(saved["mutation_performed"])
+            repeated = jobs.observe_deployment_job_scope(self.sha, job_id, persist=True)
+            self.assertFalse(repeated["mutation_performed"])
+            self.assertEqual(saved["persistent_evidence_sha256"], repeated["persistent_evidence_sha256"])
+            row = jobs.deployment_settlement_page(self.sha)["items"][0]
+            self.assertEqual(row["containment_state"], "PERSISTED_SCOPE_EMPTY_PREVIOUSLY_OBSERVED")
+            self.assertFalse(row["remote_process_tree_verified"])
+            path = next(directory.glob("deployment-scope-*.json"))
+            record = json.loads(path.read_text())
+            record["state"] = "forged"
+            path.write_text(json.dumps(record))
+            row = jobs.deployment_settlement_page(self.sha)["items"][0]
+            self.assertNotIn("scope_evidence_sha256", row)
             self.assertNotIn("systemctl stop", run.call_args.args[0][-1])
             def changed(*args, **kwargs):
                 self.change("resume")

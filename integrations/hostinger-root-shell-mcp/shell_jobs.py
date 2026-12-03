@@ -2278,7 +2278,44 @@ def _parse_systemd_scope_sample(raw, invocation):
             "unit_active_state": active, "containment_scope_empty_observed": not populated}
 
 
-def observe_deployment_job_scope(candidate_sha, job_id):
+def _scope_history_binding(directory, fence, payload, evidence):
+    return {"job_id": directory.name, "fence_sha256": _batch_request_digest(fence),
+            "input_sha256": _batch_request_digest(payload),
+            "execution_evidence_sha256": _batch_request_digest(evidence)}
+
+
+def _scope_history_name(binding):
+    return "deployment-scope-" + binding["fence_sha256"] + ".json"
+
+
+def _read_scope_history(directory, binding):
+    try:
+        fd = os.open(directory / _scope_history_name(binding),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_size > 4096):
+                return None
+            record = json.loads(stream.read(4097))
+        body = {k: v for k, v in record.items() if k != "evidence_sha256"}
+        if (body.get("contract") != "registry.deployment-scope-history.v1"
+                or body.get("binding") != binding
+                or body.get("state") != "SCOPE_EMPTY_OBSERVED"
+                or body.get("containment_scope_empty_observed") is not True
+                or body.get("unit_active_state") not in ("inactive", "failed")
+                or body.get("remote_settlement_verified") is not False
+                or body.get("deployment_authorized") is not False
+                or body.get("remote_process_tree_verified") is not False
+                or record.get("evidence_sha256") != _batch_request_digest(body)):
+            return None
+        return record
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def observe_deployment_job_scope(candidate_sha, job_id, persist=False):
     """Fresh bounded evidence for one exact receipt-bound scope; never stop it."""
     base = {"contract": "registry.deployment-job-scope-observation.v1",
             "candidate_sha": candidate_sha, "job_id": job_id,
@@ -2334,9 +2371,43 @@ def observe_deployment_job_scope(candidate_sha, job_id):
                 or final["execution_evidence"] != evidence
                 or _read_evidence_json(directory / "input.json", None) != payload):
             return {**base, "reason": "observation_binding_changed"}
-        return {**base, **observed, "observed_at": datetime.now(timezone.utc).isoformat(),
-                "fence_sha256": _batch_request_digest(fence),
-                **({"reason": "scope_unavailable_or_unstable"} if observed["state"] == "UNCONFIRMED" else {})}
+        report = {**base, **observed, "observed_at": datetime.now(timezone.utc).isoformat(),
+                  "fence_sha256": _batch_request_digest(fence),
+                  **({"reason": "scope_unavailable_or_unstable"} if observed["state"] == "UNCONFIRMED" else {})}
+        if persist is True and observed["state"] == "SCOPE_EMPTY_OBSERVED":
+            # Keep SSH outside the admission lock; serialize only publication.
+            fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = os.fstat(fd)
+                current = status(job_id, include_logs=False)
+                current_dir = directory.stat()
+                if (_read_deployment_fence() != fence
+                        or (locked.st_dev, locked.st_ino) != (root.st_dev, root.st_ino)
+                        or directory.is_symlink()
+                        or (current_dir.st_dev, current_dir.st_ino) != (info.st_dev, info.st_ino)
+                        or current.get("job_id") != job_id or current["diagnostics"]["issues"]
+                        or current.get("remote_intent_sha256") != digest
+                        or current["execution_evidence"] != evidence
+                        or _read_evidence_json(directory / "input.json", None) != payload):
+                    return {**base, "reason": "observation_binding_changed"}
+                binding = _scope_history_binding(directory, fence, payload, evidence)
+                body = {"contract": "registry.deployment-scope-history.v1",
+                        "binding": binding, **observed, "observed_at": report["observed_at"],
+                        "remote_settlement_verified": False, "deployment_authorized": False,
+                        "remote_process_tree_verified": False}
+                record = {**body, "evidence_sha256": _batch_request_digest(body)}
+                created = _publish_local_evidence(directory, _scope_history_name(binding), record)
+                saved = _read_scope_history(directory, binding)
+                report.update(mutation_performed=created,
+                              persistent_evidence_state="AVAILABLE" if saved else "UNCONFIRMED")
+                if saved:
+                    report["persistent_evidence_sha256"] = saved["evidence_sha256"]
+            finally:
+                os.close(fd)
+            if created:
+                _notify_evidence_change()
+        return report
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
         return {**base, "reason": "scope_observation_unavailable"}
 
@@ -4548,7 +4619,7 @@ def assess_independent_readback(job_id, verification_batch_id, operation, expect
         return {**base, "reason": "assessment_evidence_unavailable"}
 
 
-def _deployment_settlement_rows():
+def _deployment_settlement_rows(fence=None):
     """Classify every retained job, not just rows with local receipt gaps."""
     rows = []
     for directory in sorted(ROOT.iterdir(), key=lambda path: path.name):
@@ -4591,6 +4662,18 @@ def _deployment_settlement_rows():
                     and cancel == _remote_cancel_evidence(14)
                     and row["containment_state"] != "ACTIVITY_PREVIOUSLY_OBSERVED"):
                 row["containment_state"] = "CONTAINMENT_SCOPE_EMPTY_PREVIOUSLY_OBSERVED"
+            if (fence is not None and data.get("containment_backend") == "systemd"
+                    and row["remote_exit_state"] == "REMOTE_EXIT_RECORDED"):
+                try:
+                    payload = _read_evidence_json(directory / "input.json", None)
+                    if isinstance(payload, dict):
+                        saved = _read_scope_history(directory, _scope_history_binding(
+                            directory, fence, payload, evidence))
+                        if saved and row["containment_state"] != "ACTIVITY_PREVIOUSLY_OBSERVED":
+                            row["containment_state"] = "PERSISTED_SCOPE_EMPTY_PREVIOUSLY_OBSERVED"
+                            row["scope_evidence_sha256"] = saved["evidence_sha256"]
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
             if execution in ("ACCEPTED", "RUNNING_REPORTED"):
                 route = "wait_existing_execution"
             elif remote == "INVALID":
@@ -4639,8 +4722,8 @@ def deployment_settlement_page(candidate_sha, after="", limit=100, snapshot=""):
         fence = _read_deployment_fence()
         if fence is None or fence["candidate_sha"] != candidate_sha:
             return {**base, "state": "FENCE_REQUIRED_OR_MISMATCH"}
-        first = _deployment_settlement_rows()
-        second = _deployment_settlement_rows()
+        first = _deployment_settlement_rows(fence)
+        second = _deployment_settlement_rows(fence)
         current = _read_deployment_fence()
         end = ROOT.stat()
         if (current != fence or (before.st_dev, before.st_ino) != (end.st_dev, end.st_ino)

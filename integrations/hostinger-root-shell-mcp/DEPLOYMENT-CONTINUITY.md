@@ -399,3 +399,8 @@ The existing job status projection now supports the explicit read-only `assess_r
 ## Independent exact systemd scope observation
 
 `observe_registry_deployment_job_scope` is a bounded read-only observation of one retained receipt-bound job against the matching paused deployment candidate. It reuses the stored SSH connection, verifies the loaded transient unit and invocation, exact system.slice cgroup path and cgroup-v2 filesystem, and compares two samples through a pinned cgroup.events identity. It rechecks the local fence, store/job identities, receipt and request after the probe. No signals, command replay, new credential or remote state mutation. Missing, collected or unstable units remain unconfirmed; the existing --collect behavior makes this limitation material. A terminal empty scope observation describes that scope only, not escaped descendants or external effects. No global settlement certificate or release permission is produced, and the native hold remains unchanged.
+
+
+## Persistent candidate-bound scope history
+
+Optional `persist=true` saves a successfully observed terminal empty cgroup to a private first-writer record in the existing job directory. Publication rechecks the exact paused fence, directory, input and execution evidence under the admission lock. The assessment reports matching historical evidence, never fresh settlement or release authority. Missing units remain unconfirmed. Automatic observation before collection remains outstanding. Default observation stays read-only.

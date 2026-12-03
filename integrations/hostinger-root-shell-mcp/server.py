@@ -907,14 +907,15 @@ def assess_historical_readback(job_id: str, verification_batch_id: str,
 
 
 @server.tool()
-async def observe_registry_deployment_job_scope(candidate_sha: str, job_id: str) -> dict:
+async def observe_registry_deployment_job_scope(candidate_sha: str, job_id: str,
+                                                persist: bool = False) -> dict:
     """Observe a still-existing exact systemd cgroup using a retained remote receipt.
 
-    Requires a matching paused candidate. No signal, replay, arbitrary path,
-    or whole-process-tree settlement or deployment authorization.
+    Optional persist saves local historical evidence under the matching paused
+    candidate. No remote mutation, replay, signal, or deployment authorization.
     """
     from shell_jobs import observe_deployment_job_scope
-    return await asyncio.to_thread(observe_deployment_job_scope, candidate_sha, job_id)
+    return await asyncio.to_thread(observe_deployment_job_scope, candidate_sha, job_id, persist)
 
 
 @server.tool()
