@@ -137,3 +137,22 @@ admission does not by itself establish live OAuth or MCP continuity.
 ## Independent Coolify MCP runtime diagnostics
 
 Five application-scoped tools are registered in the branch-native Coolify MCP catalog: `get_container_inventory`, `get_container_networks`, `get_container_routing`, `get_container_health`, and `get_proxy_diagnostics`. They reuse the application's existing destination SSH connection and the existing read:sensitive/team ownership checks; no Registry dependency, caller-provided shell commands, raw inspect, environment, credential or healthcheck logs. Only exact owned application container identities are accepted. The initial standalone Docker observation has a 64-container limit and compares inventory before and after inspection; drift fails closed. Proxy diagnostics compares network identities, not HTTP connectivity or proven 502 causation. CI includes mocked transport and team/ability boundary tests. Installed Coolify MCP differs from the branch catalog, so compatibility/backport, controlled Coolify release, Refresh tools, and live acceptance remain pending. No Registry restart or proxy mutation is requested.
+
+
+### Runtime diagnostics exact-version qualification
+
+Native diagnostics CI at c7ff111679b36b456d40d1d0f85b646851476296
+passed (run 47185670882). The existing Parser compatibility test alone
+does not qualify the new MCP tools. The compatibility preparer now stages
+the same runtime service and tests in the existing isolated Coolify 4.7.10
+checkout at f55221789d0f39a1157de2e4728b5538cb916d33. It checks the exact
+target and original access/catalog file identities, extends rather than
+replaces the target catalog, uses its token discovery and read-only
+annotations, and keeps the target whole-team sensitive-read policy at
+registration and direct invocation. It does not alter the existing
+authorization implementations. Existing branch tests are reused, including
+target-specific tool visibility. The CI artifact is a source candidate
+and manifest, not a deployed package. Verify CI, actual installed source,
+and authorized Coolify release separately before Refresh tools and live
+acceptance. No live control-plane replacement, shell access or credentials
+are provisioned by this change.

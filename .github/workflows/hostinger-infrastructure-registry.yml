@@ -187,12 +187,32 @@ jobs:
           python -c 'import hashlib,json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text()); assert hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()==m["candidate_sha256"]' "$compat/coolify-4.7.10-private-networks.json" "$target/bootstrap/helpers/parsers.php"
           php -l "$target/bootstrap/helpers/parsers.php"
           cp tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php "$target/tests/Feature/"
+      - name: Prepare scoped runtime diagnostics on exact compatibility target
+        run: |
+          python integrations/hostinger-root-shell-mcp/client_tools/compat/prepare_runtime_diagnostics_backport.py --source "$GITHUB_WORKSPACE" --target "$GITHUB_WORKSPACE/coolify-compat-target" > "$RUNNER_TEMP/runtime-diagnostics-compatibility.json"
+          cat "$RUNNER_TEMP/runtime-diagnostics-compatibility.json"
       - name: Install locked target test dependencies
         working-directory: coolify-compat-target
         run: composer install --no-interaction --prefer-dist --no-progress
       - name: Run full compatibility Parser integration on disposable SQLite
         working-directory: coolify-compat-target
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Verify exact target MCP diagnostics and read-only discovery
+        working-directory: coolify-compat-target
+        run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+      - name: Retain exact target diagnostic compatibility candidate
+        working-directory: coolify-compat-target
+        run: |
+          git add -N app/Services/ApplicationRuntimeDiagnostics.php app/Mcp/Tools/ApplicationRuntimeTool.php app/Mcp/Tools/GetContainerInventory.php app/Mcp/Tools/GetContainerNetworks.php app/Mcp/Tools/GetContainerRouting.php app/Mcp/Tools/GetContainerHealth.php app/Mcp/Tools/GetProxyDiagnostics.php tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+          git diff --check -- app/Mcp app/Services/ApplicationRuntimeDiagnostics.php tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+          git diff -- app/Mcp app/Services/ApplicationRuntimeDiagnostics.php tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php > "$RUNNER_TEMP/runtime-diagnostics-compatibility.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-diagnostics-compatibility
+          path: |
+            ${{ runner.temp }}/runtime-diagnostics-compatibility.json
+            ${{ runner.temp }}/runtime-diagnostics-compatibility.patch
+          if-no-files-found: error
       - name: Run exact target Parser integration on disposable PostgreSQL 15
         working-directory: coolify-compat-target
         env:
