@@ -816,7 +816,7 @@ class DurableJobTests(unittest.TestCase):
                 job.mkdir()
                 shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
                 shell_jobs._publish_result(job, {"state": "failed", "exit_code": 255})
-            capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+            capacity = {"capacity_available": True, "local_active_worker_count": 0, "compute": {"effective_cpu_count": 4,
                         "host_load_1m": 1, "available_memory_bytes": 1024**3}}
             with patch.object(shell_jobs, "resource_status", return_value=capacity), \
                  patch.object(shell_jobs.time, "time", return_value=100), \
@@ -983,7 +983,7 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(applied["receipt_removal_performed"])
 
     def test_receipt_recovery_budget_is_independent_of_parallel_slots(self):
-        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+        capacity = {"capacity_available": True, "local_active_worker_count": 0, "compute": {"effective_cpu_count": 4,
                     "host_load_1m": 3, "available_memory_bytes": 1024**3}}
         candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
@@ -994,7 +994,7 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in read.call_args_list], [item[1] for item in candidates[:4]])
 
     def test_receipt_recovery_stops_between_waves_under_pressure(self):
-        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+        capacity = {"capacity_available": True, "local_active_worker_count": 0, "compute": {"effective_cpu_count": 4,
                     "host_load_1m": 2, "available_memory_bytes": 1024**3}}
         candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
@@ -1007,7 +1007,7 @@ class DurableJobTests(unittest.TestCase):
                                   [item[1] for item in candidates[:2]])
 
     def test_receipt_recovery_reduces_wave_size_without_replaying(self):
-        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+        capacity = {"capacity_available": True, "local_active_worker_count": 0, "compute": {"effective_cpu_count": 4,
                     "host_load_1m": 2, "available_memory_bytes": 1024**3}}
         candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
@@ -1018,6 +1018,34 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(slots.call_count, 3)
             self.assertCountEqual([c.args[0] for c in read.call_args_list],
                                   [item[1] for item in candidates[:4]])
+
+    def test_receipt_recovery_reserves_capacity_for_queued_and_live_workers(self):
+        capacity = {"capacity_available": True, "local_active_worker_count": 0,
+                    "compute": {"effective_cpu_count": 4, "host_load_1m": 2,
+                                "available_memory_bytes": 1024**3}}
+        for active, expected in ((0, 2), (1, 1), (2, 0), (3, 0), (None, 0), (True, 0), (-1, 0)):
+            with self.subTest(active=active):
+                self.assertEqual(shell_jobs._receipt_recovery_slots(
+                    dict(capacity, local_active_worker_count=active)), expected)
+        dampened = dict(capacity, local_active_worker_count=1, worker_pressure={
+            "recent_failure_count": 1, "latest_failure_age_seconds": 0, "window_seconds": 120})
+        self.assertEqual(shell_jobs._receipt_recovery_slots(dampened), 0)
+
+    def test_receipt_recovery_yields_to_new_foreground_workers_between_waves(self):
+        capacity = {"capacity_available": True, "local_active_worker_count": 0,
+                    "compute": {"effective_cpu_count": 4, "host_load_1m": 2,
+                                "available_memory_bytes": 1024**3}}
+        candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
+        for changed in (dict(capacity, local_active_worker_count=2),
+                        dict(capacity, capacity_available=False)):
+            with self.subTest(changed=changed):
+                with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
+                     patch.object(shell_jobs, "resource_status", side_effect=[capacity, changed]), \
+                     patch.object(shell_jobs, "_optional_maintenance_slots", return_value=2), \
+                     patch.object(shell_jobs, "_recover_receipt_once", return_value={"state": "RECOVERED"}) as read:
+                    self.assertEqual(len(shell_jobs.receipt_recovery_tick(6)), 2)
+                    self.assertCountEqual([c.args[0] for c in read.call_args_list],
+                                          [item[1] for item in candidates[:2]])
 
     def test_receipt_recovery_prefers_unknown_without_starving_older_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
@@ -1108,7 +1136,7 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs._run_optional_maintenance(lambda: "next"), "next")
 
     def test_receipt_recovery_defers_when_cpu_has_no_spare_slot(self):
-        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+        capacity = {"capacity_available": True, "local_active_worker_count": 0, "compute": {"effective_cpu_count": 4,
                     "host_load_1m": 4, "available_memory_bytes": 1024**3}}
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=[(0, "a"*32, 0)]), \
              patch.object(shell_jobs, "resource_status", return_value=capacity), \

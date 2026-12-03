@@ -2277,6 +2277,18 @@ def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
     return {**base, "reason": "receipt_recovery_deferred"}
 
 
+def _receipt_recovery_slots(capacity):
+    """Use only spare capacity after existing queued/live worker admission."""
+    active = capacity.get("local_active_worker_count")
+    if capacity.get("capacity_available") is not True or type(active) is not int or active < 0:
+        return 0
+    slots = optional_background_slots(capacity.get("compute") or {})
+    if not slots:
+        return 0
+    _, target = local_dispatch_targets(capacity)
+    return min(slots, max(0, target - active))
+
+
 def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     """Readback-only recovery, bounded by operator budget and visible resources."""
     from concurrent.futures import ThreadPoolExecutor
@@ -2287,10 +2299,8 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     candidates = _receipt_recovery_candidates(now)
     if not candidates:
         return []
-    capacity = resource_status(include_compute=True)
-    if not capacity.get("capacity_available"):
-        return []
-    workers = min(max_reads, optional_background_slots(capacity.get("compute") or {}), len(candidates))
+    capacity = resource_status(include_compute=True, _include_advisory=False)
+    workers = min(max_reads, _receipt_recovery_slots(capacity), len(candidates))
     if workers == 0:
         return []
     # The operator budget bounds total reads. Never enqueue the entire
@@ -2301,6 +2311,10 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     while offset < len(pending):
         if offset:
             workers = min(workers, _optional_maintenance_slots())
+            if not workers:
+                break
+            capacity = resource_status(include_compute=True, _include_advisory=False)
+            workers = min(workers, _receipt_recovery_slots(capacity))
             if not workers:
                 break
         wave = pending[offset:offset + workers]
