@@ -64,3 +64,44 @@ test('registry state discovery only runs for the reserved unresolved external de
     $config['volumes']['oauth-state']['name'] = 'verified-state';
     expect(ComposeExternalVolumePreflight::needsRegistryStateDiscovery(json_encode($config)))->toBeFalse();
 });
+
+
+test('shared discovery distinguishes cache candidates from shared writable storage', function () {
+    $config = ['services' => [
+        'a' => ['image' => 'fixture:1', 'environment' => ['SECRET' => 'private-fixture'], 'networks' => ['ingress' => []], 'volumes' => [
+            ['type' => 'volume', 'source' => 'first', 'target' => '/data'],
+        ]],
+        'b' => ['image' => 'fixture:1', 'networks' => ['ingress' => []], 'volumes' => [
+            ['type' => 'volume', 'source' => 'second', 'target' => '/data', 'read_only' => true],
+        ]],
+    ], 'networks' => ['ingress' => ['name' => 'shared-ingress', 'external' => true]], 'volumes' => [
+        'first' => ['name' => 'same-native-volume'], 'second' => ['name' => 'same-native-volume'],
+    ]];
+    $plan = ComposeExternalVolumePreflight::sharedResources(json_encode($config));
+    expect($plan['image_reuse_candidates'])->toBe(['fixture:1' => ['a', 'b']])
+        ->and($plan['external_network_dependencies'])->toBe(['shared-ingress' => ['a', 'b']])
+        ->and($plan['shared_volume_dependencies']['same-native-volume'])->toBe([
+            'consumers' => 2, 'writers' => 1, 'policy' => 'APPLICATION_COMPATIBILITY_REQUIRED',
+        ])->and($plan['authorization_inferred'])->toBeFalse()
+        ->and(json_encode($plan))->not->toContain('private-fixture');
+    $config['services']['a']['volumes'][0]['read_only'] = true;
+    expect(ComposeExternalVolumePreflight::sharedResources(json_encode($config))['shared_volume_dependencies']['same-native-volume']['policy'])->toBe('READ_ONLY_CANDIDATE');
+});
+
+test('protected state rejects cross project or concurrent Redis consumers', function () {
+    $own = ['project' => 'project-a', 'service' => 'oauth-redis'];
+    expect(ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible([], 'project-a'))->toBeTrue()
+        ->and(ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible([$own], 'project-a'))->toBeTrue()
+        ->and(ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible([$own, $own], 'project-a'))->toBeFalse()
+        ->and(ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible([['project' => 'project-b', 'service' => 'oauth-redis']], 'project-a'))->toBeFalse()
+        ->and(ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible([['project' => 'project-a', 'service' => 'other']], 'project-a'))->toBeFalse();
+});
+
+test('protected state identity requires the normalized Redis data mount', function () {
+    $config = ['services' => ['oauth-redis' => ['volumes' => [
+        ['type' => 'volume', 'source' => 'oauth-state', 'target' => '/data'],
+    ]]], 'volumes' => ['oauth-state' => ['external' => true, 'name' => 'existing-state']]];
+    expect(ComposeExternalVolumePreflight::protectedRegistryStateName(json_encode($config)))->toBe('existing-state');
+    $config['services']['oauth-redis']['volumes'][0]['target'] = '/tmp';
+    expect(ComposeExternalVolumePreflight::protectedRegistryStateName(json_encode($config)))->toBeNull();
+});

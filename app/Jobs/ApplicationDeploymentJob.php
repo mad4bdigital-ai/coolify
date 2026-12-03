@@ -984,6 +984,13 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $this->report_registry_state_volume_candidate();
             }
             $names = \App\Support\ComposeExternalVolumePreflight::names($resolved);
+            $sharing = \App\Support\ComposeExternalVolumePreflight::sharedResources($resolved);
+            $this->application_deployment_queue->addLogEntry(sprintf(
+                'Compose resource discovery: %d shared image candidates, %d external networks, %d shared volume dependencies. Sharing does not confer access.',
+                count($sharing['image_reuse_candidates']),
+                count($sharing['external_network_dependencies']),
+                count($sharing['shared_volume_dependencies']),
+            ));
         } catch (\Throwable) {
             // Do not include rendered configuration or interpolation values in logs.
             throw new DeploymentException('Compose preflight failed: unable to resolve and validate external volume declarations. Existing containers have not been stopped by this deployment.');
@@ -1002,6 +1009,11 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             } catch (\Throwable) {
                 throw new DeploymentException('Compose preflight failed: an external volume is missing or cannot be verified on the deployment destination. Existing containers have not been stopped by this deployment. Check external volume configuration and ownership before retrying.');
             }
+        }
+
+        $protectedState = \App\Support\ComposeExternalVolumePreflight::protectedRegistryStateName($resolved);
+        if ($protectedState !== null) {
+            $this->validate_protected_state_consumers($protectedState);
         }
 
         $this->application_deployment_queue->addLogEntry('External Compose volumes verified on the deployment destination.');
@@ -1059,6 +1071,46 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 : 'Protected OAuth state discovery: candidate '.$candidate.'. Verify prior OAuth persistence and exclusive ownership before configuring REGISTRY_OAUTH_STATE_VOLUME.');
         } catch (\Throwable) {
             $this->application_deployment_queue->addLogEntry('Protected OAuth state discovery unavailable. Existing state has not been modified.');
+        }
+    }
+
+    /**
+     * Check all observed consumers, including stopped containers. Do not
+     * print environment variables, credentials, Redis data, or host paths.
+     */
+    private function validate_protected_state_consumers(string $volume): void
+    {
+        try {
+            $list = instant_remote_process([
+                'docker ps -a --no-trunc --filter '.escapeshellarg('volume='.$volume)." --format '{{.ID}}'",
+            ], $this->mainServer, timeout: 15);
+            if (! is_string($list) || strlen($list) > 16384) {
+                throw new \RuntimeException('consumer_inventory_unavailable');
+            }
+            $ids = preg_split('/\R/', $list, -1, PREG_SPLIT_NO_EMPTY);
+            if (count($ids) > 1) {
+                throw new \RuntimeException('multiple_state_consumers');
+            }
+            $consumers = [];
+            foreach ($ids as $id) {
+                if (! preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                    throw new \RuntimeException('invalid_container_identity');
+                }
+                $format = '{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}}}';
+                $raw = instant_remote_process(['docker inspect --type container --format '.escapeshellarg($format).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+                $consumers[] = json_decode((string) $raw, true, flags: JSON_THROW_ON_ERROR);
+            }
+            if (! \App\Support\ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible($consumers, $this->application->uuid)) {
+                throw new \RuntimeException('foreign_state_consumer');
+            }
+            $again = instant_remote_process([
+                'docker ps -a --no-trunc --filter '.escapeshellarg('volume='.$volume)." --format '{{.ID}}'",
+            ], $this->mainServer, timeout: 15);
+            if ($again !== $list) {
+                throw new \RuntimeException('state_consumers_changed');
+            }
+        } catch (\Throwable) {
+            throw new DeploymentException('Protected OAuth volume consumer check failed: conflicting or unverified consumers. Existing containers have not been stopped by this deployment.');
         }
     }
 

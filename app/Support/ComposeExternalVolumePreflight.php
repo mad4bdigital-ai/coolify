@@ -88,4 +88,104 @@ final class ComposeExternalVolumePreflight
         return ($volume['external'] ?? false) === true
             && ($volume['name'] ?? null) === 'mad4b-registry-oauth-state-configuration-required';
     }
+
+    /**
+     * Derive reuse candidates from normalized Compose, not service names or
+     * credentials. Image equality permits cache reuse only. An external
+     * network is a dependency, never evidence of an authorization grant.
+     * A shared writable volume is not a reusable service.
+     */
+    public static function sharedResources(string $resolved): array
+    {
+        $config = json_decode($resolved, true, flags: JSON_THROW_ON_ERROR);
+        $images = [];
+        $mounts = [];
+        $externalNetworks = [];
+        foreach ($config['services'] ?? [] as $serviceName => $service) {
+            $image = $service['image'] ?? null;
+            if (is_string($image) && $image !== '') {
+                $images[$image][] = $serviceName;
+            }
+            foreach ($service['volumes'] ?? [] as $mount) {
+                if (! is_array($mount) || ($mount['type'] ?? null) !== 'volume') {
+                    continue;
+                }
+                $definition = $config['volumes'][$mount['source'] ?? ''] ?? [];
+                $native = $definition['name'] ?? null;
+                if (! is_string($native) || $native === '') {
+                    continue;
+                }
+                $mounts[$native][] = [
+                    'service' => $serviceName,
+                    'read_only' => ($mount['read_only'] ?? false) === true,
+                ];
+            }
+            foreach (array_keys($service['networks'] ?? []) as $logical) {
+                $network = $config['networks'][$logical] ?? [];
+                if (($network['external'] ?? false) === true && is_string($network['name'] ?? null)) {
+                    $externalNetworks[$network['name']][] = $serviceName;
+                }
+            }
+        }
+
+        $sharedVolumes = [];
+        foreach ($mounts as $name => $consumers) {
+            if (count($consumers) < 2) {
+                continue;
+            }
+            $writers = count(array_filter($consumers, fn ($mount) => ! $mount['read_only']));
+            $sharedVolumes[$name] = [
+                'consumers' => count($consumers),
+                'writers' => $writers,
+                'policy' => $writers === 0 ? 'READ_ONLY_CANDIDATE' : 'APPLICATION_COMPATIBILITY_REQUIRED',
+            ];
+        }
+
+        return [
+            'image_reuse_candidates' => array_filter($images, fn ($services) => count($services) > 1),
+            'external_network_dependencies' => $externalNetworks,
+            'shared_volume_dependencies' => $sharedVolumes,
+            'authorization_inferred' => false,
+        ];
+    }
+
+    /**
+     * Only the existing deployment's Redis may consume its protected OAuth
+     * state. This is a preflight conflict check, not a lock against changes
+     * after observation, and not a grant to attach arbitrary existing state.
+     */
+    public static function protectedStateConsumersAreCompatible(array $consumers, string $project): bool
+    {
+        if (count($consumers) > 1) {
+            return false;
+        }
+        foreach ($consumers as $consumer) {
+            if (! is_array($consumer)
+                || ($consumer['project'] ?? null) !== $project
+                || ($consumer['service'] ?? null) !== 'oauth-redis') {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static function protectedRegistryStateName(string $resolved): ?string
+    {
+        $config = json_decode($resolved, true, flags: JSON_THROW_ON_ERROR);
+        $definition = $config['volumes']['oauth-state'] ?? [];
+        $service = $config['services']['oauth-redis'] ?? [];
+        if (($definition['external'] ?? false) !== true) {
+            return null;
+        }
+        foreach ($service['volumes'] ?? [] as $mount) {
+            if (($mount['type'] ?? null) === 'volume'
+                && ($mount['source'] ?? null) === 'oauth-state'
+                && ($mount['target'] ?? null) === '/data') {
+                return $definition['name'] ?? null;
+            }
+        }
+
+        return null;
+    }
 }
