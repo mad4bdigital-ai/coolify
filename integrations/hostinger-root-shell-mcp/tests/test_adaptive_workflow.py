@@ -819,6 +819,44 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w._load(w._directory(self.id)), before)
         self.assertEqual(len(self.calls), 1)
 
+    async def test_matching_digest_evidence_enriched_before_dispatch_without_pausing_autorun(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        binding = record["acceptance_bindings"]["a"]
+        binding.pop("source_evidence_sha256")
+        record.pop("acceptance_source_evidence")
+        record["acceptance_bindings_sha256"] = w._digest(record["acceptance_bindings"])
+        w._save(directory, record)
+        w.set_autorun(self.id, True)
+        report = await w.advance(self.id, self.submit, self.submit, autonomous=True)
+        after = w._load(directory)
+        self.assertEqual(report["acceptance_reconciliation_count"], 1)
+        self.assertEqual(after["acceptance_reconciliation_history"][0]["mode"], "matching_digest_observed_now")
+        self.assertEqual(after["acceptance_reconciliation_history"][0]["changes"]["a"]["before"], binding)
+        self.assertEqual(after["intent"], record["intent"])
+        self.assertTrue(after["autorun"]["enabled"])
+        self.assertEqual(len(self.calls), 1)
+        await w.advance(self.id, self.submit, self.submit, autonomous=True)
+        self.assertEqual(len(w._load(directory)["acceptance_reconciliation_history"]), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_autonomous_enrichment_never_rebinds_changed_digest(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        binding = record["acceptance_bindings"]["a"]
+        binding.pop("source_evidence_sha256")
+        binding["implementation_sha256"] = "0"*64
+        record.pop("acceptance_source_evidence")
+        record["acceptance_bindings_sha256"] = w._digest(record["acceptance_bindings"])
+        w._save(directory, record)
+        result = await self.advance()
+        self.assertEqual(result["acceptance_contract_states"]["a"], "CHANGED")
+        self.assertEqual(result["acceptance_reconciliation_count"], 0)
+        self.assertEqual(w._load(directory)["acceptance_bindings"]["a"], binding)
+        self.assertEqual(self.calls, [])
+
     def test_python_source_normalization_preserves_code_changes(self):
         from readback_operations import _normalized_python_source
         self.assertEqual(_normalized_python_source(b"def f():\n    return 1\n"),

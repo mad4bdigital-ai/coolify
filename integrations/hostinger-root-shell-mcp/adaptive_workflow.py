@@ -715,6 +715,60 @@ def _source_review(record, states):
     return results
 
 
+def _persist_acceptance_transition(directory, record, proposals, snapshots, digest, *, mode):
+    """Publish a source transition and its immutable predecessor under the lock."""
+    if not proposals:
+        return False
+    record["acceptance_bindings"].update({name: change["after"] for name, change in proposals.items()})
+    record["acceptance_bindings_sha256"] = _digest(record["acceptance_bindings"])
+    record.setdefault("acceptance_source_evidence", {}).update(snapshots)
+    record["revision"] += 1
+    history = record.setdefault("acceptance_reconciliation_history", [])
+    history.append({"revision": record["revision"], "proposal_sha256": digest,
+                    "changes": proposals, "mode": mode})
+    record["acceptance_reconciliation_history_sha256"] = _digest(history)
+    if mode == "reviewed":
+        record["autorun"] = {"enabled": False, "state": "paused"}
+    _validate_source_evidence(record)
+    _save(directory, record)
+    return True
+
+
+def _enrich_matching_acceptance_evidence(directory, record):
+    """Attach a current observation only to never-attempted digest-only bindings.
+
+    No changed implementation, absent source digest, or changed acceptance
+    predicate is inferred compatible. Existing admission still checks source.
+    """
+    proposals, snapshots, observed = {}, {}, {}
+    for task in record["intent"]["tasks"]:
+        name = task["id"]
+        node = record["nodes"][name]
+        old = record.get("acceptance_bindings", {}).get(name)
+        if (node["state"] != "pending" or node["phase"] != "execute" or node["attempts"]
+                or old is None or "implementation_sha256" not in old
+                or "source_evidence_sha256" in old):
+            continue
+        try:
+            key = _task_source_key(task)
+            if key not in observed:
+                observed[key] = _task_source_evidence(task)
+            snapshot = observed[key]
+            new = _acceptance_binding(task, snapshot)
+            if any(old[field] != new[field] for field in
+                   ("task_sha256", "acceptance_sha256", "implementation_sha256")):
+                continue
+            proposals[name] = {"before": old, "after": new}
+            snapshots[new["source_evidence_sha256"]] = snapshot
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError):
+            continue
+    digest = _digest({"contract": "registry.acceptance-reconciliation.v1",
+                      "plan_id": record["plan_id"], "revision": record["revision"],
+                      "intent_sha256": record["intent_sha256"], "changes": proposals})
+    return _persist_acceptance_transition(directory, record, proposals, snapshots, digest,
+                                          mode="matching_digest_observed_now")
+
+
 def reconcile_acceptance(plan_id, expected_revision, reviewed_proposal_sha256=None):
     """Discover and optionally bind a reviewed source transition before any attempt.
 
@@ -776,19 +830,8 @@ def reconcile_acceptance(plan_id, expected_revision, reviewed_proposal_sha256=No
         if reviewed_proposal_sha256 is not None:
             if reviewed_proposal_sha256 != digest:
                 raise ValueError("acceptance_proposal_conflict")
-            if proposals:
-                record["acceptance_bindings"].update({name: change["after"] for name, change in proposals.items()})
-                record["acceptance_bindings_sha256"] = _digest(record["acceptance_bindings"])
-                record.setdefault("acceptance_source_evidence", {}).update(snapshots)
-                record["revision"] += 1
-                history = record.setdefault("acceptance_reconciliation_history", [])
-                history.append({"revision": record["revision"], "proposal_sha256": digest,
-                                "changes": proposals})
-                record["acceptance_reconciliation_history_sha256"] = _digest(history)
-                record["autorun"] = {"enabled": False, "state": "paused"}
-                _validate_source_evidence(record)
-                _save(directory, record)
-                changed = True
+            changed = _persist_acceptance_transition(directory, record, proposals, snapshots,
+                                                     digest, mode="reviewed")
         return {"contract": proposal["contract"], "plan_id": plan_id,
                 "revision": record["revision"], "proposal_sha256": digest,
                 "changes": proposals, "outcomes": outcomes, "checkpoint_changed": changed,
@@ -1588,6 +1631,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             if autonomous and not record.get("autorun", {}).get("enabled"):
                 return _view(record)
             _refresh_workflows(directory, record)
+            _enrich_matching_acceptance_evidence(directory, record)
             snapshot_revision = record["revision"]
             keys, native_requests = _observation_requests(record, submit_native, include_native_requests=True)
         dependency_plan = _dependency_observation_plan(native_requests)
@@ -1623,6 +1667,8 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                 "remote_capacity_verified": False, "remote_observations": []}}
         # Recompute all claims and budgets after the unlocked observations.
         _refresh_workflows(directory, record)
+        if snapshot_revision is None:
+            _enrich_matching_acceptance_evidence(directory, record)
         budget, capacity = _capacity(None)
         records = list(_workflow_records())
         claims = _active_claims(records)
