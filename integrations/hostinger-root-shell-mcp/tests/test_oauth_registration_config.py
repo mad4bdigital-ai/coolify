@@ -56,6 +56,22 @@ class TestOAuthClientRegistrationConfig(unittest.TestCase):
                          "${REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}")
         self.assertIn("      - oauth-state:/data", self.compose)
 
+    def test_provider_and_gateway_credentials_remain_separate(self):
+        # The pinned proxy strips the client's Registry bearer credential.
+        # Its optional IdP-token forwarding mode requires a fresh login and
+        # an independently validating upstream. Neither is enabled here.
+        for filename in ("compose.yaml", "compose.gateway.yaml", "compose.backend.yaml", "compose.provider.yaml"):
+            with self.subTest(filename=filename):
+                source = (COMPOSE_PATH.parent / filename).read_text(encoding="utf-8")
+                self.assertNotRegex(source, r"(?m)^\\s+UPSTREAM_FORWARD_IDP_TOKEN:")
+                self.assertNotRegex(source, r"(?m)^\\s+UPSTREAM_AUTHORIZATION_HEADER:")
+                gateway = re.search(r"(?ms)^  shell-oauth:\\s*\\n.*?(?=^  [a-zA-Z0-9_.-]+:|\\Z)", source)
+                if gateway:
+                    self.assertIn('TOKEN_SIGNING_SECRET: "${SHELL_TOKEN_SIGNING_SECRET:', gateway.group(0))
+                    source = source.replace(gateway.group(0), "", 1)
+                self.assertNotIn("SHELL_TOKEN_SIGNING_SECRET", source)
+                self.assertNotRegex(source, r"(?m)^\\s+TOKEN_SIGNING_SECRET:")
+
     def test_oauth_protection_unchanged(self):
         self.assertIn('PROD_MODE: "true"', self.service)
         for required in (
