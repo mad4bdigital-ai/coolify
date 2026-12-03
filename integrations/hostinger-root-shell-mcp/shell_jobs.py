@@ -1153,6 +1153,20 @@ def _historical_reservation_accounting(directory, *, read_scope=None):
 _discovery_cache_observation = None
 
 
+def _capacity_job_directories(*, exclude_job_id=None):
+    """Discover job directories without following links or stat'ing foreign names."""
+    with os.scandir(ROOT) as entries:
+        for entry in entries:
+            if entry.name == exclude_job_id:
+                continue
+            try:
+                directory = _path(entry.name)
+                if entry.is_dir(follow_symlinks=False):
+                    yield directory
+            except (ValueError, FileNotFoundError):
+                continue
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
@@ -1180,13 +1194,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     retention_reasons = {}
     publication_routes = {}
     publication_ages = []
-    for directory in ROOT.iterdir():
-        try:
-            if (directory.name == exclude_job_id or directory.is_symlink()
-                    or not directory.is_dir() or _path(directory.name) != directory):
-                continue
-        except (ValueError, FileNotFoundError):
-            continue
+    for directory in _capacity_job_directories(exclude_job_id=exclude_job_id):
         metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
         if status_valid and receipt_valid:
             if observe_pressure:
@@ -1363,13 +1371,18 @@ def _publish_result(directory, data):
 
 def _prune():
     """Retain unresolved execution evidence even when the history limit is reached."""
+    directories = list(_capacity_job_directories())
+    # Below the retention threshold no record can be pruned. Avoid all
+    # per-directory timestamps, ordering and receipt reads in that case.
+    if len(directories) <= MAX_JOBS:
+        return
     entries = []
-    for directory in ROOT.iterdir():
+    for directory in directories:
         try:
-            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
-                continue
-            entries.append((directory.stat().st_mtime, directory))
-        except (ValueError, FileNotFoundError):
+            info = directory.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                entries.append((info.st_mtime, directory))
+        except FileNotFoundError:
             continue
     entries.sort()
     excess = max(0, len(entries) - MAX_JOBS)
