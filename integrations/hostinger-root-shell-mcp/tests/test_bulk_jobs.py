@@ -1126,13 +1126,30 @@ class BulkJobTests(unittest.TestCase):
                              "timeout_seconds": 30, "key_name": "local-fixture"})
             batches.append((batch_id, jobs))
 
+        # Capture the existing admission observations, not an extra resource
+        # scan. All 32 calls are serialized by the real volume admission lock.
+        fields = ("effective_cpu_count", "host_load_1m", "available_memory_bytes",
+                  "visible_cgroup_memory_high_headroom_bytes", "visible_cgroup_pid_headroom",
+                  "process_fd_headroom")
+        context_rows = []
+        real_capacity = shell_jobs.resource_status
+
+        def observe_capacity(**kwargs):
+            result = real_capacity(**kwargs)
+            compute = result.get("compute", {})
+            context_rows.append({**{name: compute.get(name) for name in fields},
+                                 "pending_reservation_count": result.get("pending_reservation_count"),
+                                 "local_active_worker_count": result.get("local_active_worker_count")})
+            return result
+
         started = time.monotonic()
         # Only bypass the SSH command wrapper: admission, Popen, subprocess
         # output draining, receipt persistence and reads are all real.
         with patch.object(shell_jobs, "_remote_wrapper",
                           side_effect=lambda command, job_id, timeout: command), \
              patch.dict("os.environ", {"SHELL_ADMISSION_PROFILE": "1"}), \
-             patch.object(shell_jobs, "_admission_profile_totals", {}):
+             patch.object(shell_jobs, "_admission_profile_totals", {}), \
+             patch.object(shell_jobs, "resource_status", side_effect=observe_capacity):
             with ThreadPoolExecutor(max_workers=count) as pool:
                 reports = list(pool.map(lambda entry: shell_jobs.start_batch(*entry), batches))
             profile = shell_jobs.admission_profile_snapshot()
@@ -1141,6 +1158,20 @@ class BulkJobTests(unittest.TestCase):
             self.assertGreaterEqual(profile["stages"][stage]["total_ns"], 0)
         self.assertFalse(profile["execution_authorized"])
         print("bulk_admission_profile: " + json.dumps(profile, sort_keys=True))
+        self.assertEqual(len(context_rows), count * batch_size)
+        import math
+        bands = {}
+        for field in (*fields, "pending_reservation_count", "local_active_worker_count"):
+            values = [row[field] for row in context_rows
+                      if type(row[field]) in (int, float) and math.isfinite(row[field])]
+            bands[field] = {"min": min(values, default=None), "max": max(values, default=None),
+                            "observed": len(values)}
+        print("bulk_admission_context: " + json.dumps({
+            "contract": "registry.synthetic-admission-context.v1",
+            "scope": "existing_local_fixture_capacity_observations",
+            "samples": len(context_rows), "ranges": bands,
+            "extra_capacity_scans": False, "production_performance_verified": False,
+            "execution_authorized": False}, sort_keys=True, allow_nan=False))
 
         self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports),
                          count * batch_size)
