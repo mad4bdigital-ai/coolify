@@ -180,6 +180,17 @@ def main():
     result = unittest.TextTestRunner(verbosity=2, resultclass=ObservationResult).run(suite)
     after = source_context(ROOT)
     report = build_observation(before, after, result.observations, result.testsRun, result.wasSuccessful())
+    from ci_reuse_economics import evaluate, CANDIDATE
+    # The current static context is only an optimistic upper bound; it
+    # does not imply a matching historical receipt or semantic coverage.
+    contexts = before.get("suite_contexts", {})
+    potential = {name: CANDIDATE for name, ctx in contexts.items()
+                 if not ctx["review_reasons"]}
+    report["reuse_economics"] = {
+        **evaluate(report, potential),
+        "scope": "optimistic_static_context_upper_bound",
+        "historical_receipt_match_verified": False,
+    }
     report["run_identity"] = run_identity(ROOT)
     report["origin_independently_verified"] = False
     report["observation_sha256"] = digest({k: v for k, v in report.items()
