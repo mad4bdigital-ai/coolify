@@ -217,3 +217,22 @@ can fail independently of the offline tests and is deliberately not bound
 to a deployed revision; the webhook may be concurrent. It cannot establish
 actual Traefik labels, network membership or an authenticated MCP session.
 No further speculative change to Compose or OAuth behavior is made here.
+
+
+### Route acceptance after the 2026-12-03 incident
+
+Operator evidence: direct gateway and proxy namespace health requests returned
+200 while local TLS and public TLS returned 502. Restarting coolify-proxy alone
+restored public /healthz and OAuth metadata to 200, and Registry MCP returned
+a successful authenticated read. Exact internal Traefik failure was not proven.
+The new opt-in application deployment observation reuses scoped runtime metadata,
+compares paired direct and locally routed requests in the proxy namespace,
+rechecks endpoint and proxy identity, and records distinct acceptance evidence.
+Two matching direct-200/routed-5xx observations signal suspected route drift,
+not proof of a stale IP. TLS verification stays enabled. No credentials,
+arbitrary probe paths, public dashboard, network changes, automatic restart,
+or rollback of healthy containers. Existing authorized proxy restart remains
+an operator action. Container FINISHED is independent of ingress acceptance.
+The separate public CI observation verifies DNS-facing routes; neither probe
+alone proves authenticated MCP access. Control-plane installation is required
+for the new deployment observation.

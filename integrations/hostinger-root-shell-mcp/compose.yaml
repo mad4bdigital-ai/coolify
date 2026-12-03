@@ -123,6 +123,7 @@ services:
     # Only the authenticated gateway receives this explicit membership.
     labels:
       - "traefik.docker.network=coolify"
+      - "com.mad4b.ingress.health-path=/healthz"
     networks: [default, shell-private, oauth-private, coolify]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]

@@ -949,6 +949,37 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $this->start_docker_compose_services();
 
         $this->application_deployment_queue->addLogEntry('New container started.');
+        $this->observe_proxy_route_acceptance();
+    }
+
+    /**
+     * Keep route acceptance distinct from container deployment status.
+     * A failed shared proxy must not cause rollback or stop healthy containers.
+     */
+    private function observe_proxy_route_acceptance(): void
+    {
+        if ($this->pull_request_id !== 0 || $this->is_this_additional_server
+            || $this->mainServer->isSwarm() || $this->mainServer->proxyType() !== 'TRAEFIK') {
+            return;
+        }
+        try {
+            $raw = (string) $this->application->docker_compose_raw;
+            if (! str_contains($raw, \App\Services\ProxyRouteAcceptance::LABEL)) {
+                return;
+            }
+            $domains = json_decode((string) $this->application->docker_compose_domains, true, flags: JSON_THROW_ON_ERROR);
+            $contract = \App\Services\ProxyRouteAcceptance::contract(Yaml::parse($raw), $domains);
+            if ($contract === null) {
+                return;
+            }
+            $report = app(\App\Services\ProxyRouteAcceptance::class)->observe($this->application, $contract);
+            $this->application_deployment_queue->addLogEntry('Ingress acceptance: '.json_encode($report, JSON_THROW_ON_ERROR));
+            if ($report['state'] !== 'ROUTE_ACCEPTED') {
+                $this->application_deployment_queue->addLogEntry('Warning: application containers started, but ingress acceptance is not verified. Inspect proxy diagnostics; shared proxy restart requires separate operator action.', 'stderr');
+            }
+        } catch (\Throwable) {
+            $this->application_deployment_queue->addLogEntry('Warning: ingress acceptance unavailable; no proxy mutation performed.', 'stderr');
+        }
     }
 
     /**

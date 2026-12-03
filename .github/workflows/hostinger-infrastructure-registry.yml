@@ -14,6 +14,8 @@ on:
       - 'tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php'
       - 'app/Mcp/**'
       - 'app/Services/ApplicationRuntimeDiagnostics.php'
+      - 'app/Services/ProxyRouteAcceptance.php'
+      - 'tests/Unit/ProxyRouteAcceptanceTest.php'
       - 'app/Support/ComposeExternalVolumePreflight.php'
       - 'app/Jobs/ApplicationDeploymentJob.php'
       - 'tests/Unit/ComposeExternalVolumePreflightTest.php'
@@ -32,6 +34,8 @@ on:
       - 'tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php'
       - 'app/Mcp/**'
       - 'app/Services/ApplicationRuntimeDiagnostics.php'
+      - 'app/Services/ProxyRouteAcceptance.php'
+      - 'tests/Unit/ProxyRouteAcceptanceTest.php'
       - 'app/Support/ComposeExternalVolumePreflight.php'
       - 'app/Jobs/ApplicationDeploymentJob.php'
       - 'tests/Unit/ComposeExternalVolumePreflightTest.php'
@@ -184,6 +188,8 @@ jobs:
         run: composer install --no-interaction --prefer-dist --no-progress
       - name: Run native Parser integration on disposable SQLite
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Verify deployment ingress acceptance classification
+        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php
       - name: Verify external volume preflight
         run: vendor/bin/pest tests/Unit/ComposeExternalVolumePreflightTest.php
       - name: Verify native MCP Docker runtime diagnostics
