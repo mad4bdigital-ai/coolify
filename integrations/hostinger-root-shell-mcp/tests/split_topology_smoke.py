@@ -15,10 +15,17 @@ env = {**os.environ, "SHELL_SSH_HOST": "192.0.2.1",
        "REGISTRY_PRIVATE_NETWORK": "fixture-private-network"}
 
 
-def render(path, project):
+def render(path, project, *, provider=False):
+    args = ["docker", "compose", "--project-name", project, "-f", str(ROOT / path)]
+    settings = dict(env)
+    if provider:
+        args += ["-f", str(ROOT / "compose.provider.yaml")]
+        settings.update(COOLIFY_PROVIDER_MCP_URL="https://coolify.example.invalid/mcp",
+                        COOLIFY_PROVIDER_SECRET_SOURCE="/fixture/provider")
+    else:
+        settings["COOLIFY_PROVIDER_MCP_URL"] = ""
     return json.loads(subprocess.check_output(
-        ["docker", "compose", "--project-name", project, "-f", str(ROOT / path),
-         "config", "--format", "json"], env=env, text=True))
+        args + ["config", "--format", "json"], env=settings, text=True))
 
 
 def dependency_inventory(project):
@@ -55,6 +62,16 @@ def main():
     oauth = gateway["services"]["shell-oauth"]
     redis = gateway["services"]["oauth-redis"]
     assert mcp["environment"] == old["shell-mcp"]["environment"]
+    assert mcp["environment"]["COOLIFY_PROVIDER_MCP_URL"] == ""
+    for path in ("compose.yaml", "compose.backend.yaml"):
+        configured = render(path, "registry-provider-fixture", provider=True)
+        service = configured["services"]["shell-mcp"]
+        assert service["environment"]["COOLIFY_PROVIDER_MCP_URL"] == "https://coolify.example.invalid/mcp"
+        mount = next(v for v in service["volumes"] if v["target"] == "/run/secrets/coolify-provider")
+        assert mount["source"] == "/fixture/provider" and mount["read_only"] is True
+        assert mount["bind"]["create_host_path"] is False
+        assert all("COOLIFY_PROVIDER_MCP_URL" not in v.get("environment", {})
+                   for name, v in configured["services"].items() if name != "shell-mcp")
     assert mcp["volumes"] == old["shell-mcp"]["volumes"]
     assert mcp["read_only"] is True and mcp["cap_drop"] == old["shell-mcp"]["cap_drop"]
     assert mcp["healthcheck"] == old["shell-mcp"]["healthcheck"]

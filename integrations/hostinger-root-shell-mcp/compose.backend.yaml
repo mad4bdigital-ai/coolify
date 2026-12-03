@@ -11,6 +11,8 @@ services:
       SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
       INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
+      # Optional HTTPS MCP provider; credentials remain in a private file.
+      COOLIFY_PROVIDER_MCP_URL: "${COOLIFY_PROVIDER_MCP_URL:-}"
       MIGRATION_CHUNK_WORKSPACE: "/run/mad4b/migration-chunks"
       SHELL_JOB_LOG_BYTES: "${SHELL_JOB_LOG_BYTES:-2097152}"
       SHELL_JOB_RESPONSE_BYTES: "${SHELL_JOB_RESPONSE_BYTES:-262144}"

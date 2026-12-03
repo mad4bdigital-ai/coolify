@@ -25,8 +25,14 @@ def binding():
     if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
             or parts.query or parts.fragment or parts.path in ("", "/")):
         raise ValueError("invalid_provider_endpoint")
-    if not TOKEN_PATH.is_file() or TOKEN_PATH.is_symlink() or TOKEN_PATH.stat().st_mode & 0o077:
-        return None
+    if TOKEN_PATH.is_symlink():
+        raise ValueError("provider_token_permissions_invalid")
+    try:
+        info = TOKEN_PATH.stat()
+    except FileNotFoundError:
+        raise ValueError("provider_token_missing") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError("provider_token_permissions_invalid")
     token = TOKEN_PATH.read_text(encoding="utf-8").strip()
     if not token or any(c.isspace() for c in token):
         raise ValueError("invalid_provider_token")
@@ -246,10 +252,18 @@ async def with_session(action):
 
 
 async def discover():
-    base = {"provider": "coolify", "configured": configured(), "capabilities": [],
+    base = {"provider": "coolify", "configured": False, "capabilities": [],
             "mutation_supported": False, "workflow_dispatch_supported": False}
-    if not base["configured"]:
-        return {**base, "state": "UNAVAILABLE"}
+    try:
+        details = binding()
+    except (OSError, ValueError) as exc:
+        known = ("invalid_provider_endpoint", "provider_token_missing",
+                 "provider_token_permissions_invalid", "invalid_provider_token")
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc) in known else "provider_binding_unavailable"
+        return {**base, "state": "UNAVAILABLE", "reason": reason}
+    if details is None:
+        return {**base, "state": "UNAVAILABLE", "reason": "provider_endpoint_not_configured"}
+    base["configured"] = True
     try:
         capabilities = await with_session(discover_session)
         return {**base, "state": "DISCOVERED", "capabilities": capabilities,

@@ -11,6 +11,31 @@ class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "UNAVAILABLE")
         self.assertEqual(result["capabilities"], [])
 
+    async def test_binding_failure_reasons_do_not_disclose_credentials(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cp, "TOKEN_PATH", Path(tmp) / "token"):
+            for endpoint, reason in (("", "provider_endpoint_not_configured"),
+                                     ("http://example.invalid/mcp", "invalid_provider_endpoint"),
+                                     ("https://example.invalid/mcp", "provider_token_missing")):
+                with patch.dict(cp.os.environ, {"COOLIFY_PROVIDER_MCP_URL": endpoint}):
+                    result = await cp.discover()
+                    self.assertFalse(result["configured"])
+                    self.assertEqual(result["reason"], reason)
+            with patch.dict(cp.os.environ, {"COOLIFY_PROVIDER_MCP_URL": "https://example.invalid/mcp"}):
+                cp.TOKEN_PATH.write_text("fixture-only")
+                cp.TOKEN_PATH.chmod(0o644)
+                self.assertEqual((await cp.discover())["reason"], "provider_token_permissions_invalid")
+                cp.TOKEN_PATH.chmod(0o600)
+                cp.TOKEN_PATH.write_text("invalid fixture token")
+                self.assertEqual((await cp.discover())["reason"], "invalid_provider_token")
+                cp.TOKEN_PATH.write_text("fixture-only")
+                with patch.object(cp, "with_session", new=AsyncMock(return_value=[])):
+                    result = await cp.discover()
+                self.assertTrue(result["configured"])
+                self.assertEqual(result["state"], "DISCOVERED")
+                self.assertNotIn("fixture-only", str(result))
+
     async def test_rate_limit_persisted_and_shared_by_later_sessions(self):
         import tempfile
         from pathlib import Path
