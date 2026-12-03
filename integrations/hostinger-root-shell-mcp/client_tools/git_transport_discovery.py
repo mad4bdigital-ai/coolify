@@ -86,3 +86,62 @@ def observe(repo, remote, repository, *, probe_read=False):
         result.update(state="UNCONFIRMED" if probe_read else "UNAVAILABLE",
                       read_state="UNCONFIRMED" if probe_read else "NOT_PROBED")
     return result
+
+
+def observe_outgoing_deployment_intent(repo, before, candidate, *, purpose="source_only"):
+    """Mirror the native all-message skip rule over an exact local push range.
+
+    No push, rewrite, deploy, settings change or CI qualification. Before must
+    be the independently observed remote ref; the caller still owns CAS.
+    """
+    if (not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{40}", before)
+            or not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{40}", candidate)
+            or purpose not in ("source_only", "release")):
+        raise ValueError("invalid_deployment_intent")
+    base = {"contract": "registry.outgoing-deployment-intent.v1",
+            "before": before, "candidate": candidate, "purpose": purpose,
+            "state": "UNCONFIRMED", "push_performed": False,
+            "deployment_authorized": False, "configuration_mutated": False}
+    try:
+        if before == candidate:
+            return {**base, "state": "NO_CHANGE"}
+        _git(repo, "merge-base", "--is-ancestor", before, candidate)
+        identities = _git(repo, "rev-list", "--max-count=257", before + ".." + candidate).splitlines()
+        if not 1 <= len(identities) <= 256 or any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in identities):
+            return {**base, "reason": "outgoing_range_unconfirmed_or_too_large"}
+        # Read messages only, not file contents; do not expose message text.
+        raw = _git(repo, "log", "-z", "--format=%H%x00%B", "--max-count=257", before + ".." + candidate)
+        fields = raw.split("\x00")
+        if fields[-1] != "" or len(fields) != 2 * len(identities) + 1:
+            return {**base, "reason": "outgoing_message_inventory_unconfirmed"}
+        messages = dict(zip(fields[0:-1:2], fields[1:-1:2]))
+        if set(messages) != set(identities) or any(not message.strip() for message in messages.values()):
+            return {**base, "reason": "outgoing_message_inventory_unconfirmed"}
+        unmarked = sorted(sha for sha, message in messages.items()
+                          if "[skip cd]" not in message.lower() and "[skip ci]" not in message.lower())
+        ci_suppressed = sorted(sha for sha, message in messages.items()
+                               if any(marker in message.lower() for marker in
+                                      ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]")))
+        native_skip = not unmarked
+        compatible = (native_skip and not ci_suppressed if purpose == "source_only"
+                      else not native_skip and not ci_suppressed)
+        return {**base, "state": "COMPATIBLE" if compatible else "REVIEW_REQUIRED",
+                "outgoing_commits": len(identities), "native_skip_expected": native_skip,
+                "unmarked_commits": unmarked, "ci_suppression_markers": ci_suppressed,
+                "webhook_delivery_verified": False, "ci_verified": False}
+    except (OSError, ValueError, subprocess.SubprocessError, UnicodeError):
+        return {**base, "reason": "outgoing_range_unavailable"}
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Observe exact outgoing native deployment intent without pushing")
+    parser.add_argument("repository")
+    parser.add_argument("--before", required=True)
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--purpose", choices=("source_only", "release"), default="source_only")
+    args = parser.parse_args()
+    report = observe_outgoing_deployment_intent(args.repository, args.before, args.candidate,
+                                               purpose=args.purpose)
+    print(json.dumps(report, sort_keys=True))
+    raise SystemExit(0 if report["state"] in ("COMPATIBLE", "NO_CHANGE") else 2)

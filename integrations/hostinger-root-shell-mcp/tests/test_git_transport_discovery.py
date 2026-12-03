@@ -86,5 +86,48 @@ class TransportDiscovery(unittest.TestCase):
         self.assertEqual(self.observe()["fetch_transport"], "SSH")
 
 
+    def commit(self, message):
+        subprocess.run(["git", "-C", self.repo, "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "-qm", message], check=True)
+        return subprocess.check_output(["git", "-C", self.repo, "rev-parse", "HEAD"], text=True).strip()
+
+    def test_source_only_push_requires_all_messages_to_skip_cd_without_skipping_ci(self):
+        base = self.commit("base")
+        first = self.commit("source change [SKIP CD]")
+        last = self.commit("another source change [skip cd]")
+        report = module.observe_outgoing_deployment_intent(self.repo, base, last)
+        self.assertEqual(report["state"], "COMPATIBLE")
+        self.assertTrue(report["native_skip_expected"])
+        self.assertEqual(report["outgoing_commits"], 2)
+        self.assertFalse(report["push_performed"])
+        unmarked = self.commit("unexpected deployment")
+        final = self.commit("source only [skip cd]")
+        report = module.observe_outgoing_deployment_intent(self.repo, base, final)
+        self.assertEqual(report["state"], "REVIEW_REQUIRED")
+        self.assertEqual(report["unmarked_commits"], [unmarked])
+        self.assertFalse(report["native_skip_expected"])
+        skipped_ci = self.commit("do not use [skip ci]")
+        report = module.observe_outgoing_deployment_intent(self.repo, final, skipped_ci)
+        self.assertEqual(report["state"], "REVIEW_REQUIRED")
+        self.assertEqual(report["ci_suppression_markers"], [skipped_ci])
+
+    def test_release_intent_and_exact_range_validation(self):
+        base = self.commit("base")
+        marked = self.commit("source change [skip cd]")
+        self.assertEqual(module.observe_outgoing_deployment_intent(
+            self.repo, base, marked, purpose="release")["state"], "REVIEW_REQUIRED")
+        release = self.commit("release")
+        report = module.observe_outgoing_deployment_intent(self.repo, base, release, purpose="release")
+        self.assertEqual(report["state"], "COMPATIBLE")
+        self.assertFalse(report["deployment_authorized"])
+        self.assertEqual(module.observe_outgoing_deployment_intent(self.repo, release, base)["state"],
+                         "UNCONFIRMED")
+        self.assertEqual(module.observe_outgoing_deployment_intent(self.repo, release, release)["state"],
+                         "NO_CHANGE")
+        self.assertEqual(module.observe_outgoing_deployment_intent(self.repo, "f"*40, release)["state"],
+                         "UNCONFIRMED")
+
+
 if __name__ == "__main__":
     unittest.main()
