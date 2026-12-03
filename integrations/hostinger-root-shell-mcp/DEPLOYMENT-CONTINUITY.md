@@ -523,3 +523,14 @@ requests can expose adapter-owned current reader routes (including registered SQ
 acceptance predicates), without exposing parameters or invoking the reader. Hints
 cannot select a verifier; unknown operations remain unresolved. No plan performs
 I/O, retries an original command, verifies historical effect, or authorizes release.
+
+
+### Ordered historical structured batch identity
+
+For retained native and inventory batches, reconstruct bounded original-option
+variants in immutable manifest member order. Parameterless scoped readbacks may
+participate; missing parameterized readbacks, rejected or pruned members, changed
+identity, and exhausted discovery limits remain unresolved. An exact full batch
+SHA-256 match is required before projecting any member as exact. Cache only member
+identity digests for one evidence scan; the existing double observation still
+revalidates pagination. Never dispatch a candidate or expose its input values.

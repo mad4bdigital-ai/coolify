@@ -4932,7 +4932,98 @@ def _historical_direct_request_state(job_id, data, manifest):
     return _historical_single_shell_observation(job_id, data, manifest)["state"]
 
 
-def _historical_registered_operation(job_id, data, manifest):
+def _historical_batch_json(directory, name, budget):
+    """Bound retained input reads; never follow job-directory or file symlinks."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        with os.fdopen(child, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > min(2 * 1024 * 1024, budget[0]):
+                raise ValueError("historical_batch_input_limit")
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise ValueError("historical_batch_input_changed")
+            budget[0] -= len(raw)
+            return json.loads(raw)
+    finally:
+        os.close(fd)
+
+
+def _historical_structured_batch_identity(manifest):
+    """Reconstruct ordered native/readback requests only on full digest equality.
+
+    Prepared timeouts and inventory sizes can differ from caller options.
+    Bounded variants are hypotheses, never inferred original values.
+    """
+    from itertools import product
+    contract = manifest.get("request_contract")
+    kind = {"registry.native-workflow-batch.v1": "native",
+            "registry.scoped-readback-batch.v1": "readback"}.get(contract)
+    if kind is None:
+        return {"state": "BATCH_CONTRACT_UNSUPPORTED"}
+    if len(manifest["job_ids"]) > 64:
+        return {"state": "BATCH_DISCOVERY_LIMIT"}
+    budget = [4 * 1024 * 1024]
+    variants, member_digests, timeouts = [], {}, set()
+    try:
+        for job_id in manifest["job_ids"]:
+            directory = _path(job_id)
+            data = _historical_batch_json(directory, "status.json", budget)
+            payload = _historical_batch_json(directory, "input.json", budget)
+            if data.get("job_id") != job_id or data.get("batch_id") != manifest["batch_id"]:
+                return {"state": "BATCH_MEMBER_IDENTITY_CONFLICT"}
+            job_kind = data.get("job_kind")
+            if kind == "native" and job_kind == "native":
+                request = payload["native"]
+                if data.get("native_request", request) != request:
+                    return {"state": "BATCH_MEMBER_IDENTITY_CONFLICT"}
+            elif kind == "readback" and job_kind == "inventory":
+                request = payload["inventory"]
+            elif kind == "readback" and job_kind == "scoped_readback":
+                from readback_operations import acceptance_contract_context
+                request = data["readback_timing_context"]
+                if acceptance_contract_context(request["operation"])["parameters"]:
+                    return {"state": "BATCH_MEMBER_PARAMETERS_UNAVAILABLE"}
+            else:
+                return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
+            if not isinstance(request, dict) or any(not isinstance(request.get(k), str)
+                    or not request[k] for k in ("operation", "target_id", "scope_id")):
+                return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
+            timeout = payload["timeout"]
+            if type(timeout) is not int or not 1 <= timeout <= 86400:
+                return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
+            timeouts.add(timeout)
+            member_digests[job_id] = _batch_request_digest([job_kind, request])
+            items = [request, {**request, "timeout_seconds": timeout}]
+            if job_kind == "inventory":
+                if request.get("post_id") == 0:
+                    items += [{k: v for k, v in item.items() if k != "post_id"} for item in items]
+                size = data.get("expected_payload_bytes")
+                if type(size) is int and size > 0:
+                    items += [{**item, "expected_payload_bytes": size} for item in items]
+            variants.append(items)
+        defaults = [None, *sorted(timeouts)] if kind == "readback" else [None]
+        remaining_bytes = 32 * 1024 * 1024
+        attempts = 0
+        for items in product(*variants):
+            for default in defaults:
+                attempts += 1
+                if attempts > 4096:
+                    return {"state": "BATCH_DISCOVERY_LIMIT"}
+                identity = batch_request_identity(kind, list(items), default_timeout_seconds=default)
+                raw = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+                remaining_bytes -= len(raw)
+                if remaining_bytes < 0:
+                    return {"state": "BATCH_DISCOVERY_LIMIT"}
+                if hashlib.sha256(raw).hexdigest() == manifest["request_sha256"]:
+                    return {"state": "BATCH_EXACT_REQUEST_MATCHED", "member_digests": member_digests}
+        return {"state": "BATCH_REQUEST_NOT_RECONSTRUCTED"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
+
+
+def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
     """Project registered adapter context from retained structured intent.
 
     Current catalog descriptions are advisory; they are not retroactive
@@ -4976,10 +5067,20 @@ def _historical_registered_operation(job_id, data, manifest):
             return {**base, "state": "CATALOG_OPERATION_UNAVAILABLE"}
         if kind == "native" and set(request) != {"operation", *spec["parameters"]}:
             return {**base, "state": "CATALOG_SHAPE_CHANGED"}
-        # Single-member manifests can sometimes reconstruct the exact original
-        # item. Missing original options or a multi-member digest remain
-        # explicitly unconfirmed; never treat prepared arguments as original.
+        # Never substitute prepared arguments for the original identity.
         exact = False
+        batch_state = None
+        if len(manifest["job_ids"]) > 1:
+            key = (manifest.get("batch_id"), manifest["request_sha256"], tuple(manifest["job_ids"]))
+            cache = batch_cache if batch_cache is not None else {}
+            if key not in cache:
+                cache[key] = _historical_structured_batch_identity(manifest)
+            recovered = cache[key]
+            batch_state = recovered["state"]
+            exact = (batch_state == "BATCH_EXACT_REQUEST_MATCHED"
+                     and recovered["member_digests"].get(job_id) == _batch_request_digest([kind, request]))
+            if batch_state == "BATCH_EXACT_REQUEST_MATCHED" and not exact:
+                batch_state = "BATCH_MEMBER_IDENTITY_CONFLICT"
         if len(manifest["job_ids"]) == 1 and kind != "scoped_readback":
             variants = [request]
             timeout = payload.get("timeout")
@@ -4997,6 +5098,7 @@ def _historical_registered_operation(job_id, data, manifest):
                 "operation_family": "REGISTERED_NATIVE" if kind == "native" else "REGISTERED_READBACK",
                 "operation_hint": operation,
                 "hint_source": "current_adapter_catalog",
+                **({"batch_identity_reconstruction": batch_state} if batch_state else {}),
                 "scope_identity_sha256": _batch_request_digest(
                     {"target_id": request["target_id"], "scope_id": request["scope_id"]}),
                 **({"native_verification_context": historical_verification_context(
@@ -5009,7 +5111,7 @@ def _historical_registered_operation(job_id, data, manifest):
         return {**base, "state": "INPUT_UNAVAILABLE"}
 
 
-def _historical_batch_binding(job_id, data):
+def _historical_batch_binding(job_id, data, batch_cache=None):
     """Correlate a job with its immutable batch membership, never its command."""
     batch_id = data.get("batch_id")
     if batch_id is None:
@@ -5030,7 +5132,7 @@ def _historical_batch_binding(job_id, data):
                     batch_request_identity("readback", [predicate["args"]])),
                 "expected_stdout_sha256": predicate["expected_stdout_sha256"],
                 "effect_verified": False, "execution_authorized": False, "automatic_retry": False}
-        semantic = _historical_registered_operation(job_id, data, manifest)
+        semantic = _historical_registered_operation(job_id, data, manifest, batch_cache)
         if semantic["state"] == "NOT_APPLICABLE":
             semantic = _historical_single_shell_observation(job_id, data, manifest)
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
@@ -5196,6 +5298,7 @@ def _historical_verification_plan(row):
 def _historical_evidence_rows():
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
+    batch_cache = {}
     for directory in sorted(ROOT.iterdir(), key=lambda p: p.name):
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -5244,8 +5347,10 @@ def _historical_evidence_rows():
                 route = "existing_remote_receipt_readback"
             else:
                 route = "independent_effect_readback_required"
-            binding = _historical_batch_binding(directory.name, data)
-            if binding["state"] == "BATCH_MEMBER_CONFLICT":
+            binding = _historical_batch_binding(directory.name, data, batch_cache)
+            if (binding["state"] == "BATCH_MEMBER_CONFLICT"
+                    or binding.get("historical_operation_context", {}).get("batch_identity_reconstruction")
+                    == "BATCH_MEMBER_IDENTITY_CONFLICT"):
                 route = "record_integrity_review"
             rows.append({"job_id": directory.name, "execution_state": execution,
                          "receipt_state": receipt, "issues": issues,

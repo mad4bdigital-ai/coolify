@@ -3116,6 +3116,68 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
             self.assertEqual(result["catalog_context"]["family"], "wpcli")
 
+    def test_historical_structured_batch_identity_requires_full_ordered_digest(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            batch_id = "c"*32
+            ids = ["a"*32, "b"*32]
+            requests = [{"operation": "artifact_delivery", "target_id": "private-target",
+                         "scope_id": "private-scope", "filename": name,
+                         "artifact_sha256": "d"*64, "chunk_count": 1}
+                        for name in ("first.zip", "second.zip")]
+            for job_id, request in zip(ids, requests):
+                directory = Path(tmp) / job_id
+                directory.mkdir()
+                shell_jobs._write(directory / "input.json", {"native": request, "timeout": 60})
+                shell_jobs._write(directory / "status.json", {"job_id": job_id, "batch_id": batch_id,
+                    "job_kind": "native", "native_request": request})
+            manifest = {"batch_id": batch_id, "job_ids": ids,
+                        "request_contract": "registry.native-workflow-batch.v1",
+                        "request_sha256": shell_jobs._batch_request_digest(
+                            shell_jobs.batch_request_identity("native", [requests[0],
+                                {**requests[1], "timeout_seconds": 60}]))}
+            cache = {}
+            with patch("native_operations.execute", side_effect=AssertionError("dispatch")):
+                for job_id in ids:
+                    result = shell_jobs._historical_registered_operation(job_id, {"job_kind": "native"},
+                                                                         manifest, cache)
+                    self.assertEqual(result["state"], "EXACT_REQUEST_MATCHED")
+                    self.assertEqual(result["batch_identity_reconstruction"], "BATCH_EXACT_REQUEST_MATCHED")
+                    self.assertFalse(result["effect_verified"])
+                    self.assertNotIn("private-target", json.dumps(result))
+            self.assertEqual(len(cache), 1)
+            self.assertEqual(shell_jobs._historical_structured_batch_identity(
+                {**manifest, "job_ids": list(reversed(ids))})["state"], "BATCH_REQUEST_NOT_RECONSTRUCTED")
+            (Path(tmp) / ids[1] / "input.json").unlink()
+            self.assertEqual(shell_jobs._historical_structured_batch_identity(manifest)["state"],
+                             "BATCH_MEMBER_INPUT_UNAVAILABLE")
+
+    def test_historical_inventory_batch_recovers_only_matching_original_options(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            batch_id = "c"*32
+            ids = ["a"*32, "b"*32]
+            requests = [{"operation": "query_inventory", "target_id": "private-target",
+                         "scope_id": "private-scope", "post_id": cursor} for cursor in (0, 12)]
+            for job_id, request in zip(ids, requests):
+                directory = Path(tmp) / job_id
+                directory.mkdir()
+                shell_jobs._write(directory / "input.json", {"inventory": request, "timeout": 60})
+                shell_jobs._write(directory / "status.json", {"job_id": job_id, "batch_id": batch_id,
+                    "job_kind": "inventory", "expected_payload_bytes": 800})
+            original = [{k: v for k, v in requests[0].items() if k != "post_id"},
+                        {**requests[1], "expected_payload_bytes": 800}]
+            manifest = {"batch_id": batch_id, "job_ids": ids,
+                        "request_contract": "registry.scoped-readback-batch.v1",
+                        "request_sha256": shell_jobs._batch_request_digest(
+                            shell_jobs.batch_request_identity("readback", original, default_timeout_seconds=60))}
+            self.assertEqual(shell_jobs._historical_structured_batch_identity(manifest)["state"],
+                             "BATCH_EXACT_REQUEST_MATCHED")
+            self.assertEqual(shell_jobs._historical_structured_batch_identity(
+                {**manifest, "request_sha256": "f"*64})["state"], "BATCH_REQUEST_NOT_RECONSTRUCTED")
+            shell_jobs._write(Path(tmp) / ids[1] / "status.json", {"job_id": ids[1],
+                "batch_id": "e"*32, "job_kind": "inventory"})
+            self.assertEqual(shell_jobs._historical_structured_batch_identity(manifest)["state"],
+                             "BATCH_MEMBER_IDENTITY_CONFLICT")
+
     def test_historical_verification_plan_is_advisory_and_integrity_first(self):
         from native_operations import historical_verification_context
         request = {"operation": "artifact_delivery", "target_id": "private-target",
