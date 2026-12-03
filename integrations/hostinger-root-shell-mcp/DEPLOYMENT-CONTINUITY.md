@@ -116,3 +116,19 @@ and verify that unauthenticated MCP remains protected, then confirm
 authenticated MCP discovery and retained job/OAuth state. CI, container
 startup and a successful deployment status do not establish route recovery.
 No automatic redeployment is requested by this change.
+
+### Qualified ingress release — 2026-12-03
+
+Source `138deb3950a824c248c2727cf5c1ee0650df7dce` passed the complete
+Registry CI run 47182105862, including native and exact Coolify 4.7.10
+parser acceptance on SQLite and PostgreSQL (27 tests, 243 assertions).
+
+The previous three pushes intentionally contained deployment-skip markers;
+Coolify's GitHub webhook controller honors these markers on push when
+every commit message matches. The last observed live deployment was
+`75193983f2c138f3b968026a3685ebf87f672008`. This release record is a
+normal push without a skip marker, so the enabled webhook can admit the
+already-qualified ingress changes. Future release-bearing pushes should
+omit deployment-skip markers after qualification; test-only work may
+still explicitly defer deployment. A successful CI run or webhook
+admission does not by itself establish live OAuth or MCP continuity.
