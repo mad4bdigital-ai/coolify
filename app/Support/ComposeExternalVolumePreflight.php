@@ -188,4 +188,56 @@ final class ComposeExternalVolumePreflight
 
         return null;
     }
+
+    /**
+     * Resolve the actual prior Redis data mount, including anonymous volumes.
+     * A matching name or an orphan volume is not sufficient. Only one
+     * existing, same-project Redis container and its writable local data
+     * mount qualify; consumer exclusivity is checked separately on the host.
+     */
+    public static function mountedRegistryState(array $rows, string $project): ?string
+    {
+        if (count($rows) !== 1 || ! is_array($rows[0])) {
+            return null;
+        }
+        $row = $rows[0];
+        if (($row['project'] ?? null) !== $project
+            || ($row['service'] ?? null) !== 'oauth-redis'
+            || ($row['owner'] ?? null) !== $project
+            || ! in_array($row['state'] ?? null, ['running', 'exited'], true)
+            || ! is_array($row['mounts'] ?? null)) {
+            return null;
+        }
+        $data = array_values(array_filter($row['mounts'], fn ($mount) => is_array($mount) && ($mount['destination'] ?? null) === '/data'));
+        if (count($data) !== 1) {
+            return null;
+        }
+        $mount = $data[0];
+        $name = $mount['name'] ?? null;
+        if (($mount['type'] ?? null) !== 'volume'
+            || ($mount['driver'] ?? null) !== 'local'
+            || ($mount['rw'] ?? null) !== true
+            || ! is_string($name)
+            || ! preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9_.-]+\z/D', $name)
+            || $name === 'mad4b-registry-oauth-state-configuration-required') {
+            return null;
+        }
+
+        return $name;
+    }
+
+    /** Replace only the unresolved declaration, not an operator choice. */
+    public static function bindMountedRegistryState(array $compose, string $name): array
+    {
+        $expected = ' . '{REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}';
+        if (($compose['volumes']['oauth-state']['external'] ?? false) !== true
+            || ($compose['volumes']['oauth-state']['name'] ?? null) !== $expected
+            || ! preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9_.-]+\z/D', $name)
+            || $name === 'mad4b-registry-oauth-state-configuration-required') {
+            throw new \InvalidArgumentException('Protected state declaration is not eligible for automatic binding.');
+        }
+        $compose['volumes']['oauth-state']['name'] = $name;
+
+        return $compose;
+    }
 }

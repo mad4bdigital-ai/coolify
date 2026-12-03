@@ -981,7 +981,35 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         try {
             $resolved = instant_remote_process([executeInDocker($this->deployment_uuid, $command)], $this->server);
             if (is_string($resolved) && \App\Support\ComposeExternalVolumePreflight::needsRegistryStateDiscovery($resolved)) {
-                $this->report_registry_state_volume_candidate();
+                $candidate = $this->discover_mounted_registry_state();
+                // Only the ordinary single-server start path consumes this
+                // exact generated file. Custom/raw/preview paths remain explicit.
+                if ($candidate !== null
+                    && ! $this->use_build_server
+                    && ! $this->preserveRepository
+                    && ! $this->is_this_additional_server
+                    && $this->pull_request_id === 0
+                    && ! $this->application->settings->is_raw_compose_deployment_enabled
+                    && ! $this->docker_compose_custom_start_command
+                    && ! $this->docker_compose_custom_build_command) {
+                    $this->validate_protected_state_consumers($candidate);
+                    $compose = \App\Support\ComposeExternalVolumePreflight::bindMountedRegistryState(Yaml::parse($this->generated_docker_compose), $candidate);
+                    $yaml = Yaml::dump($compose, 10);
+                    $this->execute_remote_command([
+                        "docker exec -i {$this->deployment_uuid} tee {$this->workdir}{$this->docker_compose_location} > /dev/null",
+                        'input' => $yaml,
+                        'hidden' => true,
+                        'skip_command_log' => true,
+                    ]);
+                    $resolved = instant_remote_process([executeInDocker($this->deployment_uuid, $command)], $this->server);
+                    if (! is_string($resolved) || \App\Support\ComposeExternalVolumePreflight::protectedRegistryStateName($resolved) !== $candidate) {
+                        throw new \RuntimeException('Protected state binding could not be verified.');
+                    }
+                    $this->generated_docker_compose = $yaml;
+                    $this->application_deployment_queue->addLogEntry('Reusing the existing application Redis data mount for this deployment.');
+                } else {
+                    $this->report_registry_state_volume_candidate();
+                }
             }
             $names = \App\Support\ComposeExternalVolumePreflight::names($resolved);
             $sharing = \App\Support\ComposeExternalVolumePreflight::sharedResources($resolved);
@@ -1023,6 +1051,48 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
      * Read-only recovery hint for this application's protected OAuth state.
      * Never create, mount, migrate or select state from another project.
      */
+    /**
+     * Discover the mount from an existing owned container rather than relying
+     * on volume labels, which are absent for anonymous Docker volumes.
+     */
+    private function discover_mounted_registry_state(): ?string
+    {
+        try {
+            $project = $this->application->uuid;
+            $listCommand = 'docker ps -a --no-trunc --filter '.escapeshellarg('label=com.docker.compose.project='.$project)
+                .' --filter '.escapeshellarg('label=com.docker.compose.service=oauth-redis')." --format '{{.ID}}'";
+            $id = instant_remote_process([$listCommand], $this->mainServer, timeout: 15);
+            if (! is_string($id) || ! preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                return null;
+            }
+            $format = '{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"owner":{{json (index .Config.Labels "coolify.applicationUuid")}},"state":{{json .State.Status}},"mounts":[{{range .Mounts}}{"name":{{json .Name}},"destination":{{json .Destination}},"type":{{json .Type}},"driver":{{json .Driver}},"rw":{{json .RW}}},{{end}}null]}';
+            $raw = instant_remote_process(['docker inspect --type container --format '.escapeshellarg($format).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+            if (! is_string($raw) || strlen($raw) > 32768) {
+                return null;
+            }
+            $row = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+            $candidate = \App\Support\ComposeExternalVolumePreflight::mountedRegistryState([$row], $project);
+            if ($candidate === null || instant_remote_process([$listCommand], $this->mainServer, timeout: 15) !== $id) {
+                return null;
+            }
+            // A label identifying another project is a conflicting ownership
+            // assertion. Missing labels are acceptable only with this live
+            // same-application mount evidence.
+            $volumeFormat = '{"name":{{json .Name}},"project":{{json (index .Labels "com.docker.compose.project")}},"logical":{{json (index .Labels "com.docker.compose.volume")}}}';
+            $rawVolume = instant_remote_process(['docker volume inspect --format '.escapeshellarg($volumeFormat).' '.escapeshellarg($candidate)], $this->mainServer, timeout: 15);
+            $volume = json_decode((string) $rawVolume, true, flags: JSON_THROW_ON_ERROR);
+            if (($volume['name'] ?? null) !== $candidate
+                || ! in_array($volume['project'] ?? null, [null, '', $project], true)
+                || ! in_array($volume['logical'] ?? null, [null, '', 'oauth-state'], true)) {
+                return null;
+            }
+
+            return $candidate;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
     private function report_registry_state_volume_candidate(): void
     {
         $project = $this->application->uuid;

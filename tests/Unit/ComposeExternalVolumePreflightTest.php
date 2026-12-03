@@ -105,3 +105,30 @@ test('protected state identity requires the normalized Redis data mount', functi
     $config['services']['oauth-redis']['volumes'][0]['target'] = '/tmp';
     expect(ComposeExternalVolumePreflight::protectedRegistryStateName(json_encode($config)))->toBeNull();
 });
+
+
+test('existing anonymous state is selected by the verified same application mount rather than its name', function () {
+    $name = str_repeat('a', 64);
+    $row = ['project' => 'project-a', 'owner' => 'project-a', 'service' => 'oauth-redis', 'state' => 'running',
+        'mounts' => [['name' => $name, 'destination' => '/data', 'type' => 'volume', 'driver' => 'local', 'rw' => true], null]];
+    expect(ComposeExternalVolumePreflight::mountedRegistryState([$row], 'project-a'))->toBe($name)
+        ->and(ComposeExternalVolumePreflight::mountedRegistryState([], 'project-a'))->toBeNull()
+        ->and(ComposeExternalVolumePreflight::mountedRegistryState([$row, $row], 'project-a'))->toBeNull()
+        ->and(ComposeExternalVolumePreflight::mountedRegistryState([$row], 'project-b'))->toBeNull()
+        ->and(ComposeExternalVolumePreflight::mountedRegistryState([array_replace($row, ['owner' => 'project-b'])], 'project-a'))->toBeNull();
+    $row['mounts'][0]['destination'] = '/tmp';
+    expect(ComposeExternalVolumePreflight::mountedRegistryState([$row], 'project-a'))->toBeNull();
+});
+
+test('generated binding only replaces the unresolved protected state declaration', function () {
+    $name = str_repeat('b', 64);
+    $config = ['services' => ['oauth-redis' => ['image' => 'redis:7-alpine']], 'volumes' => [
+        'oauth-state' => ['external' => true, 'name' => '$' . '{REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}'],
+        'other' => ['external' => true, 'name' => 'other-state'],
+    ]];
+    $bound = ComposeExternalVolumePreflight::bindMountedRegistryState($config, $name);
+    expect($bound['volumes']['oauth-state']['name'])->toBe($name)
+        ->and($bound['volumes']['other'])->toBe($config['volumes']['other'])
+        ->and($bound['services'])->toBe($config['services']);
+    expect(fn () => ComposeExternalVolumePreflight::bindMountedRegistryState($bound, 'other-state'))->toThrow(InvalidArgumentException::class);
+});
