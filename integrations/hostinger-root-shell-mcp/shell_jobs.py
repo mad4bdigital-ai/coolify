@@ -1,6 +1,7 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import asyncio
 import logging
+import copy
 import math
 import json
 import codecs
@@ -521,12 +522,56 @@ def _observe_failed_worker_reservation(directory, metadata, receipt):
         return base
 
 
-def _local_settlement_inputs(directory):
+class EvidenceReadScope:
+    """Reuse unchanged JSON records within one advisory job projection only."""
+
+    MAX_RECORD_BYTES = 256 * 1024
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.entries = {}
+        self.reads = 0
+        self.hits = 0
+
+    def signature(self, path):
+        try:
+            parent = self.directory.lstat()
+            value = path.lstat()
+            if not stat.S_ISDIR(parent.st_mode) or not stat.S_ISREG(value.st_mode):
+                return None
+            if value.st_size > self.MAX_RECORD_BYTES:
+                return None
+            return (parent.st_dev, parent.st_ino, value.st_dev, value.st_ino,
+                    value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        except OSError:
+            return None
+
+    def read(self, path):
+        if path.parent != self.directory or path.name not in ("status.json", "result.json"):
+            raise ValueError("invalid_evidence_read_scope")
+        before = self.signature(path)
+        entry = self.entries.get(path.name)
+        if before is not None and entry is not None and entry[0] == before:
+            self.hits += 1
+            return copy.deepcopy(entry[1])
+        self.entries.pop(path.name, None)
+        self.reads += 1
+        value = json.loads(path.read_text())
+        if before is not None and self.signature(path) == before:
+            self.entries[path.name] = (before, copy.deepcopy(value))
+        return value
+
+
+def _read_evidence_json(path, read_scope=None):
+    return read_scope.read(path) if read_scope is not None else json.loads(path.read_text())
+
+
+def _local_settlement_inputs(directory, *, read_scope=None):
     for name in ("status.json", "result.json"):
         path = directory / name
         if path.is_symlink() or not path.is_file():
             raise ValueError("local_settlement_input_unavailable")
-    return tuple(json.loads((directory / name).read_text()) for name in ("status.json", "result.json"))
+    return tuple(_read_evidence_json(directory / name, read_scope) for name in ("status.json", "result.json"))
 
 
 class SettlementDiscoveryCache:
@@ -782,7 +827,7 @@ def _retained_reservation_reason(directory, metadata, receipt, status_valid, rec
     return "LOCAL_SETTLEMENT_UNVERIFIED"
 
 
-def _reservation_record(directory):
+def _reservation_record(directory, *, read_scope=None):
     """Read the same local accounting inputs for aggregate and historical views."""
     # Read status once; corrupt or mismatched identity evidence must not
     # be treated as a settled reservation.
@@ -792,7 +837,7 @@ def _reservation_record(directory):
     try:
         if (directory / "status.json").is_symlink():
             raise ValueError("invalid_status")
-        metadata = json.loads((directory / "status.json").read_text())
+        metadata = _read_evidence_json(directory / "status.json", read_scope)
         if not isinstance(metadata, dict):
             raise ValueError("invalid_status")
         recorded = metadata.get("storage_reservation_bytes")
@@ -809,7 +854,7 @@ def _reservation_record(directory):
     try:
         if (directory / "result.json").is_symlink():
             raise ValueError("invalid_receipt")
-        receipt = json.loads((directory / "result.json").read_text())
+        receipt = _read_evidence_json(directory / "result.json", read_scope)
         receipt_valid = (isinstance(receipt, dict)
                          and receipt.get("job_id", directory.name) == directory.name
                          and receipt.get("state") in JOB_STATES
@@ -842,8 +887,8 @@ def _reservation_disposition(directory, metadata, receipt, status_valid, receipt
         directory, metadata, receipt, status_valid, receipt_valid, settlement)}
 
 
-def _historical_reservation_accounting(directory):
-    metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
+def _historical_reservation_accounting(directory, *, read_scope=None):
+    metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory, read_scope=read_scope)
     disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid)
     retained = disposition["state"] == "RETAINED"
     return {"contract": "registry.local-reservation-accounting.v1",
@@ -1629,7 +1674,8 @@ def _receipt_recovery_candidates(now):
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
-            metadata = json.loads((directory / "status.json").read_text())
+            read_scope = EvidenceReadScope(directory)
+            metadata = _read_evidence_json(directory / "status.json", read_scope)
             if (not isinstance(metadata, dict) or metadata.get("job_id") != directory.name
                     or not (metadata.get("containment_backend") == "systemd" or _legacy_receipt_enabled(metadata))
                     or not metadata.get("remote_intent_sha256")):
@@ -1637,7 +1683,7 @@ def _receipt_recovery_candidates(now):
             receipt = directory / "remote-receipt.json"
             if receipt.exists() or receipt.is_symlink():
                 continue
-            data = status(directory.name, include_logs=False)
+            data = status(directory.name, include_logs=False, _read_scope=read_scope)
             evidence = data["execution_evidence"]
             if (data.get("state") in ("queued", "running")
                     or data.get("failure_stage") == "worker_spawn"
@@ -2597,10 +2643,10 @@ JOB_STATES = ("queued", "running", "completed", "failed", "timed_out",
               "cancelled", "interrupted", "recovery_required")
 
 
-def _merge_job_receipt(directory, data):
+def _merge_job_receipt(directory, data, *, read_scope=None):
     """Share receipt interpretation between individual and aggregate diagnostics."""
     try:
-        receipt = json.loads((directory / "result.json").read_text())
+        receipt = _read_evidence_json(directory / "result.json", read_scope)
         if not isinstance(receipt, dict):
             raise ValueError("invalid_receipt")
         # A receipt must not conceal an identity conflict in the original
@@ -3047,8 +3093,9 @@ def _historical_evidence_rows():
                 continue
         except (OSError, ValueError):
             continue
+        read_scope = EvidenceReadScope(directory)
         try:
-            data = status(directory.name, include_logs=False)
+            data = status(directory.name, include_logs=False, _read_scope=read_scope)
             evidence = data["execution_evidence"]
             issues = data["diagnostics"]["issues"]
         except FileNotFoundError:
@@ -3100,7 +3147,7 @@ def _historical_evidence_rows():
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                      "worker_failure_observation": _project_worker_failure(data),
                      "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
-                     "local_reservation_accounting": _historical_reservation_accounting(directory),
+                     "local_reservation_accounting": _historical_reservation_accounting(directory, read_scope=read_scope),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
                      "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
                      "tracked_process_observation": tracking,
@@ -3366,12 +3413,12 @@ def _reconcile_remote_execution(directory, data, evidence, issues):
     return merged
 
 
-def status(job_id, *, include_logs=True):
+def status(job_id, *, include_logs=True, _read_scope=None):
     directory = _path(job_id)
-    data = json.loads((directory / "status.json").read_text())
+    data = _read_evidence_json(directory / "status.json", _read_scope)
     if not isinstance(data, dict):
         raise ValueError("invalid_status")
-    receipt_present, record_issues = _merge_job_receipt(directory, data)
+    receipt_present, record_issues = _merge_job_receipt(directory, data, read_scope=_read_scope)
     if not receipt_present:
         pidfile = directory / "worker.pid"
         if pidfile.exists():
@@ -3444,7 +3491,7 @@ def status(job_id, *, include_logs=True):
         data["local_worker_observation"] = _observe_local_worker(directory, data)
     if data.get("failure_stage") == "worker_runtime":
         try:
-            metadata, receipt = _local_settlement_inputs(directory)
+            metadata, receipt = _local_settlement_inputs(directory, read_scope=_read_scope)
             data["local_reservation_observation"] = _observe_failed_worker_reservation(directory, metadata, receipt)
         except (OSError, ValueError, TypeError):
             data["local_reservation_observation"] = {"state": "RETAINED"}
