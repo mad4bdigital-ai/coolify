@@ -3116,6 +3116,60 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
             self.assertEqual(result["catalog_context"]["family"], "wpcli")
 
+    def test_historical_verification_plan_is_advisory_and_integrity_first(self):
+        from native_operations import historical_verification_context
+        request = {"operation": "artifact_delivery", "target_id": "private-target",
+                   "scope_id": "private-scope", "filename": "private.zip",
+                   "artifact_sha256": "b"*64, "chunk_count": 1}
+        with patch("native_operations.execute", side_effect=AssertionError("dispatch")):
+            native = historical_verification_context(request, exact=True)
+            self.assertEqual(native["routes"], [{"operation": "file_sha256", "family": "simple"}])
+            self.assertEqual(historical_verification_context(request, exact=False)["routes"], [])
+        row = {"historical_batch_binding": {"historical_operation_context": {
+                   "state": "EXACT_REQUEST_MATCHED", "operation_family": "REGISTERED_NATIVE",
+                   "native_verification_context": native}},
+               "historical_effect_context": {"state": "NO_BOUND_EXPECTATION"},
+               "acceptance_reconstruction": {"state": "EXACT_REQUEST_WITHOUT_PREDICATE"},
+               "next_evidence_route": "independent_effect_readback_required"}
+        plan = shell_jobs._historical_verification_plan(row)
+        self.assertEqual(plan["state"], "CURRENT_VERIFICATION_ROUTES_AVAILABLE")
+        self.assertFalse(plan["historical_predicate_bound"])
+        self.assertFalse(plan["execution_authorized"])
+        self.assertFalse(plan["historical_effect_verified"])
+        self.assertNotIn("private.zip", json.dumps(plan))
+        row["next_evidence_route"] = "existing_remote_receipt_readback"
+        self.assertEqual(shell_jobs._historical_verification_plan(row)["state"],
+                         "RETAINED_RECEIPT_RECOVERY_FIRST")
+        row["next_evidence_route"] = "record_integrity_review"
+        self.assertEqual(shell_jobs._historical_verification_plan(row)["state"],
+                         "INTEGRITY_REVIEW_REQUIRED")
+        row["next_evidence_route"] = "bound_readback_expectation_review"
+        row["historical_effect_context"] = {"state": "BOUND_READBACK_EXPECTATION",
+            "verification_operation": "core_version", "verification_request_sha256": "a"*64,
+            "expectation_source": "immutable_workflow_intent"}
+        plan = shell_jobs._historical_verification_plan(row)
+        self.assertEqual(plan["state"], "BOUND_PREDICATE_REVIEW")
+        self.assertTrue(plan["historical_predicate_bound"])
+        self.assertFalse(plan["historical_effect_verified"])
+
+    def test_historical_native_predicate_routes_follow_registered_acceptance(self):
+        from native_operations import historical_verification_context
+        request = {"operation": "sql_execute", "target_id": "private-target",
+                   "scope_id": "private-scope", "filename": "private.sql",
+                   "expected_sha256": "a"*64, "acceptance": [
+                       {"table": "private_table", "key": {"id": "private-key"}, "row_digest": "b"*64},
+                       {"kind": "registered_readback", "operation": "file_sha256",
+                        "parameters": {"filename": "private.zip"}, "expected_sha256": "c"*64}]}
+        with patch("application_operations._readback", side_effect=AssertionError("readback")):
+            result = historical_verification_context(request, exact=True)
+        self.assertEqual(result["routes"], [{"operation": "inspect", "family": "row_digest"},
+                                             {"operation": "file_sha256", "family": "simple"}])
+        self.assertFalse(result["historical_predicate_bound"])
+        self.assertNotIn("private", json.dumps(result))
+        request["acceptance"][1]["operation"] = "unregistered"
+        self.assertEqual(historical_verification_context(request, exact=True)["state"],
+                         "VERIFICATION_CONTEXT_UNAVAILABLE")
+
     def test_historical_operation_semantics_require_exact_immutable_identity(self):
         import shlex
         from remote_resources import _CONTAINMENT_COMMAND

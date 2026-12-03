@@ -512,3 +512,14 @@ Coolify CLI application inventory. Arbitrary root shell stays opaque. No
 provider readiness, network I/O, command execution, original acceptance
 inference or release is performed. Current acceptance descriptions are not
 retroactive predicates; target and scope are projected as a digest only.
+
+
+### Dynamic historical verification planning
+
+The existing historical projection includes an advisory verification plan. Integrity
+conflicts and retained remote receipt recovery take precedence. Immutable bound
+readback predicates are kept separate from current catalog readers. Exact native
+requests can expose adapter-owned current reader routes (including registered SQL
+acceptance predicates), without exposing parameters or invoking the reader. Hints
+cannot select a verifier; unknown operations remain unresolved. No plan performs
+I/O, retries an original command, verifies historical effect, or authorizes release.

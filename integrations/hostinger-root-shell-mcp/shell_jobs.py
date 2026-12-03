@@ -4951,7 +4951,7 @@ def _historical_registered_operation(job_id, data, manifest):
             return {**base, "state": "INPUT_UNAVAILABLE"}
         payload = json.loads(path.read_text())
         if kind == "native":
-            from native_operations import catalog
+            from native_operations import catalog, historical_verification_context
             request = payload["native"]
             operation = request["operation"]
             spec = catalog().get(operation)
@@ -4999,6 +4999,8 @@ def _historical_registered_operation(job_id, data, manifest):
                 "hint_source": "current_adapter_catalog",
                 "scope_identity_sha256": _batch_request_digest(
                     {"target_id": request["target_id"], "scope_id": request["scope_id"]}),
+                **({"native_verification_context": historical_verification_context(
+                    request, exact=exact)} if kind == "native" else {}),
                 "catalog_context": ({"provider": spec["provider"], "acceptance": spec["acceptance"],
                     "acceptance_intent_model": spec["acceptance_intent_model"]}
                     if kind == "native" else {"family": spec["family"],
@@ -5141,6 +5143,56 @@ def _reconcile_historical_acceptance_sources(workflow, batch):
     return workflow or batch or {"state": "NO_BOUND_EXPECTATION"}, {"state": "NO_BOUND_PREDICATE"}
 
 
+def _historical_verification_plan(row):
+    """Advisory routing from existing identities and registered readers.
+
+    A current reader does not establish the historical predicate or prove the
+    effect. Never dispatch, replay, authorize, or release a historical claim.
+    """
+    base = {"contract": "registry.historical-verification-plan.v1",
+            "routes": [], "historical_effect_verified": False,
+            "execution_authorized": False, "automatic_retry": False}
+    binding = row["historical_batch_binding"]
+    semantic = binding.get("historical_operation_context", {})
+    context = row["historical_effect_context"]
+    reconstruction = row["acceptance_reconstruction"]["state"]
+    if (row["next_evidence_route"] == "record_integrity_review"
+            or reconstruction == "EVIDENCE_INTEGRITY_REVIEW"):
+        return {**base, "state": "INTEGRITY_REVIEW_REQUIRED"}
+    if row["next_evidence_route"] == "existing_remote_receipt_readback":
+        return {**base, "state": "RETAINED_RECEIPT_RECOVERY_FIRST"}
+    if context["state"] == "BOUND_READBACK_EXPECTATION":
+        from readback_operations import acceptance_contract_context
+        try:
+            spec = acceptance_contract_context(context["verification_operation"])
+        except (ValueError, KeyError, TypeError):
+            return {**base, "state": "BOUND_VERIFIER_UNAVAILABLE"}
+        return {**base, "state": "BOUND_PREDICATE_REVIEW",
+                "routes": [{"operation": spec["operation"], "family": spec["family"]}],
+                "verification_request_sha256": context["verification_request_sha256"],
+                "expectation_source": context["expectation_source"],
+                "historical_predicate_bound": True}
+    if semantic.get("state") != "EXACT_REQUEST_MATCHED":
+        return {**base, "state": "EXACT_OPERATION_IDENTITY_REQUIRED"}
+    family = semantic.get("operation_family")
+    operation = semantic.get("operation_hint")
+    if family == "REGISTERED_NATIVE":
+        native = semantic.get("native_verification_context", {})
+        return {**base, "state": native.get("state", "INDEPENDENT_ROUTE_UNREGISTERED"),
+                "routes": native.get("routes", []),
+                "receipt_validator_registered": native.get("receipt_validator_registered", False),
+                "historical_predicate_bound": False}
+    if family == "REGISTERED_READBACK":
+        return {**base, "state": "CURRENT_OBSERVATION_REVIEW",
+                "routes": [{"operation": operation, "family": semantic["catalog_context"]["family"]}],
+                "historical_predicate_bound": False}
+    if family == "REGISTERED_ROOT_OBSERVATION":
+        return {**base, "state": "CURRENT_OBSERVATION_REVIEW",
+                "routes": [{"operation": operation, "family": "root_observation"}],
+                "historical_predicate_bound": False}
+    return {**base, "state": "INDEPENDENT_ROUTE_UNREGISTERED"}
+
+
 def _historical_evidence_rows():
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -5258,6 +5310,7 @@ def _historical_evidence_rows():
                           candidate.get("state") == "UNIQUE_MEMBERSHIP_CANDIDATE")
                       else "EXTERNAL_ACCEPTANCE_EVIDENCE_REQUIRED"),
             "historical_effect_verified": False, "automatic_retry": False}
+        row["historical_verification_plan"] = _historical_verification_plan(row)
     return rows
 
 

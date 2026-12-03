@@ -236,6 +236,20 @@ def _template_effect(request):
             "produces": [["template_meta_sha256", request["target_id"], request["scope_id"], request["post_id"]]]}
 
 
+def historical_verification_routes(request):
+    """Describe current independent predicate readers without invoking them."""
+    predicates = _predicates(request)
+    _validate_acceptance(predicates)
+    routes = []
+    for predicate in predicates:
+        if predicate.get("kind") == "registered_readback":
+            spec = _registered_predicate(predicate)
+            routes.append({"operation": predicate["operation"], "family": spec["family"]})
+        else:
+            routes.append({"operation": "inspect", "family": "row_digest"})
+    return routes
+
+
 def adapters():
     """Return trusted adapter definitions; no caller-supplied registration."""
     definitions = {
@@ -264,4 +278,5 @@ def adapters():
         adapter["execute"] = partial(execute, dispatch=adapter["execute"])
         adapter["verify"] = verified_receipt
         adapter["acceptance_intent"] = _predicates
+        adapter["historical_verification_routes"] = historical_verification_routes
     return definitions

@@ -276,6 +276,35 @@ def catalog():
             for name, adapter in _ADAPTERS.items()}
 
 
+def historical_verification_context(request, *, exact):
+    """Project current adapter verification capabilities, never execute them."""
+    from readback_operations import acceptance_contract_context
+    adapter = _ADAPTERS[request["operation"]]
+    base = {"receipt_validator_registered": callable(adapter.get("verify")),
+            "current_acceptance_model_registered": callable(adapter.get("acceptance_intent")),
+            "routes": [], "historical_predicate_bound": False}
+    if not exact:
+        return {**base, "state": "EXACT_IDENTITY_REQUIRED"}
+    try:
+        model = adapter.get("historical_verification_routes")
+        if model is not None:
+            routes = model(request)
+        elif identity := adapter.get("readback_identity"):
+            op, parameter = identity
+            context = acceptance_contract_context(op)
+            if parameter not in request or parameter not in context["parameters"]:
+                raise ValueError("readback_identity_unavailable")
+            routes = [{"operation": op, "family": context["family"]}]
+        elif adapter["spec"].get("effect") == "provider_readback":
+            routes = [{"operation": request["operation"], "family": "provider_readback"}]
+        else:
+            routes = []
+        return {**base, "state": "CURRENT_VERIFICATION_ROUTES_AVAILABLE" if routes
+                else "INDEPENDENT_ROUTE_UNREGISTERED", "routes": routes}
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
+        return {**base, "state": "VERIFICATION_CONTEXT_UNAVAILABLE"}
+
+
 def validate(request):
     if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
         raise ValueError("native_operation_not_registered")
