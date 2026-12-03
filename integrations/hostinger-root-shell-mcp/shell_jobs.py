@@ -645,7 +645,86 @@ def _retained_reservation_reason(directory, metadata, receipt, status_valid, rec
         return "LOCAL_FAILURE_SETTLEMENT_UNAVAILABLE"
     if receipt.get("local_worker_exit_verified") is False:
         return "LOCAL_WORKER_EXIT_UNVERIFIED"
+    if receipt.get("state") == "interrupted":
+        return "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT"
+    if receipt.get("state") == "recovery_required":
+        return "RECOVERY_REQUIRED_WITHOUT_LOCAL_SETTLEMENT"
     return "LOCAL_SETTLEMENT_UNVERIFIED"
+
+
+def _reservation_record(directory):
+    """Read the same local accounting inputs for aggregate and historical views."""
+    # Read status once; corrupt or mismatched identity evidence must not
+    # be treated as a settled reservation.
+    budget = 4 * MAX_LOG_BYTES
+    memory_budget = 0
+    metadata = {}
+    try:
+        if (directory / "status.json").is_symlink():
+            raise ValueError("invalid_status")
+        metadata = json.loads((directory / "status.json").read_text())
+        if not isinstance(metadata, dict):
+            raise ValueError("invalid_status")
+        recorded = metadata.get("storage_reservation_bytes")
+        if type(recorded) is int and recorded > 0:
+            budget = max(budget, recorded)
+        recorded_memory = metadata.get("memory_reservation_bytes")
+        if type(recorded_memory) is int and recorded_memory > 0:
+            memory_budget = recorded_memory
+        status_valid = metadata.get("job_id", directory.name) == directory.name
+    except (OSError, ValueError):
+        status_valid = False
+    receipt_valid = True
+    receipt = None
+    try:
+        if (directory / "result.json").is_symlink():
+            raise ValueError("invalid_receipt")
+        receipt = json.loads((directory / "result.json").read_text())
+        receipt_valid = (isinstance(receipt, dict)
+                         and receipt.get("job_id", directory.name) == directory.name
+                         and receipt.get("state") in JOB_STATES
+                         and receipt.get("state") not in ("queued", "running"))
+        if receipt_valid and receipt.get("state") == "completed":
+            receipt_valid = (_verified_native({**metadata, **receipt}) if status_valid and metadata.get("job_kind") == "native"
+                             else type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        receipt_valid = False
+    return metadata, receipt, status_valid, receipt_valid, budget, memory_budget
+
+
+def _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid):
+    if status_valid and receipt_valid:
+        if _local_drain_evidence(directory):
+            return {"state": "NOT_RESERVED", "reason": "LOCAL_DRAIN_AVAILABLE"}
+        if (receipt is not None
+                and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
+                and receipt.get("local_worker_exit_verified") is not False):
+            return {"state": "NOT_RESERVED", "reason": "TERMINAL_LOCAL_RECEIPT"}
+        settlement = _observe_failed_worker_reservation(directory, metadata, receipt)
+        if settlement["state"] in ("LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
+                                   "LOCAL_POST_CHILD_RESERVATION_RELEASE_ELIGIBLE"):
+            return {**settlement, "reason": settlement["state"], "state": "NOT_RESERVED"}
+    else:
+        settlement = {}
+    return {"state": "RETAINED", "reason": _retained_reservation_reason(
+        directory, metadata, receipt, status_valid, receipt_valid, settlement)}
+
+
+def _historical_reservation_accounting(directory):
+    metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
+    disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid)
+    retained = disposition["state"] == "RETAINED"
+    return {"contract": "registry.local-reservation-accounting.v1",
+            "state": disposition["state"], "reason": disposition["reason"],
+            "local_receipt_state": receipt.get("state") if isinstance(receipt, dict) and receipt_valid else None,
+            "worker_identity_state": ("RECORDED" if status_valid and isinstance(metadata.get("worker_identity"), dict)
+                                      else "UNAVAILABLE"),
+            "storage_reservation_bytes": budget if retained else 0,
+            "memory_reservation_bytes": memory_budget if retained else 0,
+            "remote_execution_verified": False, "release_performed": False,
+            "automatic_retry": False}
 
 
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
@@ -680,44 +759,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                 continue
         except (ValueError, FileNotFoundError):
             continue
-        # Read status once; corrupt or mismatched identity evidence must not
-        # be treated as a settled reservation.
-        budget = per_job
-        memory_budget = 0
-        metadata = {}
-        settlement = {}
-        try:
-            if (directory / "status.json").is_symlink():
-                raise ValueError("invalid_status")
-            metadata = json.loads((directory / "status.json").read_text())
-            if not isinstance(metadata, dict):
-                raise ValueError("invalid_status")
-            recorded = metadata.get("storage_reservation_bytes")
-            if type(recorded) is int and recorded > 0:
-                budget = max(budget, recorded)
-            recorded_memory = metadata.get("memory_reservation_bytes")
-            if type(recorded_memory) is int and recorded_memory > 0:
-                memory_budget = recorded_memory
-            status_valid = metadata.get("job_id", directory.name) == directory.name
-        except (OSError, ValueError):
-            status_valid = False
-        receipt_valid = True
-        receipt = None
-        try:
-            if (directory / "result.json").is_symlink():
-                raise ValueError("invalid_receipt")
-            receipt = json.loads((directory / "result.json").read_text())
-            receipt_valid = (isinstance(receipt, dict)
-                             and receipt.get("job_id", directory.name) == directory.name
-                             and receipt.get("state") in JOB_STATES
-                             and receipt.get("state") not in ("queued", "running"))
-            if receipt_valid and receipt.get("state") == "completed":
-                receipt_valid = (_verified_native({**metadata, **receipt}) if status_valid and metadata.get("job_kind") == "native"
-                                 else type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0)
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            receipt_valid = False
+        metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
         if status_valid and receipt_valid:
             if observe_pressure:
                 if _local_worker_admission_activity(directory, metadata, receipt):
@@ -728,30 +770,24 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     kind, age = pressure
                     pressure_counts[kind] = pressure_counts.get(kind, 0) + 1
                     pressure_age = age if pressure_age is None else min(pressure_age, age)
-            if _local_drain_evidence(directory):
-                continue
-            if (receipt is not None
-                    and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
-                    and receipt.get("local_worker_exit_verified") is not False):
-                continue
-            settlement = _observe_failed_worker_reservation(directory, metadata, receipt)
-            if settlement["state"] == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE":
-                persisted_pre_child += settlement.get("settlement_evidence_state") == "PERSISTED"
+        disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid)
+        if disposition["state"] == "NOT_RESERVED":
+            if disposition["reason"] == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+                persisted_pre_child += disposition.get("settlement_evidence_state") == "PERSISTED"
                 settled_pre_child += 1
                 released_pre_child_bytes += budget
-                continue
-            if settlement["state"] == "LOCAL_POST_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+            elif disposition["reason"] == "LOCAL_POST_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+                persisted_post_child += disposition.get("settlement_evidence_state") == "PERSISTED"
                 settled_post_child += 1
-                persisted_post_child += settlement.get("settlement_evidence_state") == "PERSISTED"
                 released_post_child_bytes += budget
-                continue
+            continue
         # Missing or contradictory evidence retains a conservative budget.
         # This does not establish that the remote operation is still running.
         reserved += budget
         reserved_memory += memory_budget
         pending += 1
         if observe_pressure:
-            reason = _retained_reservation_reason(directory, metadata, receipt, status_valid, receipt_valid, settlement)
+            reason = disposition["reason"]
             bucket = retention_reasons.setdefault(reason, {"count": 0, "storage_reservation_bytes": 0,
                                                            "memory_reservation_bytes": 0})
             bucket["count"] += 1
@@ -2872,6 +2908,7 @@ def _historical_evidence_rows():
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                      "worker_failure_observation": _project_worker_failure(data),
                      "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
+                     "local_reservation_accounting": _historical_reservation_accounting(directory),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
                      "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
                      "tracked_process_observation": tracking,

@@ -1938,8 +1938,18 @@ class DurableJobTests(unittest.TestCase):
             remote.assert_not_called()
             self.assertEqual(first["items"][0]["execution_state"], "UNKNOWN")
             self.assertEqual(first["items"][0]["tracked_process_observation"], "LEGACY_TRACKED_IDENTITY_ABSENCE_REPORTED")
+            accounting = first["items"][0]["local_reservation_accounting"]
+            self.assertEqual(accounting["state"], "RETAINED")
+            self.assertEqual(accounting["reason"], "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT")
+            self.assertEqual(accounting["worker_identity_state"], "UNAVAILABLE")
+            self.assertFalse(accounting["release_performed"])
+            aggregate = health["capacity"]["reservation_retention"] if "reservation_retention" in health["capacity"] else shell_jobs.resource_status(include_compute=True)["reservation_retention"]
+            self.assertEqual(aggregate["reasons"][accounting["reason"]]["storage_reservation_bytes"],
+                             accounting["storage_reservation_bytes"])
             self.assertFalse(first["items"][0]["remote_process_tree_verified"])
             self.assertEqual(second["items"][0]["job_id"], "b"*32)
+            self.assertEqual(second["items"][0]["local_reservation_accounting"]["state"], "NOT_RESERVED")
+            self.assertEqual(second["items"][0]["local_reservation_accounting"]["storage_reservation_bytes"], 0)
             self.assertIsNone(second["next_after"])
             self.assertTrue(first["snapshot_consistent"])
             self.assertTrue(second["snapshot_consistent"])
