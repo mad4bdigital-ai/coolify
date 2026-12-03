@@ -1757,6 +1757,62 @@ def _publish_result(directory, data):
         temp.unlink(missing_ok=True)
 
 
+_COVERAGE_GAP_KINDS = ("pruned_job_history", "direct_local_return")
+
+
+def _read_coverage_gap(kind):
+    """Read a bounded private first-writer marker; absence proves nothing."""
+    try:
+        fd = os.open(ROOT / ("_coverage-gap-" + kind + ".json"),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_size > 4096):
+                return "INVALID"
+            record = json.loads(stream.read(4097))
+        body = {k: v for k, v in record.items() if k != "evidence_sha256"}
+        if (body.get("contract") != "registry.settlement-coverage-gap.v1"
+                or body.get("kind") != kind
+                or not _valid_fence_identity(body.get("first_observed_id"), 32)
+                or body.get("remote_settlement_verified") is not False
+                or record.get("evidence_sha256") != _batch_request_digest(body)):
+            return "INVALID"
+        return "RECORDED"
+    except FileNotFoundError:
+        return "NOT_OBSERVED"
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "INVALID"
+
+
+def _retain_coverage_gap(kind, identity):
+    """Called before discarding an existing lifecycle record under admission lock."""
+    if kind not in _COVERAGE_GAP_KINDS or not _valid_fence_identity(identity, 32):
+        raise ValueError("invalid_coverage_gap")
+    existing = _read_coverage_gap(kind)
+    if existing == "RECORDED":
+        return True
+    if existing != "NOT_OBSERVED":
+        return False
+    body = {"contract": "registry.settlement-coverage-gap.v1",
+            "kind": kind, "first_observed_id": identity,
+            "remote_settlement_verified": False}
+    _publish_local_evidence(ROOT, "_coverage-gap-" + kind + ".json",
+                            {**body, "evidence_sha256": _batch_request_digest(body)})
+    return _read_coverage_gap(kind) == "RECORDED"
+
+
+def settlement_coverage_observation():
+    """Known coverage gaps only, including an irreducible historical unknown."""
+    markers = {kind: _read_coverage_gap(kind) for kind in _COVERAGE_GAP_KINDS}
+    return {"contract": "registry.settlement-coverage.v1",
+            "state": "UNAVAILABLE" if "INVALID" in markers.values() else "INCOMPLETE",
+            "known_gap_markers": markers, "prior_history_coverage_verified": False,
+            "untracked_execution_excluded": False, "remote_settlement_verified": False,
+            "deployment_authorized": False}
+
+
 def _prune():
     """Retain unresolved execution evidence even when the history limit is reached."""
     directories = list(_capacity_job_directories())
@@ -1826,6 +1882,9 @@ def _prune():
                 continue
             if "batch_id" in metadata and not _archive_batch_completion(metadata["batch_id"], directory.name):
                 # A batch's reported completion must survive history pruning.
+                continue
+            # Record loss of the retained job projection before deleting it.
+            if not _retain_coverage_gap("pruned_job_history", directory.name):
                 continue
             for child in children:
                 child.unlink()
@@ -3779,8 +3838,15 @@ def direct_execution_admission():
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        path.unlink()
-        os.fsync(fd)
+        # Local return is not remote settlement. Preserve a bounded witness
+        # before discarding the per-call marker. On storage failure retain it.
+        try:
+            recorded = _retain_coverage_gap("direct_local_return", identity)
+        except (OSError, ValueError, TypeError):
+            recorded = False
+        if recorded:
+            path.unlink()
+            os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -4952,12 +5018,13 @@ def deployment_settlement_page(candidate_sha, after="", limit=100, snapshot=""):
         fence = _read_deployment_fence()
         if fence is None or fence["candidate_sha"] != candidate_sha:
             return {**base, "state": "FENCE_REQUIRED_OR_MISMATCH"}
+        coverage = settlement_coverage_observation()
         first = _deployment_settlement_rows(fence)
         second = _deployment_settlement_rows(fence)
         current = _read_deployment_fence()
         end = ROOT.stat()
         if (current != fence or (before.st_dev, before.st_ino) != (end.st_dev, end.st_ino)
-                or first != second):
+                or first != second or coverage != settlement_coverage_observation()):
             return {**base, "state": "SNAPSHOT_UNSTABLE"}
         token = _batch_request_digest({"root": [before.st_dev, before.st_ino],
                                        "fence": fence, "rows": first})
@@ -4969,7 +5036,7 @@ def deployment_settlement_page(candidate_sha, after="", limit=100, snapshot=""):
         page = rows[:limit]
         return {**base, "state": "OBSERVED", "snapshot": token,
                 "snapshot_consistent": True, "snapshot_total": len(first),
-                "route_counts": counts, "items": page,
+                "route_counts": counts, "items": page, "settlement_coverage": coverage,
                 "next_after": page[-1]["job_id"] if len(rows) > limit else None}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {**base, "state": "UNAVAILABLE"}

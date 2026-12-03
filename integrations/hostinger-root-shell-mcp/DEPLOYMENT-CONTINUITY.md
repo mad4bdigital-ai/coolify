@@ -437,3 +437,8 @@ effect or descendant termination. No extra scheduler or service is required.
 ## Unified hold-only release eligibility
 
 The read-only `assess_registry_release_eligibility` tool requires a published exact preparation and revalidates it before and after two local deployment observations. The existing workflow telemetry, worker counts, direct markers and evidence-debt projections are reused without holding admission and workflow locks simultaneously. Observed drift or incomplete/mismatched inventory stays blocked. Stable aggregate counts are advisory, not a complete execution history or atomic cross-store snapshot. Independent global remote settlement is a mandatory blocker regardless of any retained receipt, empty scope or caller assertion. No release authorization, consumption, or Native Interlock change is introduced.
+
+
+## Persistent known settlement coverage gaps
+
+A private bounded first-writer marker is retained before deleting prunable job history or clearing a normally returned direct-call lifecycle marker. No commands, credentials or output are retained, only the first affected identity per gap class. Failure to persist a valid marker retains the original record rather than silently dropping coverage. Candidate assessment and release eligibility expose the observed marker states and compare them twice. This is not an admission ledger, does not reconstruct earlier pruned or direct history, and does not detect escaped or external processes. Missing markers never prove completeness. Existing retained-job snapshot tokens are unchanged; coverage is an additional advisory observation, not part of their pagination identity. The native interlock remains hold-only.

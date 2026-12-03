@@ -480,3 +480,41 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertEqual(report["preparation_state"], "PREPARATION_NOT_PUBLISHED")
             self.assertFalse(report["deployment_authorized"])
             observe.assert_not_called()
+
+
+    def test_direct_return_preserves_bounded_historical_coverage_gap(self):
+        self.assertEqual(jobs.settlement_coverage_observation()["known_gap_markers"]["direct_local_return"],
+                         "NOT_OBSERVED")
+        with jobs.direct_execution_admission():
+            self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 1)
+        marker = self.root / "_coverage-gap-direct_local_return.json"
+        first = marker.read_bytes()
+        with jobs.direct_execution_admission():
+            pass
+        self.assertEqual(marker.read_bytes(), first)
+        self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 0)
+        self.change("pause")
+        report = jobs.deployment_settlement_page(self.sha)
+        coverage = report["settlement_coverage"]
+        self.assertEqual(coverage["known_gap_markers"]["direct_local_return"], "RECORDED")
+        self.assertFalse(coverage["prior_history_coverage_verified"])
+        self.assertFalse(coverage["untracked_execution_excluded"])
+        self.assertFalse(report["deployment_authorized"])
+
+    def test_invalid_coverage_marker_preserves_direct_lifecycle_marker(self):
+        marker = self.root / "_coverage-gap-direct_local_return.json"
+        marker.write_text("{}")
+        with jobs.direct_execution_admission():
+            pass
+        self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 1)
+        self.assertEqual(jobs.settlement_coverage_observation()["state"], "UNAVAILABLE")
+
+    def test_prune_coverage_gap_is_first_writer_and_never_certifies_history(self):
+        self.assertTrue(jobs._retain_coverage_gap("pruned_job_history", "1"*32))
+        marker = self.root / "_coverage-gap-pruned_job_history.json"
+        first = marker.read_bytes()
+        self.assertTrue(jobs._retain_coverage_gap("pruned_job_history", "2"*32))
+        self.assertEqual(first, marker.read_bytes())
+        self.assertEqual(jobs.settlement_coverage_observation()["known_gap_markers"]["pruned_job_history"],
+                         "RECORDED")
+        self.assertFalse(jobs.settlement_coverage_observation()["remote_settlement_verified"])

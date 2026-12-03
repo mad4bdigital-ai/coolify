@@ -191,12 +191,13 @@ def assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot
         if first["state"] != "PREPARATION_MATCHED":
             return {**base, "state": "HOLD", "blockers": ["release_preparation_unmatched"],
                     "preparation_state": first["state"]}
+        coverage = jobs.settlement_coverage_observation()
         one = _release_local_projection(deployment_observation(), candidate_sha)
         two = _release_local_projection(deployment_observation(), candidate_sha)
         last = jobs.prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)
         if (last["state"] != "PREPARATION_MATCHED"
                 or first["preparation_sha256"] != last.get("preparation_sha256")
-                or one != two):
+                or one != two or coverage != jobs.settlement_coverage_observation()):
             return {**base, "state": "HOLD", "blockers": ["release_observation_changed"]}
         counts = one["counts"]
         blockers = []
@@ -227,6 +228,7 @@ def assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot
                 "preparation_sha256": first["preparation_sha256"],
                 "settlement_snapshot": snapshot, "local_observation": one,
                 "retained_evidence_routes": first["evidence_routes"],
+                "settlement_coverage": coverage,
                 "local_readiness": "NO_LOCAL_BLOCKERS_OBSERVED" if not local_blockers else "BLOCKED",
                 "blockers": blockers}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
