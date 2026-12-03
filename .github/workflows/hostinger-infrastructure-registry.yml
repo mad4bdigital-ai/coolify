@@ -146,3 +146,27 @@ jobs:
         run: composer install --no-interaction --prefer-dist --no-progress
       - name: Run native Parser integration on disposable SQLite
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Checkout exact upstream Coolify compatibility target
+        uses: actions/checkout@v4
+        with:
+          repository: coollabsio/coolify
+          ref: f55221789d0f39a1157de2e4728b5538cb916d33
+          path: coolify-compat-target
+          persist-credentials: false
+      - name: Verify and apply exact compatibility candidate in isolated checkout
+        run: |
+          set -eu
+          compat="$GITHUB_WORKSPACE/integrations/hostinger-root-shell-mcp/client_tools/compat"
+          target="$GITHUB_WORKSPACE/coolify-compat-target"
+          python "$compat/verify_backport.py" --baseline "$target/bootstrap/helpers/parsers.php"
+          git -C "$target" apply --check --whitespace=error-all "$compat/coolify-4.7.10-private-networks.patch"
+          git -C "$target" apply --whitespace=error-all "$compat/coolify-4.7.10-private-networks.patch"
+          python -c 'import hashlib,json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text()); assert hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()==m["candidate_sha256"]' "$compat/coolify-4.7.10-private-networks.json" "$target/bootstrap/helpers/parsers.php"
+          php -l "$target/bootstrap/helpers/parsers.php"
+          cp tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php "$target/tests/Feature/"
+      - name: Install locked target test dependencies
+        working-directory: coolify-compat-target
+        run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Run full compatibility Parser integration on disposable SQLite
+        working-directory: coolify-compat-target
+        run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php

@@ -163,3 +163,20 @@ qualification and database recovery assessment remain necessary before
 cutover. Extended performance testing, optional diagnostics, and historical
 evidence reconciliation may be tracked separately; unresolved historical
 evidence is not marked settled. No live service was replaced.
+
+## Native CI source qualification
+
+Branch-native integration exercises the complete applicationParser with
+Laravel/Pest and synthetic database records. The branch job for commit
+7d27fe0359b34b5ca0394943d1b6cfd23d5d72db passed 5 tests and 14 assertions
+(run 47176759807, job 144504632742).
+
+The official v4.7.10 source resolves to commit
+f55221789d0f39a1157de2e4728b5538cb916d33. Its parser was compared byte for
+byte with the previously retained live file and matched. CI now additionally
+checks out that exact public source, verifies the backport against the
+baseline, applies it only to the disposable checkout, checks the candidate
+digest and runs the same native integration suite with target-locked
+dependencies. No production database, credentials, VPS or deployment
+operation is involved. This qualifies the target source on SQLite if it
+passes; it does not establish PostgreSQL runtime parity or live cutover.
