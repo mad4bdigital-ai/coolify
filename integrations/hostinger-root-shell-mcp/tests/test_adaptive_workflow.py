@@ -96,6 +96,29 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(report["deployment_authorized"])
         self.assertEqual(self.calls, [])
 
+    async def test_deployment_historical_debt_does_not_imply_active_execution(self):
+        health = {"health": "attention_required", "jobs_seen": 35,
+                  "state_counts": {"recovery_required": 34},
+                  "execution_state_counts": {"UNKNOWN": 34},
+                  "jobs_with_evidence_gaps": 27, "capacity": {"capacity_available": True}}
+        snapshot = {"checkpoint_snapshot": {"complete": True, "task_states": {},
+                                             "autorun_enabled_plans": 0}}
+        with patch.object(jobs, "local_health_summary", return_value=health), patch.object(
+                w, "_checkpoint_and_wave_telemetry", return_value=snapshot):
+            report = w.deployment_observation()
+        self.assertEqual(report["execution_continuity"]["state"], "NO_LOCAL_ACTIVE_EXECUTION_OBSERVED")
+        self.assertEqual(report["execution_evidence_debt"]["state"], "UNRESOLVED")
+        self.assertTrue(report["execution_evidence_debt"]["counts_may_overlap"])
+        self.assertEqual(report["application_effect_verification"]["state"], "NOT_EVALUATED")
+        self.assertEqual(report["state"], "ATTENTION_REQUIRED")
+        self.assertIn("unresolved_execution_evidence", report["reasons"])
+        self.assertNotIn("active_execution_observed", report["reasons"])
+        self.assertFalse(report["execution_continuity"]["remote_settlement_verified"])
+        self.assertFalse(report["deployment_authorized"])
+        self.assertFalse(report["mutation_performed"])
+        self.assertFalse(report["automatic_retry"])
+        self.assertEqual(self.calls, [])
+
     async def test_retention_preserves_checkpoint_and_active_fence(self):
         self.create([read("a"), read("b", ("a",))])
         await self.advance()
