@@ -57,3 +57,38 @@ The application lists keys only from the operator-approved host directory mounte
 - The account behind Google OAuth controls access to this MCP endpoint; for unrestricted Root execution, Google sign-in must be restricted to the explicitly approved operator(s). The shell code contains no separate account registry.
 
 **Do not mount a broad SSH folder containing unrelated credentials.** Create a dedicated directory containing only the specific existing key files authorized for this service. Key paths remain on the VPS, never in GitHub.
+
+## Independent capability and ingress reconciliation
+
+PR #2 remains a separate administrative provider. The existing Coolify
+provider registry in PR #1 and the durable execution machinery in PR #8
+are not duplicated or modified here. A management connector's ability to
+list an application does not grant the shell provider's execution rights.
+
+`capability_inventory.py` reconciles an operator-supplied, sanitized JSON
+inventory of provider IDs, HTTPS endpoints, observed tool names and
+declared exact/prefix routes. It performs no network requests and has no
+dispatch or credential handling. Each provider's tool observation must
+come from its own authenticated tools/list; an unavailable provider is
+not evidence that a tool is absent. Duplicate endpoints and cross-owner
+overlapping route declarations require review, regardless of expected
+proxy priority. The actual live router must be verified separately.
+
+Input shape:
+
+```json
+{"providers":[{"id":"management","endpoint":"https://manage.example.invalid/mcp","observation":"tools_list_observed","tools":["get_application"]},{"id":"shell","endpoint":"https://shell.example.invalid/mcp","observation":"not_checked","tools":[]}],"routes":[{"provider":"management","endpoint":"https://manage.example.invalid/","match":"prefix"},{"provider":"shell","endpoint":"https://shell.example.invalid/","match":"prefix"}]}
+```
+
+Run `python capability_inventory.py inventory.json` for a report; exit 2
+means review required. This is an offline declaration check, not proof of
+network reachability, authentication, actual routing, or authorization.
+Do not include tokens, key material, or live OAuth query parameters.
+
+Operational finding (2026-12-03): the PR #2 application and PR #1's
+OAuth ingress have both declared the same hostname. Resolve the actual
+routing ownership before any domain cutover; a separate approved origin
+requires matching OAuth registration and callback configuration.
+Do not redeploy this experimental root provider as part of the offline
+inventory change. Redis persistence, streaming transport and owner-only
+admission remain separate qualification requirements.

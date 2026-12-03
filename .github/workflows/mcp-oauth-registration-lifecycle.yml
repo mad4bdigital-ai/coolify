@@ -38,3 +38,7 @@ jobs:
             fi
           done
           test "$tested" -ge 1
+
+      - name: Test offline capability inventory reconciliation
+        if: ${{ hashFiles('integrations/hostinger-root-shell-mcp/tests/test_capability_inventory.py') != '' }}
+        run: python -m unittest discover -s integrations/hostinger-root-shell-mcp/tests -p 'test_capability_inventory.py' -v
