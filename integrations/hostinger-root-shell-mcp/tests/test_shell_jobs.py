@@ -211,6 +211,35 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs._settlement_publication_observation(
                 {"finished_at": "1970-01-01T00:00:02+00:00"}, "shutdown")["receipt_age_seconds"], 8)
 
+    def test_settlement_schedule_idle_backoff_is_bounded(self):
+        report = {"eligible": 0, "persisted": 0, "invalid": 0}
+        compute = {"effective_cpu_count": 8, "host_load_1m": 2,
+                   "available_memory_bytes": 1024 * 1024 * 1024}
+        self.assertEqual(shell_jobs.settlement_schedule(300, 300, report, compute), (600, "IDLE_BACKOFF"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 600, report, compute), (1200, "IDLE_BACKOFF"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 1200, report, compute), (1200, "IDLE_BACKOFF"))
+
+    def test_settlement_schedule_backlog_and_pressure(self):
+        report = {"eligible": 9, "persisted": 2, "invalid": 0}
+        compute = {"effective_cpu_count": 8, "host_load_1m": 2,
+                   "available_memory_bytes": 1024 * 1024 * 1024}
+        self.assertEqual(shell_jobs.settlement_schedule(300, 300, report, compute), (150, "ELIGIBLE_BACKLOG"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 30, report, compute), (30, "ELIGIBLE_BACKLOG"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 30, report, dict(compute, host_load_1m=9)),
+                         (300, "BACKLOG_PRESSURE_OR_UNKNOWN"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 30, report, {}),
+                         (300, "BACKLOG_PRESSURE_OR_UNKNOWN"))
+
+    def test_settlement_schedule_review_and_progress(self):
+        compute = {"effective_cpu_count": 8, "host_load_1m": 2,
+                   "available_memory_bytes": 1024 * 1024 * 1024}
+        self.assertEqual(shell_jobs.settlement_schedule(300, 1200, {"eligible": 2, "persisted": 2, "invalid": 0}, compute),
+                         (300, "SETTLEMENT_PROGRESS"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 1200, {"eligible": 0, "persisted": 0, "invalid": 1}, compute),
+                         (300, "EVIDENCE_REVIEW_REQUIRED"))
+        self.assertEqual(shell_jobs.settlement_schedule(300, 1200, {}, compute),
+                         (300, "OBSERVATION_INCOMPLETE"))
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
