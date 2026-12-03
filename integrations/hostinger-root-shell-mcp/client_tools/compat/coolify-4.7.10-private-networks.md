@@ -81,3 +81,20 @@ image pulls. This did not run the actual OAuth gateway or Registry backend.
 These results qualify the tested membership block and isolated topology, not
 full applicationParser database integration, production network behavior,
 actual OAuth continuity, or activation authorization.
+
+## Isolated Laravel database preflight — 2026-12-03 UTC
+
+The same pinned Coolify image was started with networking disabled, no live
+mounts, APP_ENV=testing, DB_CONNECTION=testing, and synthetic application
+key; cache/session were configured in memory. Console kernel bootstrap
+succeeded. The observed default database was testing, the configured database
+was :memory:, the actual PDO driver was sqlite, and SELECT 1 returned 1.
+SQLite, MySQL and PostgreSQL PDO drivers are present. Database factory source
+is present; the Pest executable is absent from the production image.
+
+The subsequent schema-migration invocation was not accepted by the execution
+channel. No migration result, seeded application, complete applicationParser
+render, or database regression result is available. Do not classify this
+preflight as full application/database qualification, or use it as release
+authorization. The next qualification requires an approved isolated test
+environment with a disposable database and the target-compatible test runner.
