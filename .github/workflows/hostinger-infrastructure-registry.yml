@@ -138,6 +138,7 @@ jobs:
           --health-retries 10
     env:
       APP_ENV: testing
+      REGISTRY_INGRESS_COMPOSE: ${{ github.workspace }}/integrations/hostinger-root-shell-mcp/compose.yaml
       DB_CONNECTION: testing
       CACHE_STORE: array
       CACHE_DRIVER: array

@@ -139,55 +139,138 @@ test('registry private service rejects public domains in application settings', 
     expect(fn () => applicationParser($application))->toThrow(InvalidArgumentException::class);
 });
 
-test('registry public gateway resolves the declared upstream port without routing private services', function (bool $exactLabels) {
+/**
+ * Project the declared ingress topology into synthetic parser records.
+ * No deployment environment values, mounts, commands or credentials are copied.
+ */
+function registryDeclaredIngressFixture(): array
+{
+    $source = Yaml::parseFile(getenv('REGISTRY_INGRESS_COMPOSE') ?: base_path('integrations/hostinger-root-shell-mcp/compose.yaml'));
+    $services = $source['services'] ?? [];
+    $gateways = array_filter($services, fn (array $service) => isset(
+        $service['environment']['PROXY_BASE_URL'],
+        $service['environment']['UPSTREAM_MCP_URL'],
+    ));
+    if (count($gateways) !== 1) {
+        throw new RuntimeException('Ingress contract missing or ambiguous');
+    }
+    $gateway = array_key_first($gateways);
+    $upstream = parse_url($services[$gateway]['environment']['UPSTREAM_MCP_URL']);
+    $backend = $upstream['host'] ?? null;
+    $ports = function (array $service): array {
+        $result = [];
+        foreach ($service['expose'] ?? [] as $expose) {
+            if (preg_match('/^([1-9][0-9]{0,4})(?:\/tcp)?$/D', (string) $expose, $matches)
+                && (int) $matches[1] <= 65535) {
+                $result[] = (int) $matches[1];
+            }
+        }
+
+        return array_values(array_unique($result));
+    };
+    $gatewayPorts = $ports($services[$gateway]);
+    if (count($gatewayPorts) !== 1 || ! isset($services[$backend])
+        || $backend === $gateway || ! in_array($upstream['port'] ?? null, $ports($services[$backend]), true)) {
+        throw new RuntimeException('Ingress or upstream port missing or ambiguous');
+    }
+    $compose = ['services' => [], 'networks' => $source['networks'] ?? []];
+    $protected = [];
+    $explicitNetwork = null;
+    foreach ($services as $name => $service) {
+        $projection = array_intersect_key($service, array_flip([
+            'image', 'expose', 'ports', 'networks', 'network_mode', 'x-coolify-private-networks',
+        ]));
+        $projection['image'] ??= 'nginx:alpine';
+        if ($name === $gateway) {
+            $projection['environment'] = ['UPSTREAM_MCP_URL' => $service['environment']['UPSTREAM_MCP_URL']];
+            foreach ($service['labels'] ?? [] as $key => $value) {
+                $label = is_string($key) ? $key.'='.$value : $value;
+                if (is_string($label) && str_starts_with($label, 'traefik.docker.network=')) {
+                    if ($explicitNetwork !== null) {
+                        throw new RuntimeException('Multiple ingress network labels');
+                    }
+                    $explicitNetwork = substr($label, strlen('traefik.docker.network='));
+                    $projection['labels'] = [$label];
+                }
+            }
+        }
+        $compose['services'][$name] = $projection;
+        if (($service['x-coolify-private-networks'] ?? false) === true) {
+            $protected[$name] = registryFixtureNetworkNames($service);
+        }
+        if (in_array('default', registryFixtureNetworkNames($service), true)) {
+            $compose['networks']['default'] ??= [];
+        }
+    }
+    if ($protected === [] || isset($protected[$gateway]) || isset($protected[$backend])) {
+        throw new RuntimeException('Private state service contract missing');
+    }
+    if ($explicitNetwork !== null) {
+        $memberships = registryFixtureNetworkNames($compose['services'][$gateway]);
+        $matching = array_filter($memberships, fn ($key) => ($compose['networks'][$key]['name'] ?? $key) === $explicitNetwork);
+        if (count($matching) !== 1) {
+            throw new RuntimeException('Ingress network label must resolve to a declared membership');
+        }
+    }
+
+    return [$compose, $gateway, $gatewayPorts[0], $protected, $explicitNetwork];
+}
+
+test('registry declared ingress dynamically resolves the port and isolates non-routed services', function (bool $exactLabels) {
     $server = $this->destination->server;
     $server->proxy->set('type', 'TRAEFIK');
     $server->save();
     $server->settings()->update(['generate_exact_labels' => $exactLabels]);
     Server::flushIdentityMap();
 
-    $compose = registryFixtureCompose();
-    $compose['services']['oauth-redis'] = $compose['services']['redis'];
-    $compose['services']['shell-oauth'] = $compose['services']['gateway'];
-    $compose['services']['shell-mcp'] = $compose['services']['backend'];
-    unset($compose['services']['redis'], $compose['services']['gateway'], $compose['services']['backend']);
-    $compose['services']['oauth-redis']['networks'] = ['oauth-private'];
-    $compose['services']['oauth-redis']['expose'] = ['6379'];
-    $compose['services']['shell-oauth']['image'] = 'ghcr.io/babs/mcp-auth-proxy:2.1.0';
-    $compose['services']['shell-oauth']['expose'] = ['8080'];
-    $compose['services']['shell-oauth']['environment'] = [
-        'UPSTREAM_MCP_URL' => 'http://shell-mcp:8000/mcp',
-        'REDIS_URL' => 'redis://oauth-redis:6379/0',
-    ];
-    $compose['services']['shell-mcp']['expose'] = ['8000'];
-
+    [$compose, $gateway, $port, $protected, $explicitNetwork] = registryDeclaredIngressFixture();
+    $host = 'registry.example.invalid';
     $application = registryFixtureApplication($compose, [
-        'shell-oauth' => ['domain' => 'https://registry.example.invalid'],
+        $gateway => ['domain' => 'https://'.$host],
     ]);
-    $application->update(['ports_exposes' => '80']);
+    $application->update(['ports_exposes' => (string) ($port === 80 ? 81 : 80)]);
     applicationParser($application->fresh());
-
     $rendered = Yaml::parse($application->fresh()->docker_compose);
     $services = $rendered['services'];
-    $labels = collect($services['shell-oauth']['labels'] ?? []);
+    expect(array_keys($services))->toEqualCanonicalizing(array_keys($compose['services']));
+
+    $labels = collect($services[$gateway]['labels'] ?? []);
     $routePorts = $labels->filter(fn ($label) => is_string($label)
-        && preg_match('/^traefik\\.http\\.services\\..+\\.loadbalancer\\.server\\.port=/', $label))
+        && preg_match('/^traefik\.http\.services\..+\.loadbalancer\.server\.port=/', $label))
         ->map(fn ($label) => substr($label, strrpos($label, '=') + 1))
         ->unique()->values()->all();
+    $networkLabels = $labels->filter(fn ($label) => is_string($label)
+        && str_starts_with($label, 'traefik.docker.network='))->values()->all();
 
     expect($labels->contains('traefik.enable=true'))->toBeTrue()
-        ->and($labels->contains('traefik.docker.network='.$application->uuid))->toBeTrue()
-        ->and($labels->contains(fn ($label) => is_string($label) && str_contains($label, 'Host(`registry.example.invalid`)')))->toBeTrue()
-        ->and($routePorts)->toBe(['8080'])
-        ->and(registryFixtureNetworkNames($services['shell-oauth']))->toContain($application->uuid, 'oauth-private', 'shell-private')
-        ->and(registryFixtureNetworkNames($services['oauth-redis']))->toBe(['oauth-private'])
-        ->and(registryFixtureNetworkNames($services['shell-mcp']))->not->toContain('oauth-private');
+        ->and($networkLabels)->toBe(['traefik.docker.network='.($explicitNetwork ?? $application->uuid)])
+        ->and($labels->contains(fn ($label) => is_string($label) && str_contains($label, 'Host('.chr(96).$host.chr(96).')')))->toBeTrue()
+        ->and($routePorts)->toBe([(string) $port])
+        ->and(registryFixtureNetworkNames($services[$gateway]))->toContain($application->uuid);
 
-    foreach (['oauth-redis', 'shell-mcp'] as $private) {
-        $privateLabels = collect($services[$private]['labels'] ?? []);
-        expect($privateLabels->contains(fn ($label) => is_string($label) && str_starts_with($label, 'traefik.http.routers.')))->toBeFalse()
-            ->and($privateLabels->contains('traefik.enable=true'))->toBeFalse()
-            ->and($services[$private]['ports'] ?? [])->toBeEmpty();
+    $protectedNetworks = array_values(array_unique(array_merge(...array_values($protected))));
+    foreach ($compose['services'] as $name => $service) {
+        $declaredNetworks = registryFixtureNetworkNames($service);
+        $actual = registryFixtureNetworkNames($services[$name]);
+        foreach ($declaredNetworks as $network) {
+            expect($actual)->toContain($network);
+        }
+        if (isset($protected[$name])) {
+            expect($actual)->toBe($protected[$name])
+                ->and($services[$name])->not->toHaveKey('x-coolify-private-networks');
+            foreach ($protected[$name] as $network) {
+                expect($rendered['networks'][$network]['internal'])->toBeTrue();
+            }
+        }
+        foreach (array_diff($protectedNetworks, $declaredNetworks) as $network) {
+            expect($actual)->not->toContain($network);
+        }
+        if ($name !== $gateway) {
+            $privateLabels = collect($services[$name]['labels'] ?? []);
+            expect($privateLabels->contains(fn ($label) => is_string($label) && str_starts_with($label, 'traefik.http.routers.')))->toBeFalse()
+                ->and($privateLabels->contains('traefik.enable=true'))->toBeFalse()
+                ->and($services[$name]['ports'] ?? [])->toBeEmpty();
+        }
     }
 })->with([
     'exact Traefik labels' => [true],
