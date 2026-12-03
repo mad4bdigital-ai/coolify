@@ -1410,6 +1410,12 @@ def main():
                 except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                     logging.getLogger(__name__).warning(
                         "registry_shutdown_settlement_deferred exception_type=%s", type(exc).__name__)
+                try:
+                    from shell_jobs import persist_evidence_runtime_checkpoint
+                    persist_evidence_runtime_checkpoint()
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "registry_shutdown_checkpoint_deferred exception_type=%s", type(exc).__name__)
     except ServiceOwnershipError as exc:
         logging.getLogger(__name__).error("registry_service_ownership %s", exc)
         raise SystemExit(1) from None
