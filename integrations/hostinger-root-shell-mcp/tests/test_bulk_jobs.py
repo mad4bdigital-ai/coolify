@@ -1157,6 +1157,17 @@ class BulkJobTests(unittest.TestCase):
             self.assertEqual(profile["stages"][stage]["samples"], count * batch_size)
             self.assertGreaterEqual(profile["stages"][stage]["total_ns"], 0)
         self.assertFalse(profile["execution_authorized"])
+        rows = profile["reservation_rows"]
+        self.assertTrue(rows)
+        self.assertTrue(set(rows) <= set(shell_jobs._RESERVATION_PROFILE_CLASSES))
+        self.assertEqual(sum(row["records"] for row in rows.values()),
+                         sum(range(count * batch_size)))
+        for row in rows.values():
+            self.assertGreater(row["records"], 0)
+            self.assertGreaterEqual(row["total_ns"], row["read_ns"])
+            self.assertGreaterEqual(row["read_ns"], 0)
+        self.assertLessEqual(sum(row["total_ns"] for row in rows.values()),
+                             profile["stages"]["reservation_scan"]["total_ns"])
         print("bulk_admission_profile: " + json.dumps(profile, sort_keys=True))
         self.assertEqual(len(context_rows), count * batch_size)
         import math
