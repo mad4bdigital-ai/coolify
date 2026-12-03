@@ -623,3 +623,15 @@ receipt, match, and mismatch remain distinct. A match is a review candidate,
 not current effect proof or original execution proof. No history is erased,
 no result is replayed, and no claim is released. The projection reuses durable
 batch manifests and receipt readers rather than introducing a separate store.
+
+
+### Historical settlement eligibility and learning review
+
+The historical projection distinguishes original receipt recovery, integrity
+review, verifier receipt recovery, predicate match/mismatch and divergent
+observations, and bound readback candidates. Local reservation disposition
+remains a separate existing evidence domain. The snapshot-wide learning review
+counts unique retained verifier identities rather than counting a grouped
+receipt once per historical member. It is a derived review, not a new training
+store, automatic policy change, claim release, or settlement executor. Existing
+performance cache learning is not repurposed as application-effect authority.

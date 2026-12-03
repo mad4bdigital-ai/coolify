@@ -3226,6 +3226,48 @@ class DurableJobTests(unittest.TestCase):
             with self.assertRaises(shell_jobs.BatchError):
                 shell_jobs._load_batch_manifest(batch_id)
 
+    def test_historical_settlement_review_keeps_receipt_and_effect_separate(self):
+        row = {"execution_state": "UNKNOWN", "next_evidence_route": "independent_effect_readback_required",
+               "historical_verification_plan": {"state": "BOUND_PREDICATE_REVIEW"},
+               "historical_effect_context": {},
+               "local_reservation_accounting": {"state": "RETAINED"},
+               "historical_verification_reconciliation": {"state": "MATCHING_OBSERVATION_REVIEW",
+                                                            "scan_complete": True}}
+        result = shell_jobs._historical_settlement_eligibility(row)
+        self.assertEqual(result["state"], "PREDICATE_MATCH_REVIEW")
+        self.assertEqual(result["local_reservation_state"], "RETAINED")
+        for flag in ("original_claim_released", "historical_effect_verified",
+                     "current_effect_verified", "settlement_authorized", "automatic_retry"):
+            self.assertFalse(result[flag])
+        row["historical_effect_context"]["historical_verifier_receipt"] = {
+            "state": "HISTORICAL_READBACK_MISMATCH"}
+        self.assertEqual(shell_jobs._historical_settlement_eligibility(row)["state"],
+                         "DIVERGENT_EVIDENCE_REVIEW")
+        row["historical_verification_plan"]["state"] = "RETAINED_RECEIPT_RECOVERY_FIRST"
+        self.assertEqual(shell_jobs._historical_settlement_eligibility(row)["state"],
+                         "ORIGINAL_RECEIPT_RECOVERY_REQUIRED")
+        row["historical_verification_reconciliation"]["state"] = "VERIFICATION_INDEX_INCOMPLETE"
+        self.assertEqual(shell_jobs._historical_settlement_eligibility(row)["state"],
+                         "INTEGRITY_REVIEW_REQUIRED")
+
+    def test_historical_learning_counts_unique_verifiers_not_group_members(self):
+        item = {"verification_batch_id": "a"*32, "verification_job_id": "b"*32,
+                "binding_sha256": "c"*64, "state": "OBSERVED_PREDICATE_MATCH"}
+        row = {"historical_settlement_eligibility": {"state": "PREDICATE_MATCH_REVIEW",
+                    "next_action": "review_effect_without_execution_claim"},
+               "historical_verification_reconciliation": {"scan_complete": True, "observations": [item]}}
+        result = shell_jobs._historical_learning_review([row, row])
+        self.assertEqual(result["row_count"], 2)
+        self.assertEqual(result["unique_retained_verifier_count"], 1)
+        self.assertEqual(result["verifier_outcome_counts"], {"OBSERVED_PREDICATE_MATCH": 1})
+        self.assertFalse(result["policy_changed"])
+        self.assertFalse(result["settlement_authorized"])
+        conflict = {**row, "historical_verification_reconciliation": {
+            "scan_complete": False, "observations": [{**item, "state": "BOUND_PREDICATE_CONFLICT"}]}}
+        result = shell_jobs._historical_learning_review([row, conflict])
+        self.assertEqual(result["state"], "INCOMPLETE_EVIDENCE_REVIEW")
+        self.assertEqual(result["verifier_outcome_counts"], {"CONFLICTING_ASSOCIATIONS": 1})
+
     def test_historical_verification_reconciliation_preserves_divergent_observations(self):
         args = {"target_id": "fixture", "scope_id": "fixture", "operation": "core_version"}
         digest = shell_jobs._batch_request_digest(shell_jobs.batch_request_identity("readback", [args]))

@@ -5521,6 +5521,77 @@ def _historical_verification_observations(rows):
     return result
 
 
+def _historical_settlement_eligibility(row):
+    """Route independent evidence domains without releasing any original claim."""
+    plan = row.get("historical_verification_plan", {})
+    context = row.get("historical_effect_context", {})
+    reconciliation = row.get("historical_verification_reconciliation", {})
+    state = reconciliation.get("state")
+    workflow = context.get("historical_verifier_receipt", {}).get("state")
+    base = {"contract": "registry.historical-settlement-eligibility.v1",
+            "original_execution_state": row.get("execution_state", "UNKNOWN"),
+            "local_reservation_state": row.get("local_reservation_accounting", {}).get("state", "UNOBSERVED"),
+            "original_execution_verified": False, "historical_effect_verified": False,
+            "current_effect_verified": False, "original_claim_released": False,
+            "settlement_authorized": False, "automatic_retry": False}
+    if (plan.get("state") == "INTEGRITY_REVIEW_REQUIRED"
+            or state in ("VERIFICATION_INDEX_INCOMPLETE", "VERIFICATION_IDENTITY_CONFLICT")
+            or workflow in ("VERIFIER_SEQUENCE_CONFLICT", "VERIFIER_IDENTITY_CONFLICT")):
+        return {**base, "state": "INTEGRITY_REVIEW_REQUIRED", "next_action": "review_evidence_integrity"}
+    if plan.get("state") == "RETAINED_RECEIPT_RECOVERY_FIRST":
+        return {**base, "state": "ORIGINAL_RECEIPT_RECOVERY_REQUIRED", "next_action": "recover_original_receipt"}
+    match = state == "MATCHING_OBSERVATION_REVIEW" or workflow == "HISTORICAL_READBACK_MATCHED"
+    mismatch = state == "MISMATCHING_OBSERVATION_REVIEW" or workflow == "HISTORICAL_READBACK_MISMATCH"
+    if state == "DIVERGENT_OBSERVATIONS_REVIEW" or (match and mismatch):
+        return {**base, "state": "DIVERGENT_EVIDENCE_REVIEW", "next_action": "review_conflicting_observations"}
+    if state == "VERIFIER_RECEIPT_REVIEW" or workflow in (
+            "VERIFIER_RECEIPT_UNCONFIRMED", "VERIFIER_RECEIPT_UNAVAILABLE"):
+        return {**base, "state": "VERIFIER_RECEIPT_REQUIRED", "next_action": "review_retained_verifier_receipt"}
+    if mismatch:
+        return {**base, "state": "PREDICATE_MISMATCH_REVIEW", "next_action": "review_observed_difference"}
+    if match:
+        return {**base, "state": "PREDICATE_MATCH_REVIEW", "next_action": "review_effect_without_execution_claim"}
+    if plan.get("state") == "BOUND_PREDICATE_REVIEW" and state == "NO_RETAINED_VERIFICATION":
+        return {**base, "state": "BOUND_VERIFICATION_CANDIDATE", "next_action": "prepare_registered_readback"}
+    if row.get("next_evidence_route") == "evidence_gap_review":
+        return {**base, "state": "ORIGINAL_EVIDENCE_GAP_REVIEW", "next_action": "review_original_evidence_gap"}
+    return {**base, "state": "ADDITIONAL_ACCEPTANCE_EVIDENCE_REQUIRED", "next_action": "discover_acceptance_evidence"}
+
+
+def _historical_learning_review(rows):
+    """Derive review knowledge from retained receipts, not a second event store.
+
+    Count verifier identities only once across grouped historical members.
+    These are descriptive observations, not policy training or proof reuse.
+    """
+    from collections import Counter
+    routes, states = Counter(), Counter()
+    receipts = {}
+    incomplete = 0
+    for row in rows:
+        eligibility = row.get("historical_settlement_eligibility", {})
+        states[eligibility.get("state", "UNOBSERVED")] += 1
+        routes[eligibility.get("next_action", "review_unclassified_evidence")] += 1
+        reconciliation = row.get("historical_verification_reconciliation", {})
+        if reconciliation and not reconciliation.get("scan_complete"):
+            incomplete += 1
+        for item in reconciliation.get("observations", []):
+            key = (item["verification_batch_id"], item["verification_job_id"], item["binding_sha256"])
+            receipts.setdefault(key, set()).add(item["state"])
+    outcomes = Counter(next(iter(values)) if len(values) == 1 else "CONFLICTING_ASSOCIATIONS"
+                       for values in receipts.values())
+    return {"contract": "registry.historical-learning-review.v1",
+            "scope": "complete_observed_unresolved_projection", "row_count": len(rows),
+            "eligibility_counts": dict(states), "next_action_counts": dict(routes),
+            "unique_retained_verifier_count": len(receipts), "verifier_outcome_counts": dict(outcomes),
+            "incomplete_index_row_count": incomplete,
+            "state": "INCOMPLETE_EVIDENCE_REVIEW" if incomplete else "REVIEW_AVAILABLE",
+            "persistent_source": "existing_batch_manifests_and_receipts",
+            "policy_changed": False, "historical_effect_verified": False,
+            "receipt_reuse_authorized": False, "settlement_authorized": False,
+            "automatic_retry": False}
+
+
 def _historical_evidence_rows(*, verification_requests=None):
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -5660,6 +5731,7 @@ def _historical_evidence_rows(*, verification_requests=None):
         reconciliation = observations.get(row["job_id"])
         if reconciliation is not None:
             row["historical_verification_reconciliation"] = reconciliation
+        row["historical_settlement_eligibility"] = _historical_settlement_eligibility(row)
     return rows
 
 
@@ -6408,7 +6480,8 @@ def historical_evidence_page(after="", limit=100, snapshot="", *, _verification_
             "next_after": page[-1]["job_id"] if len(rows) > limit else None,
             "snapshot": token, "snapshot_consistent": not after or bool(snapshot),
             "snapshot_total": len(first),
-            "verification_grouping": _historical_verification_groups(page)}
+            "verification_grouping": _historical_verification_groups(page),
+            "historical_learning_review": _historical_learning_review(first)}
 
 
 
