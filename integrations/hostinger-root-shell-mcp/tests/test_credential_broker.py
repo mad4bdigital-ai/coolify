@@ -36,7 +36,7 @@ class CredentialBrokerTests(unittest.TestCase):
             with self.assertRaisesRegex(broker.CredentialError, "^invalid_file$"):
                 broker.read_private_token(token)
             token.chmod(0o600)
-            for value in (b"", b"bad token", b"x"*4097, b"bad\\x00token", b"\\xff"):
+            for value in (b"", b"bad token", b"x"*4097, b"bad\x00token", b"\xff"):
                 token.write_bytes(value)
                 with self.assertRaisesRegex(broker.CredentialError, "^invalid_token$"):
                     broker.read_private_token(token)
