@@ -593,11 +593,40 @@ class SettlementDiscoveryCache:
 
     MAX_ENTRIES = 4096
     FULL_SCAN_EVERY = 4
+    ADAPTIVE_MAX_ENTRIES = 16384
+    ESTIMATED_ENTRY_BYTES = 2048
+    MEMORY_RESERVE_BYTES = 256 * 1024 * 1024
 
     def __init__(self):
         self.entries = {}
         self.cycles = 0
         self.root = None
+        self.adaptive_limit = None
+        self.budget_reason = "LEGACY_DEFAULT"
+
+    @property
+    def entry_limit(self):
+        return self.MAX_ENTRIES if self.adaptive_limit is None else self.adaptive_limit
+
+    def configure(self, compute):
+        """Bound optional hints by observed local memory, not worker admission."""
+        available = compute.get("available_memory_bytes") if isinstance(compute, dict) else None
+        if type(available) is not int or available < 0:
+            limit, reason = 0, "MEMORY_OBSERVATION_UNAVAILABLE"
+        elif available <= self.MEMORY_RESERVE_BYTES:
+            limit, reason = 0, "LOCAL_MEMORY_RESERVE"
+        else:
+            budget = (available - self.MEMORY_RESERVE_BYTES) // 64
+            limit = min(self.ADAPTIVE_MAX_ENTRIES, budget // self.ESTIMATED_ENTRY_BYTES)
+            reason = "BOUNDED_MEMORY_BUDGET"
+        self.adaptive_limit, self.budget_reason = limit, reason
+        if limit == 0:
+            self.entries.clear()
+        elif len(self.entries) > limit:
+            while len(self.entries) > limit:
+                self.entries.popitem()
+            # Rebuild after shrinking to release unused dictionary storage.
+            self.entries = {key: value for key, value in self.entries.items()}
 
     def begin(self, root):
         if self.root != root or self.cycles >= self.FULL_SCAN_EVERY - 1:
@@ -631,7 +660,7 @@ class SettlementDiscoveryCache:
         return False
 
     def remember(self, directory, before):
-        if (before is not None and len(self.entries) < self.MAX_ENTRIES
+        if (before is not None and len(self.entries) < self.entry_limit
                 and self.signature(directory) == before):
             self.entries[directory.name] = before
 
@@ -672,7 +701,7 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
-            signature = cache.signature(directory) if cache is not None else None
+            signature = cache.signature(directory) if cache is not None and cache.entry_limit else None
             if cache is not None:
                 if cache.matches(directory, signature):
                     report["discovery_unchanged"] += 1
@@ -712,6 +741,14 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None
                     report["persisted"] += 1
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
+    if cache is not None:
+        report["discovery_cache"] = {
+            "contract": "registry.discovery-cache-budget.v1",
+            "entry_limit": cache.entry_limit, "retained_entries": len(cache.entries),
+            "budget_reason": cache.budget_reason,
+            "estimated_entry_bytes": cache.ESTIMATED_ENTRY_BYTES,
+            "actual_memory_verified": False,
+        }
     return report
 
 
@@ -2230,14 +2267,19 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
         await asyncio.sleep(max(0, min(next_settlement, next_compaction) - time.monotonic()))
         if time.monotonic() >= next_settlement:
             try:
+                try:
+                    discovery.configure(await asyncio.to_thread(local_compute_capacity))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    discovery.configure({})
                 settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery)
                 compute = await asyncio.to_thread(local_compute_capacity)
                 settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
                 logging.getLogger(__name__).info(
-                    "local settlement records=%s next_seconds=%s reason=%s checked=%s unchanged=%s",
+                    "local settlement records=%s next_seconds=%s reason=%s checked=%s unchanged=%s cache_entries=%s cache_limit=%s cache_reason=%s",
                     settlement["persisted"], settlement_interval, reason,
-                    settlement["discovery_checked"], settlement["discovery_unchanged"])
+                    settlement["discovery_checked"], settlement["discovery_unchanged"],
+                    len(discovery.entries), discovery.entry_limit, discovery.budget_reason)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 settlement_interval = interval
                 logging.getLogger(__name__).warning(
