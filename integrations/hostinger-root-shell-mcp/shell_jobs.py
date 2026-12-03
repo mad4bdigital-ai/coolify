@@ -2246,8 +2246,13 @@ def _historical_evidence_rows():
     for row in rows:
         context = contexts.get(row["job_id"], {"state": "NO_BOUND_EXPECTATION"})
         row["historical_effect_context"] = context
-        if context["state"] == "WORKFLOW_IDENTITY_CONFLICT":
+        if context["state"] in ("WORKFLOW_IDENTITY_CONFLICT", "WORKFLOW_INDEX_UNAVAILABLE"):
             row["next_evidence_route"] = "record_integrity_review"
+        elif (context["state"] == "BOUND_READBACK_EXPECTATION"
+              and row["next_evidence_route"] == "independent_effect_readback_required"):
+            # Expose the exact existing expectation for operator review.
+            # Do not reopen a verifier, infer completion or issue a readback.
+            row["next_evidence_route"] = "bound_readback_expectation_review"
     return rows
 
 

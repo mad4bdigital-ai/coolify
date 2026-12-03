@@ -739,11 +739,28 @@ def historical_effect_contexts(rows):
                                    "plan_id": record["plan_id"], "revision": record["revision"],
                                    "task_id": task["id"], "phase": attempt["phase"],
                                    "batch_id": batch_id}
-                        if task["kind"] == "shell" and attempt["phase"] == "execute":
+                        verifier = None
+                        if task["kind"] == "shell":
                             verifier = task["verification"]
-                            context.update(state="BOUND_READBACK_EXPECTATION",
-                                           verification_operation=verifier["args"]["operation"],
-                                           expected_stdout_sha256=verifier["expected_stdout_sha256"])
+                        elif task["kind"] == "readback" and task.get("expected_stdout_sha256") is not None:
+                            verifier = {"args": task["args"],
+                                        "expected_stdout_sha256": task["expected_stdout_sha256"]}
+                        if verifier is not None:
+                            # Preserve exact verifier identity even when the
+                            # unresolved member is the verifier itself. A
+                            # predicate is not a receipt or proof of effect.
+                            context.update(
+                                state="BOUND_READBACK_EXPECTATION",
+                                verification_operation=verifier["args"]["operation"],
+                                verification_request_sha256=jobs._batch_request_digest(
+                                    _batch_identity("readback", verifier["args"])),
+                                expected_stdout_sha256=verifier["expected_stdout_sha256"],
+                                expectation_source="immutable_workflow_intent",
+                                expectation_role="effect_verifier" if task["kind"] == "shell" and attempt["phase"] == "execute"
+                                                 else "readback_acceptance",
+                                effect_verified=False,
+                                execution_authorized=False,
+                                automatic_retry=False)
                         contexts[job_id] = context
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # An incomplete scan must not certify uniqueness of a binding.

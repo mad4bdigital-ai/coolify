@@ -673,6 +673,12 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[batch]["state"], "BOUND_READBACK_EXPECTATION")
         self.assertEqual(result[batch]["verification_operation"], "core_version")
         self.assertEqual(result[batch]["expected_stdout_sha256"], DIGEST)
+        self.assertEqual(result[batch]["verification_request_sha256"],
+                         jobs._batch_request_digest(w._batch_identity("readback", READ)))
+        self.assertEqual(result[batch]["expectation_role"], "effect_verifier")
+        self.assertFalse(result[batch]["effect_verified"])
+        self.assertFalse(result[batch]["execution_authorized"])
+        self.assertFalse(result[batch]["automatic_retry"])
         self.assertNotIn("command", result[batch])
         self.assertEqual(w.historical_effect_contexts([{"job_id": "c"*32}]), {})
         for modified in ({**binding, "request_sha256": "0"*64}, {**binding, "member_count": 2}):
@@ -682,6 +688,28 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                          "WORKFLOW_IDENTITY_CONFLICT")
         self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
         self.assertEqual(len(self.calls), 1)
+
+    async def test_historical_readback_expectation_is_bound_before_observation(self):
+        task = {**read("a"), "expected_stdout_sha256": DIGEST}
+        self.create([task])
+        await self.advance()
+        batch = self.calls[0]
+        digest = jobs._batch_request_digest(w._batch_identity("readback", READ))
+        row = {"job_id": batch, "historical_batch_binding": {
+            "state": "BATCH_MEMBER_MATCHED", "batch_id": batch,
+            "request_sha256": digest, "member_count": 1}}
+        before = (w._directory(self.id) / "checkpoint.json").read_bytes()
+        result = w.historical_effect_contexts([row])[batch]
+        self.assertEqual(result["state"], "BOUND_READBACK_EXPECTATION")
+        self.assertEqual(result["expectation_role"], "readback_acceptance")
+        self.assertEqual(result["verification_request_sha256"], digest)
+        self.assertFalse(result["effect_verified"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
+        self.assertEqual(len(self.calls), 1)
+        with patch.object(w, "_workflow_records", side_effect=OSError("fixture")):
+            self.assertEqual(w.historical_effect_contexts([row])[batch]["state"],
+                             "WORKFLOW_INDEX_UNAVAILABLE")
 
     async def test_historical_batch_binding_checks_manifest_membership(self):
         batch, job = "a"*32, "b"*32
