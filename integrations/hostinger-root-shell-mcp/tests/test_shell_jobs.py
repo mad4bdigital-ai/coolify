@@ -685,6 +685,54 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.direct_result(job.name), before)
             self.assertEqual({n: (job / n).read_bytes() for n in receipts}, receipts)
 
+    def test_retention_discovery_shares_two_stream_reads_only_in_preview(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64,
+                        "legacy_receipt_store": "private_home"}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                "job_kind": "direct_shell", **identity})
+            shell_jobs._write(job / "input.json", identity)
+            raw = b"fixture-output"
+            for stream, value in (("stdout", raw), ("stderr", raw)):
+                (job / (stream + ".log")).write_bytes(value)
+                (job / (stream + ".prefix")).write_bytes(value)
+            shell_jobs._write(job / "local-drain.json", {
+                "contract": "registry.shell-job-local-drain.v1", "job_id": job.name,
+                "local_streams_drained": True, "local_process_exit_code": 0,
+                "remote_process_tree_verified": False,
+                "streams": {name: {"sha256": hashlib.sha256(value).hexdigest(), "bytes": len(value)}
+                            for name, value in (("stdout", raw), ("stderr", raw))}})
+            shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0,
+                "direct_output_bytes": {"stdout": len(raw), "stderr": len(raw)}})
+            os.utime(job / "result.json", (1, 1))
+            shell_jobs._write(job / "remote-receipt.json", {
+                "contract": "registry.remote-command-receipt.v1", "job_id": job.name,
+                "state": "REMOTE_EXIT_RECORDED", "command_sha256": "b"*64,
+                "invocation_id": "1"*32, "remote_command_exit_code": 0,
+                "application_effect_verified": False, "remote_process_tree_verified": False,
+                "automatic_retry": False})
+            scopes = []
+            original = shell_jobs.EvidenceReadScope
+            def observe(directory):
+                scope = original(directory)
+                scopes.append(scope)
+                return scope
+            with patch.object(shell_jobs, "EvidenceReadScope", side_effect=observe):
+                candidates = shell_jobs.local_compaction_candidates(86400)
+            self.assertEqual({item["stream"] for item in candidates}, {"stdout", "stderr"})
+            self.assertEqual(len(scopes), 1)
+            self.assertEqual(scopes[0].reads, 2)
+            self.assertEqual(scopes[0].hits, 2)
+            with self.assertRaisesRegex(ValueError, "compaction_requires_fresh_evidence"):
+                shell_jobs.compact_local_direct_output(job.name, apply=True, _read_scope=scopes[0])
+            # Recheck the real bytes independently after discovery.
+            (job / "stderr.prefix").write_bytes(b"changed")
+            self.assertEqual(shell_jobs.compact_local_direct_output(job.name, "stderr", True)["state"], "INELIGIBLE")
+            self.assertEqual(shell_jobs.compact_local_direct_output(job.name, "stdout", True)["state"], "COMPACTED")
+
     def test_local_compaction_cycle_preview_and_budget(self):
         candidates = [{"job_id": "a"*32, "stream": "stdout", "duplicate_bytes": 1024},
                       {"job_id": "b"*32, "stream": "stderr", "duplicate_bytes": 256}]
