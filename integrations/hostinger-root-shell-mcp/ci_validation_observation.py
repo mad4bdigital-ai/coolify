@@ -153,6 +153,24 @@ def compare(previous, current_context):
     return {"state": "FRESH_VALIDATION_REQUIRED", "reuse_authorized": False}
 
 
+def run_identity(root):
+    """Capture CI origin claims; independent API corroboration is still required."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return None
+    return {
+        "repository": os.environ.get("GITHUB_REPOSITORY"),
+        "repository_id": os.environ.get("GITHUB_REPOSITORY_ID"),
+        "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "event": os.environ.get("GITHUB_EVENT_NAME"),
+        "workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF"),
+        "workflow_sha": os.environ.get("GITHUB_WORKFLOW_SHA"),
+        "checkout_sha": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+        "github_sha": os.environ.get("GITHUB_SHA"),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
@@ -162,6 +180,10 @@ def main():
     result = unittest.TextTestRunner(verbosity=2, resultclass=ObservationResult).run(suite)
     after = source_context(ROOT)
     report = build_observation(before, after, result.observations, result.testsRun, result.wasSuccessful())
+    report["run_identity"] = run_identity(ROOT)
+    report["origin_independently_verified"] = False
+    report["observation_sha256"] = digest({k: v for k, v in report.items()
+                                          if k != "observation_sha256"})
     args.output.write_text(json.dumps(report, sort_keys=True), encoding="utf-8")
     print(json.dumps(report, sort_keys=True))
     # Preserve unittest's original failure behavior. Missing observations or
