@@ -235,6 +235,45 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs._settlement_publication_observation(
                 {"finished_at": "1970-01-01T00:00:02+00:00"}, "shutdown")["receipt_age_seconds"], 8)
 
+    def test_maintenance_pressure_backoff_is_bounded_and_resets(self):
+        for base, previous, state, expected in (
+            (300, 300, "RESOURCE_DEFERRED", 600),
+            (300, 600, "RESOURCE_DEFERRED", 1200),
+            (300, 1200, "RESOURCE_DEFERRED", 1200),
+            (300, 30, "RESOURCE_DEFERRED", 600),
+            (300, 1200, "COMPLETED", 300),
+            (300, 1200, "LOCK_BUSY", 300),
+            (300, 1200, "ERROR", 300),
+            (40000, 80000, "RESOURCE_DEFERRED", 86400),
+            (90000, 90000, "RESOURCE_DEFERRED", 90000),
+        ):
+            with self.subTest(base=base, previous=previous, state=state):
+                self.assertEqual(shell_jobs._maintenance_interval(base, previous, state), expected)
+
+    def test_maintenance_cycle_distinguishes_pressure_and_empty_completion(self):
+        cycle = {}
+        with patch.object(shell_jobs, "_optional_maintenance_slots", side_effect=[0, 1]):
+            self.assertIsNone(shell_jobs._run_optional_maintenance(lambda: None, _cycle=cycle))
+            self.assertEqual(cycle["state"], "RESOURCE_DEFERRED")
+            self.assertIsNone(shell_jobs._run_optional_maintenance(lambda: None, _cycle=cycle))
+            self.assertEqual(cycle["state"], "COMPLETED")
+        with shell_jobs._optional_maintenance_lock:
+            self.assertIsNone(shell_jobs._run_optional_maintenance(lambda: None, _cycle=cycle))
+            self.assertEqual(cycle["state"], "LOCK_BUSY")
+
+    def test_receipt_recovery_observation_marks_partial_pressure_deferral(self):
+        capacity = {"capacity_available": True, "local_active_worker_count": 0,
+                    "compute": {"effective_cpu_count": 4, "host_load_1m": 2,
+                                "available_memory_bytes": 1024**3}}
+        candidates = [(i, format(i+1, "032x"), 0) for i in range(4)]
+        cycle = {"state": "COMPLETED"}
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_optional_maintenance_slots", return_value=0), \
+             patch.object(shell_jobs, "_recover_receipt_once", return_value={"state": "RECOVERED"}):
+            self.assertEqual(len(shell_jobs.receipt_recovery_tick(4, _observation=cycle)), 2)
+            self.assertEqual(cycle["state"], "RESOURCE_DEFERRED")
+
     def test_settlement_schedule_idle_backoff_is_bounded(self):
         report = {"eligible": 0, "persisted": 0, "invalid": 0}
         compute = {"effective_cpu_count": 8, "host_load_1m": 2,
@@ -1046,7 +1085,9 @@ class DurableJobTests(unittest.TestCase):
             admit = Mock(side_effect=[True, False])
             with patch.object(shell_jobs, "remote_retention_candidates", return_value=candidates), \
                  patch.object(shell_jobs, "cleanup_remote_output", return_value={"state": "UNCONFIRMED"}) as clean:
-                reports = shell_jobs.remote_retention_tick(60, 2, _admit=admit)
+                cycle = {"state": "COMPLETED"}
+                reports = shell_jobs.remote_retention_tick(60, 2, _admit=admit, _observation=cycle)
+                self.assertEqual(cycle["state"], "RESOURCE_DEFERRED")
                 self.assertEqual(len(reports), 1)
                 clean.assert_called_once()
                 self.assertTrue((root / ("a"*32) / "retention-stdout.json").is_file())

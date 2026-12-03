@@ -1096,16 +1096,30 @@ def _optional_maintenance_slots():
     return slots
 
 
-def _run_optional_maintenance(callback, *args, **kwargs):
+def _run_optional_maintenance(callback, *args, _cycle=None, **kwargs):
     """One service-owned background cycle at a time; never wait for the lock."""
     if not _optional_maintenance_lock.acquire(blocking=False):
+        if _cycle is not None:
+            _cycle['state'] = 'LOCK_BUSY'
         return None
     try:
         if not _optional_maintenance_slots():
+            if _cycle is not None:
+                _cycle['state'] = 'RESOURCE_DEFERRED'
             return None
+        if _cycle is not None:
+            _cycle['state'] = 'COMPLETED'
         return callback(*args, **kwargs)
     finally:
         _optional_maintenance_lock.release()
+
+
+def _maintenance_interval(base, previous, state):
+    """Bound pressure backoff; normal cadence resumes after an admitted cycle."""
+    if state == 'RESOURCE_DEFERRED':
+        ceiling = max(base, min(86400, base * 4))
+        return min(ceiling, max(base, previous) * 2)
+    return base
 
 
 def local_dispatch_targets(capacity, max_parallel=None):
@@ -2325,7 +2339,7 @@ def _maintenance_wave_admission():
     return admit
 
 
-def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
+def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observation=None):
     """Readback-only recovery, bounded by operator budget and visible resources."""
     from concurrent.futures import ThreadPoolExecutor
     if (type(max_reads) is not int or max_reads < 1 or type(base_delay) is not int
@@ -2338,6 +2352,8 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     capacity = resource_status(include_compute=True, _include_advisory=False)
     workers = min(max_reads, _receipt_recovery_slots(capacity), len(candidates))
     if workers == 0:
+        if _observation is not None:
+            _observation['state'] = 'RESOURCE_DEFERRED'
         return []
     # The operator budget bounds total reads. Never enqueue the entire
     # batch: complete one wave, then recheck pressure before submitting more.
@@ -2347,11 +2363,12 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     while offset < len(pending):
         if offset:
             workers = min(workers, _optional_maintenance_slots())
+            if workers:
+                capacity = resource_status(include_compute=True, _include_advisory=False)
+                workers = min(workers, _receipt_recovery_slots(capacity))
             if not workers:
-                break
-            capacity = resource_status(include_compute=True, _include_advisory=False)
-            workers = min(workers, _receipt_recovery_slots(capacity))
-            if not workers:
+                if _observation is not None:
+                    _observation['state'] = 'RESOURCE_DEFERRED'
                 break
         wave = pending[offset:offset + workers]
         with ThreadPoolExecutor(max_workers=len(wave)) as pool:
@@ -2363,12 +2380,18 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
 
 async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay):
     """Service-owned recovery; no independent daemon or queue."""
+    delay = interval
     while True:
-        await asyncio.sleep(interval)
+        await asyncio.sleep(delay)
+        cycle = {}
         try:
-            await asyncio.to_thread(_run_optional_maintenance, receipt_recovery_tick, max_reads, base_delay, max_delay)
+            await asyncio.to_thread(_run_optional_maintenance, receipt_recovery_tick,
+                                    max_reads, base_delay, max_delay,
+                                    _cycle=cycle, _observation=cycle)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            cycle['state'] = 'ERROR'
             logging.getLogger(__name__).warning("receipt recovery deferred exception_type=%s", type(exc).__name__)
+        delay = _maintenance_interval(interval, delay, cycle.get('state'))
 
 
 def _remote_output_argv(argv, job_id, stream, offset, limit, retained_limit):
@@ -2738,15 +2761,16 @@ def settlement_schedule(base, previous, report, compute):
 
 
 async def local_compaction_loop(interval, min_age_seconds, max_streams):
-    """Reuse one service-owned loop; keep compaction on its original cadence."""
+    """Reuse one service-owned loop; use independent maintenance deadlines."""
     global _discovery_cache_observation
-    settlement_interval = interval
+    settlement_interval = compaction_interval = checkpoint_interval = interval
     discovery = SettlementDiscoveryCache()
     next_settlement = time.monotonic() + interval
-    next_compaction = next_settlement
+    next_compaction = next_checkpoint = next_settlement
     while True:
-        await asyncio.sleep(max(0, min(next_settlement, next_compaction) - time.monotonic()))
+        await asyncio.sleep(max(0, min(next_settlement, next_compaction, next_checkpoint) - time.monotonic()))
         if time.monotonic() >= next_settlement:
+            cycle = {}
             try:
                 try:
                     compute_before = await asyncio.to_thread(local_compute_capacity)
@@ -2757,9 +2781,9 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                 discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(_run_optional_maintenance, local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery,
-                                                     _admit=_maintenance_wave_admission())
+                                                     _admit=_maintenance_wave_admission(), _cycle=cycle)
                 if settlement is None:
-                    settlement_interval = interval
+                    settlement_interval = _maintenance_interval(interval, settlement_interval, cycle.get('state'))
                 else:
                     _discovery_cache_observation = {**settlement["discovery_cache"],
                         "observed_at": time.time(),
@@ -2768,7 +2792,11 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                         "checked": settlement["discovery_checked"],
                         "unchanged": settlement["discovery_unchanged"]}
                     compute = await asyncio.to_thread(local_compute_capacity)
-                    settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
+                    if settlement.get("resource_deferred") is True:
+                        reason = "RESOURCE_DEFERRED"
+                        settlement_interval = _maintenance_interval(interval, settlement_interval, reason)
+                    else:
+                        settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
                     logging.getLogger(__name__).info(
                         "local settlement records=%s next_seconds=%s reason=%s checked=%s unchanged=%s cache_entries=%s cache_limit=%s cache_reason=%s",
                         settlement["persisted"], settlement_interval, reason,
@@ -2781,21 +2809,31 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                     "local settlement deferred exception_type=%s", type(exc).__name__)
             next_settlement = time.monotonic() + settlement_interval
         if time.monotonic() >= next_compaction:
+            cycle = {}
             try:
                 report = await asyncio.to_thread(_run_optional_maintenance, local_compaction_tick,
                                                  min_age_seconds, max_streams, True,
-                                                 _admit=_maintenance_wave_admission())
+                                                 _admit=_maintenance_wave_admission(), _cycle=cycle)
+                if report is not None and report.get("resource_deferred") is True:
+                    cycle["state"] = "RESOURCE_DEFERRED"
                 if report is not None and report["attempted_streams"]:
                     logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
                                                     report["attempted_streams"],
                                                     report["logical_duplicate_bytes_reclaimed"])
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                cycle["state"] = "ERROR"
                 logging.getLogger(__name__).warning("local compaction deferred exception_type=%s", type(exc).__name__)
+            compaction_interval = _maintenance_interval(interval, compaction_interval, cycle.get("state"))
+            next_compaction = time.monotonic() + compaction_interval
+        if time.monotonic() >= next_checkpoint:
+            cycle = {}
             try:
-                await asyncio.to_thread(_run_optional_maintenance, persist_evidence_runtime_checkpoint)
+                await asyncio.to_thread(_run_optional_maintenance, persist_evidence_runtime_checkpoint, _cycle=cycle)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                cycle["state"] = "ERROR"
                 logging.getLogger(__name__).warning("evidence runtime checkpoint deferred exception_type=%s", type(exc).__name__)
-            next_compaction = time.monotonic() + interval
+            checkpoint_interval = _maintenance_interval(interval, checkpoint_interval, cycle.get("state"))
+            next_checkpoint = time.monotonic() + checkpoint_interval
 
 
 def remote_retention_candidates(min_age_seconds):
@@ -2843,13 +2881,17 @@ def remote_retention_candidates(min_age_seconds):
                                                item["job_id"], item["stream"]))
 
 
-def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None):
+def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None, _observation=None):
     """Bounded opt-in maintenance. Persist claims before remote side effects."""
     if type(min_age_seconds) is not int or min_age_seconds < 1 or type(max_streams) is not int or max_streams < 1:
         raise ValueError("invalid_remote_retention_settings")
     reports = []
     for item in remote_retention_candidates(min_age_seconds):
-        if len(reports) >= max_streams or (_admit is not None and not _admit()):
+        if len(reports) >= max_streams:
+            break
+        if _admit is not None and not _admit():
+            if _observation is not None:
+                _observation['state'] = 'RESOURCE_DEFERRED'
             break
         directory = _path(item["job_id"])
         marker = directory / ("retention-" + item["stream"] + ".json")
@@ -2881,14 +2923,19 @@ def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None):
 
 async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams):
     """Service-owned, serial, explicitly enabled maintenance; no retry of claims."""
+    delay = interval_seconds
     while True:
-        await asyncio.sleep(interval_seconds)
+        await asyncio.sleep(delay)
+        cycle = {}
         try:
             await asyncio.to_thread(_run_optional_maintenance, remote_retention_tick,
                                     min_age_seconds, max_streams,
-                                    _admit=_maintenance_wave_admission())
+                                    _admit=_maintenance_wave_admission(),
+                                    _cycle=cycle, _observation=cycle)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            cycle['state'] = 'ERROR'
             logging.getLogger(__name__).warning("remote retention deferred exception_type=%s", type(exc).__name__)
+        delay = _maintenance_interval(interval_seconds, delay, cycle.get('state'))
 
 
 def _resolve_systemd_backend(argv, key_name):
