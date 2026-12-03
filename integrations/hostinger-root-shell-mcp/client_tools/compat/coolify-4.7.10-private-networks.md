@@ -55,3 +55,29 @@ networks; the backend does not join oauth-private. Compose config validation
 does not start containers or prove effective runtime memberships.
 Full applicationParser integration with an isolated database, preview
 regressions, actual network membership, and release activation remain pending.
+
+## Observed disposable Docker topology — 2026-12-03 UTC
+
+The published network-render fixture was executed against the exact candidate
+digest in the pinned target image. The rendered service memberships were
+retained. For the runtime test only, all five networks were created as new
+project-scoped internal networks (including the synthetic base and destination
+networks in place of external networks). Three synthetic redis:7-alpine
+containers used temporary /data, no published ports, no live mounts, and no
+image pulls. This did not run the actual OAuth gateway or Registry backend.
+
+- Exact actual memberships: Redis 1, synthetic gateway 5, synthetic backend 4.
+- All five fixture networks: internal; no host port bindings.
+- Gateway to Redis: PONG by both service name and direct IP.
+- Backend to Redis: no PONG within 3 seconds by name (exit 143) or direct IP
+  (exit 1). This is a bounded negative observation, not a universal proof of
+  network isolation.
+- Fixture containers and networks removed; project-scoped inventory empty.
+- Successful durable job: d66fce0ffba445119905618257e85532.
+- First run 91202969b3734525a191c1295d5c34ed stopped at the negative probe
+  because its client wait timed out. Cleanup was independently verified before
+  the corrected fixture run. No original operation was replayed.
+
+These results qualify the tested membership block and isolated topology, not
+full applicationParser database integration, production network behavior,
+actual OAuth continuity, or activation authorization.
