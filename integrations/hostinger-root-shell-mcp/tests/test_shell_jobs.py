@@ -2053,6 +2053,45 @@ class DurableJobTests(unittest.TestCase):
             (job / "local-drain.json").symlink_to(drain)
             self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
+    def test_admission_capacity_defers_advisories_without_rescanning(self):
+        import cache_budget
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "queued"})
+            with patch.object(cache_budget, "advisory_cache_telemetry",
+                              wraps=cache_budget.advisory_cache_telemetry) as advisory, \
+                 patch.object(shell_jobs, "_reservation_record",
+                              wraps=shell_jobs._reservation_record) as observe:
+                capacity = shell_jobs.resource_status(include_compute=True, _include_advisory=False)
+                advisory.assert_not_called()
+                self.assertEqual(observe.call_count, 1)
+                self.assertEqual(capacity["pending_reservation_count"], 1)
+                self.assertNotIn("cache_learning_review", capacity)
+                before = dict(capacity)
+                self.assertIs(shell_jobs._complete_capacity_advisories(capacity), capacity)
+                self.assertEqual(observe.call_count, 1)
+                advisory.assert_called_once()
+                self.assertEqual({key: capacity[key] for key in before}, before)
+                self.assertIn("cache_learning_review", capacity)
+                shell_jobs._complete_capacity_advisories(capacity)
+                advisory.assert_called_once()
+
+    def test_capacity_rejection_keeps_advisory_diagnostics(self):
+        import cache_budget
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 0, "f_frsize": 4096})()), \
+             patch.object(shell_jobs.subprocess, "Popen") as spawn, \
+             patch.object(cache_budget, "advisory_cache_telemetry",
+                          wraps=cache_budget.advisory_cache_telemetry) as advisory:
+            result = shell_jobs.start([sys.executable, "-c", "print('fixture')"], 10, "test-key")
+            self.assertEqual(result["error"], "insufficient_job_storage")
+            self.assertFalse(result["capacity"]["capacity_available"])
+            self.assertIn("cache_learning_review", result["capacity"])
+            self.assertIn("evidence_runtime_metrics", result["capacity"])
+            advisory.assert_called_once()
+            spawn.assert_not_called()
+
     def test_resource_status_accounts_for_replacement_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 100, "f_frsize": 4096})()):
