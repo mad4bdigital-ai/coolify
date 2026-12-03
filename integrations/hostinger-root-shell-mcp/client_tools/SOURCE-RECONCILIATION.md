@@ -20,3 +20,17 @@ Run the isolated regression suite with:
 ```sh
 python -m unittest discover -s tests -p 'test_source_reconciliation.py' -v
 ```
+
+## Catalog-bound validation planning
+
+Use `source_reconciliation_plan.py` to convert observations into a deduplicated advisory test queue. The catalog is read as an immutable regular Git blob from the exact target commit. Field names, test globs and catalog location come from the caller or the existing domain adapter, not a built-in repository list.
+
+```sh
+python client_tools/source_reconciliation_plan.py "$REPOSITORY" "$TARGET_REF" \
+  --observation "$OBSERVATION" --catalog-path "$CATALOG_PATH" \
+  --collection "$COLLECTION" --source-field "$SOURCE_FIELD" \
+  --tests-field "$TESTS_FIELD" --blob-field "$BLOB_FIELD" \
+  --test-glob "$TEST_GLOB" --checkpoint "$PLAN_CHECKPOINT"
+```
+
+A catalog mapping to the exact current source blob is distinguished from historical mappings and literal basename references. All remain review candidates. The plan binds each test to its tracked path, blob and exact target commit, deduplicates shared tests, and reports missing mappings and unavailable catalog tests. It neither runs candidate files nor claims that a discovered test covers the changed behavior. Invocation parameters, dependencies and actual acceptance receipts still require qualification through the existing workflow and domain runner. No required CI check is skipped.
