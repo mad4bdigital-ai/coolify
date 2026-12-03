@@ -47,6 +47,9 @@ def prepare(source, target):
 
     native = (source / JOB).read_text(encoding="utf-8")
     target_job = job.read_text(encoding="utf-8")
+    # Preserve the common native hold before deployment and restart execution.
+    target_job = replace_once(target_job, "            $this->validateDeploymentEnvironmentVariableKeys();\n",
+        "            $this->enforce_registry_deployment_interlock();\n            $this->validateDeploymentEnvironmentVariableKeys();\n")
     # Preserve target image scanning, build environment, and deployment phase.
     preflight_anchor = "        $this->save_runtime_environment_variables();\n\n        $this->pull_docker_compose_images();\n        $this->imageScan()->applyComposeStartPins();"
     target_job = replace_once(target_job, preflight_anchor,

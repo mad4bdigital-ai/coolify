@@ -355,6 +355,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         try {
+            $this->enforce_registry_deployment_interlock();
             $this->validateDeploymentEnvironmentVariableKeys();
             $this->ensureRegistryImageForMultipleServers();
             $this->warnAboutVolumesOnMultipleServers();
@@ -1275,6 +1276,49 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         } catch (\Throwable) {
             throw new DeploymentException('Protected OAuth volume consumer check failed: conflicting or unverified consumers. Existing containers have not been stopped by this deployment.');
         }
+    }
+
+    /**
+     * Explicit operator opt-in for the protected Registry application.
+     * This first native interlock is hold-only: a local drain observation
+     * is not a remote-settlement certificate or a release authorization.
+     * Run before any deployment/restart action, independent of queue origin.
+     */
+    private function enforce_registry_deployment_interlock(): void
+    {
+        $required = $this->application->environment_variables()
+            ->where('key', 'REGISTRY_DEPLOYMENT_DRAIN_REQUIRED')->exists();
+        if (! $required) {
+            return;
+        }
+
+        $reason = 'deployment_observation_unavailable';
+        try {
+            $candidate = (string) $this->commit;
+            if (! preg_match('/\A[a-f0-9]{40}\z/D', $candidate)) {
+                $reason = 'exact_candidate_required';
+            } else {
+                $project = $this->application->uuid;
+                $list = 'docker ps --no-trunc --filter '.escapeshellarg('label=com.docker.compose.project='.$project)
+                    .' --filter '.escapeshellarg('label=com.docker.compose.service=shell-mcp')
+                    .' --filter '.escapeshellarg('label=coolify.applicationUuid='.$project)." --format '{{.ID}}'";
+                $id = instant_remote_process([$list], $this->mainServer, timeout: 15);
+                if (is_string($id) && preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                    $script = 'import json; from adaptive_workflow import deployment_observation; d=deployment_observation(); print(json.dumps({k:d.get(k) for k in ("contract","deployment_admission_fence","direct_execution","active_jobs_observed","active_workflow_tasks","execution_continuity","execution_evidence_debt","remote_process_tree_verified")}))';
+                    $raw = instant_remote_process(['docker exec '.escapeshellarg($id).' python -c '.escapeshellarg($script)], $this->mainServer, timeout: 30);
+                    if (is_string($raw) && strlen($raw) <= 65536
+                        && instant_remote_process([$list], $this->mainServer, timeout: 15) === $id) {
+                        $reason = \App\Support\ComposeExternalVolumePreflight::registryDeploymentHoldReason(
+                            json_decode($raw, true, flags: JSON_THROW_ON_ERROR), $candidate);
+                    }
+                }
+            }
+        } catch (\Throwable) {
+            // Never log raw observations, configuration, paths or credentials.
+            $reason = 'deployment_observation_unavailable';
+        }
+
+        throw new DeploymentException('Registry deployment interlock: '.$reason.'. No container replacement has been initiated by this job.');
     }
 
     private function pull_docker_compose_images(): void

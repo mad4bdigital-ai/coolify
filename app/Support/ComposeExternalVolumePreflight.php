@@ -226,6 +226,47 @@ final class ComposeExternalVolumePreflight
         return $name;
     }
 
+    /**
+     * Classify only. This increment deliberately has no release path:
+     * local observations cannot authorize deployment or establish remote
+     * settlement, even when every reported flag happens to be true.
+     */
+    public static function registryDeploymentHoldReason(mixed $report, string $candidate): string
+    {
+        if (! preg_match('/\A[a-f0-9]{40}\z/D', $candidate)) {
+            return 'exact_candidate_required';
+        }
+        if (! is_array($report) || ($report['contract'] ?? null) !== 'registry.deployment-observation.v1') {
+            return 'deployment_observation_unavailable';
+        }
+        $fence = $report['deployment_admission_fence'] ?? null;
+        if (! is_array($fence) || ($fence['state'] ?? null) !== 'PAUSED') {
+            return 'deployment_fence_not_paused';
+        }
+        if (($fence['candidate_sha'] ?? null) !== $candidate) {
+            return 'deployment_candidate_mismatch';
+        }
+        $direct = $report['direct_execution'] ?? null;
+        $continuity = $report['execution_continuity'] ?? null;
+        $debt = $report['execution_evidence_debt'] ?? null;
+        if (! is_array($direct) || ($direct['state'] ?? null) !== 'NO_MARKERS_OBSERVED'
+            || ($direct['outstanding_count'] ?? null) !== 0
+            || ($report['active_jobs_observed'] ?? null) !== 0
+            || ($report['active_workflow_tasks'] ?? null) !== 0
+            || ! is_array($continuity) || ($continuity['local_observation_complete'] ?? null) !== true) {
+            return 'local_execution_unsettled_or_unverified';
+        }
+        if (! is_array($debt) || ($debt['state'] ?? null) !== 'NO_LOCAL_GAPS_OBSERVED') {
+            return 'unresolved_execution_evidence';
+        }
+        if (($continuity['remote_settlement_verified'] ?? null) !== true
+            || ($report['remote_process_tree_verified'] ?? null) !== true) {
+            return 'remote_settlement_unverified';
+        }
+
+        return 'release_interlock_not_qualified';
+    }
+
     /** Replace only the unresolved declaration, not an operator choice. */
     public static function bindMountedRegistryState(array $compose, string $name): array
     {

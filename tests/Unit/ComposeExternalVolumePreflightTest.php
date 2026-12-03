@@ -132,3 +132,39 @@ test('generated binding only replaces the unresolved protected state declaration
         ->and($bound['services'])->toBe($config['services']);
     expect(fn () => ComposeExternalVolumePreflight::bindMountedRegistryState($bound, 'other-state'))->toThrow(InvalidArgumentException::class);
 });
+
+
+test('native registry interlock refuses missing fence, mismatched candidate and unsettled execution', function () {
+    $sha = str_repeat('a', 40);
+    $report = [
+        'contract' => 'registry.deployment-observation.v1',
+        'deployment_admission_fence' => ['state' => 'PAUSED', 'candidate_sha' => $sha],
+        'direct_execution' => ['state' => 'NO_MARKERS_OBSERVED', 'outstanding_count' => 0],
+        'active_jobs_observed' => 0,
+        'active_workflow_tasks' => 0,
+        'execution_continuity' => ['local_observation_complete' => true, 'remote_settlement_verified' => false],
+        'execution_evidence_debt' => ['state' => 'NO_LOCAL_GAPS_OBSERVED'],
+        'remote_process_tree_verified' => false,
+    ];
+    expect(ComposeExternalVolumePreflight::registryDeploymentHoldReason(null, $sha))->toBe('deployment_observation_unavailable')
+        ->and(ComposeExternalVolumePreflight::registryDeploymentHoldReason($report, 'HEAD'))->toBe('exact_candidate_required')
+        ->and(ComposeExternalVolumePreflight::registryDeploymentHoldReason($report, str_repeat('b', 40)))->toBe('deployment_candidate_mismatch')
+        ->and(ComposeExternalVolumePreflight::registryDeploymentHoldReason(array_replace($report, ['deployment_admission_fence' => ['state' => 'OPEN']]), $sha))->toBe('deployment_fence_not_paused')
+        ->and(ComposeExternalVolumePreflight::registryDeploymentHoldReason(array_replace($report, ['active_jobs_observed' => 1]), $sha))->toBe('local_execution_unsettled_or_unverified')
+        ->and(ComposeExternalVolumePreflight::registryDeploymentHoldReason(array_replace($report, ['execution_evidence_debt' => ['state' => 'UNRESOLVED']]), $sha))->toBe('unresolved_execution_evidence')
+        ->and(ComposeExternalVolumePreflight::registryDeploymentHoldReason($report, $sha))->toBe('remote_settlement_unverified');
+    $report['execution_continuity']['remote_settlement_verified'] = true;
+    $report['remote_process_tree_verified'] = true;
+    $report['deployment_authorized'] = true;
+    expect(ComposeExternalVolumePreflight::registryDeploymentHoldReason($report, $sha))->toBe('release_interlock_not_qualified');
+});
+
+test('native interlock precedes deployment and restart execution for opt-in applications', function () {
+    $source = file_get_contents(dirname(__DIR__, 2).'/app/Jobs/ApplicationDeploymentJob.php');
+    $handle = strpos($source, 'public function handle(): void');
+    $guard = strpos($source, '$this->enforce_registry_deployment_interlock();', $handle);
+    $deploy = strpos($source, '$this->decide_what_to_do();', $handle);
+    expect($guard)->not->toBeFalse()->and($deploy)->not->toBeFalse()->and($guard)->toBeLessThan($deploy)
+        ->and($source)->toContain("->where('key', 'REGISTRY_DEPLOYMENT_DRAIN_REQUIRED')->exists()")
+        ->and($source)->toContain("throw new DeploymentException('Registry deployment interlock:");
+});
