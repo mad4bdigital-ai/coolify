@@ -144,6 +144,38 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn(child, shell_jobs._owned_workers)
         self.assertEqual(child.returncode, 0)
 
+    def test_owned_worker_exit_triggers_only_its_settlement(self):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        job_id = "a" * 32
+        with patch.object(shell_jobs, "local_settlement_tick", return_value={}) as settle:
+            shell_jobs._retain_worker(child, job_id)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with shell_jobs._worker_condition:
+                    if child not in shell_jobs._owned_workers:
+                        break
+                time.sleep(.02)
+            with shell_jobs._worker_condition:
+                self.assertNotIn(child, shell_jobs._owned_workers)
+                self.assertNotIn(child, shell_jobs._owned_worker_jobs)
+            settle.assert_called_once_with(1, True, job_id=job_id)
+        self.assertEqual(child.returncode, 0)
+
+    def test_targeted_settlement_does_not_scan_unrelated_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            other = Path(tmp) / ("b" * 32)
+            job.mkdir()
+            other.mkdir()
+            with patch.object(shell_jobs, "_local_settlement_inputs",
+                              side_effect=ValueError("fixture")) as inputs:
+                report = shell_jobs.local_settlement_tick(1, True, job_id=job.name)
+                inputs.assert_called_once_with(job)
+            self.assertEqual(report["persisted"], 0)
+            self.assertFalse(report["remote_execution_verified"])
+            self.assertFalse(report["automatic_retry"])
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
