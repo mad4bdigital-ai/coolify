@@ -324,11 +324,11 @@ class DurableJobTests(unittest.TestCase):
     def test_adaptive_discovery_budget_expands_and_shrinks(self):
         cache = shell_jobs.SettlementDiscoveryCache()
         cache.configure({"available_memory_bytes": 2 * 1024**3})
-        self.assertEqual(cache.entry_limit, 14336)
+        self.assertEqual(cache.entry_limit, 11468)
         cache.configure({"available_memory_bytes": 64 * 1024**3})
         self.assertEqual(cache.entry_limit, 16384)
         cache.entries = {str(i): ("fixture",) for i in range(50)}
-        cache.configure({"available_memory_bytes": 256 * 1024**2 + 10 * 64 * 2048})
+        cache.configure({"available_memory_bytes": 256 * 1024**2 + 10 * 80 * 2048})
         self.assertEqual(cache.entry_limit, 10)
         self.assertEqual(len(cache.entries), 10)
         for value in (None, -1, True, 1.5, 0, 256 * 1024**2):
@@ -344,7 +344,7 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "completed"})
                 shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "completed"})
             cache = shell_jobs.SettlementDiscoveryCache()
-            cache.configure({"available_memory_bytes": 256 * 1024**2 + 2 * 64 * 2048})
+            cache.configure({"available_memory_bytes": 256 * 1024**2 + 2 * 80 * 2048})
             first = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
             self.assertEqual(first["discovery_cache"]["retained_entries"], 2)
             second = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)

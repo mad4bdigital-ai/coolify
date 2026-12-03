@@ -126,10 +126,10 @@ def _normalized_python_source(raw):
     return ast.dump(ast.parse(raw), annotate_fields=True, include_attributes=False)
 
 
-from functools import lru_cache
+from cache_budget import SOURCE_MEMO
 
 
-@lru_cache(maxsize=64)
+@SOURCE_MEMO.memoize
 def _python_source_observation(raw):
     """Cache only content-keyed static observations, never file metadata."""
     import ast
@@ -146,7 +146,7 @@ def _python_source_observation(raw):
     return digest, tuple(sorted(imports))
 
 
-@lru_cache(maxsize=64)
+@SOURCE_MEMO.memoize
 def _python_symbol_observation(raw):
     """Index unique top-level function bodies and shared module context.
 
@@ -173,7 +173,7 @@ def _python_symbol_observation(raw):
     return digest(shared), tuple(sorted(functions.items()))
 
 
-@lru_cache(maxsize=64)
+@SOURCE_MEMO.memoize
 def _python_reference_observation(raw):
     """Collect candidate references, not a complete Python call graph."""
     import ast

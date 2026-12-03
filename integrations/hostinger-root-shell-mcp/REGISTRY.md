@@ -788,3 +788,19 @@ See [deployment continuity evidence and phased design](DEPLOYMENT-CONTINUITY.md)
 ### Unified closure program
 
 See [the eight-track closure plan](CLOSURE-PLAN.md). Manual receipt recovery now participates in the same per-job recovery lock and durable cooldown as scheduled recovery. A deferred observation is not an execution failure and does not justify replay. Existing validated remote receipts are reused without another SSH request.
+
+
+### Shared advisory cache budget
+
+The existing periodic settlement maintenance loop allocates a combined estimated
+budget from visible local memory headroom (one sixty-fourth of bytes above a
+256 MiB reserve, capped at 40 MiB). Four fifths fund static settlement discovery
+hints (up to 16,384 entries); one fifth funds exact-content static Python source
+memoization shared across all three source observation functions. Before the
+first periodic observation, the source memo has an 8 MiB estimated ceiling and
+the discovery cache retains its legacy 4,096-entry default. Unknown or low
+memory disables these optional caches at the next budget refresh. Eviction
+does not change source analysis, receipt validation, full-scan cadence or
+execution policy. Estimates are not allocator/RSS measurements. The short-lived
+JSON projection cache and other process instances remain outside this shared
+budget; this is not a container-wide memory quota.

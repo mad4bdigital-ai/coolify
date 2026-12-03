@@ -610,16 +610,11 @@ class SettlementDiscoveryCache:
 
     def configure(self, compute):
         """Bound optional hints by observed local memory, not worker admission."""
-        available = compute.get("available_memory_bytes") if isinstance(compute, dict) else None
-        if type(available) is not int or available < 0:
-            limit, reason = 0, "MEMORY_OBSERVATION_UNAVAILABLE"
-        elif available <= self.MEMORY_RESERVE_BYTES:
-            limit, reason = 0, "LOCAL_MEMORY_RESERVE"
-        else:
-            budget = (available - self.MEMORY_RESERVE_BYTES) // 64
-            limit = min(self.ADAPTIVE_MAX_ENTRIES, budget // self.ESTIMATED_ENTRY_BYTES)
-            reason = "BOUNDED_MEMORY_BUDGET"
-        self.adaptive_limit, self.budget_reason = limit, reason
+        from cache_budget import cache_budget_plan
+        plan = cache_budget_plan(compute)
+        limit = min(self.ADAPTIVE_MAX_ENTRIES,
+                    plan["discovery_bytes"] // self.ESTIMATED_ENTRY_BYTES)
+        self.adaptive_limit, self.budget_reason = limit, plan["reason"]
         if limit == 0:
             self.entries.clear()
         elif len(self.entries) > limit:
@@ -2268,9 +2263,12 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
         if time.monotonic() >= next_settlement:
             try:
                 try:
-                    discovery.configure(await asyncio.to_thread(local_compute_capacity))
+                    compute_before = await asyncio.to_thread(local_compute_capacity)
                 except (OSError, ValueError, TypeError, AttributeError):
-                    discovery.configure({})
+                    compute_before = {}
+                from cache_budget import SOURCE_MEMO, cache_budget_plan
+                SOURCE_MEMO.configure(cache_budget_plan(compute_before)["source_bytes"])
+                discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery)
                 compute = await asyncio.to_thread(local_compute_capacity)
