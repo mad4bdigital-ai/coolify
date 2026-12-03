@@ -1405,7 +1405,7 @@ def main():
                 try:
                     from shell_jobs import local_settlement_tick, _resource_setting
                     limit = _resource_setting("SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK", 16, 1, 1000)
-                    settlement = local_settlement_tick(limit, True)
+                    settlement = local_settlement_tick(limit, True, trigger="shutdown")
                     logging.getLogger(__name__).info("registry_shutdown_settlement %s", settlement)
                 except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                     logging.getLogger(__name__).warning(
