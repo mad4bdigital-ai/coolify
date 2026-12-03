@@ -251,7 +251,8 @@ def _load(directory):
                 binding = bindings[task["id"]]
                 if (not isinstance(binding, dict) or set(binding) not in (
                         {"task_sha256", "acceptance_sha256"},
-                        {"task_sha256", "acceptance_sha256", "implementation_sha256"})
+                        {"task_sha256", "acceptance_sha256", "implementation_sha256"},
+                        {"task_sha256", "acceptance_sha256", "implementation_sha256", "source_evidence_sha256"})
                         or ("implementation_sha256" in binding and
                             (not isinstance(binding["implementation_sha256"], str)
                              or not re.fullmatch(r"[0-9a-f]{64}", binding["implementation_sha256"])))
@@ -259,6 +260,7 @@ def _load(directory):
                         or not isinstance(binding["acceptance_sha256"], str)
                         or not re.fullmatch(r"[0-9a-f]{64}", binding["acceptance_sha256"])):
                     raise ValueError
+        _validate_source_evidence(record)
         for task in tasks:
             name = task["id"]
             node = nodes[name]
@@ -405,16 +407,75 @@ def _task_implementation_fingerprint(task):
     return acceptance_implementation_fingerprint(args["operation"])
 
 
-def _acceptance_binding(task):
+def _task_source_key(task):
+    if task["kind"] == "native":
+        return "native", task["args"]["operation"]
+    args = task["verification"]["args"] if task["kind"] == "shell" else task["args"]
+    return "readback", args["operation"]
+
+
+def _task_source_evidence(task):
+    kind, operation = _task_source_key(task)
+    if kind == "native":
+        from native_operations import acceptance_implementation_snapshot
+    else:
+        from readback_operations import acceptance_implementation_snapshot
+    snapshot = acceptance_implementation_snapshot(operation)
+    # Keep hashes and the derived candidate graph, not all intermediate AST references.
+    return {**snapshot, "sources": {
+        name: {key: value for key, value in item.items() if key != "references"}
+        for name, item in snapshot["sources"].items()}}
+
+
+def _validate_source_evidence(record):
+    from readback_operations import _implementation_digest
+    bindings = record.get("acceptance_bindings", {})
+    evidence = record.get("acceptance_source_evidence", {})
+    if not isinstance(evidence, dict):
+        raise ValueError("invalid_source_evidence")
+    referenced = set()
+    for binding in bindings.values():
+        if "source_evidence_sha256" not in binding:
+            continue
+        key = binding["source_evidence_sha256"]
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise ValueError("invalid_source_evidence")
+        snapshot = evidence[key]
+        if (snapshot["implementation_sha256"] != binding["implementation_sha256"]):
+            raise ValueError("invalid_source_evidence")
+        referenced.add(key)
+    if referenced != set(evidence):
+        raise ValueError("invalid_source_evidence")
+    for key, snapshot in evidence.items():
+        if (not isinstance(snapshot, dict) or _digest(snapshot) != key
+                or snapshot.get("contract") != "registry.acceptance-symbol-observation.v1"
+                or snapshot["implementation_sha256"] != _implementation_digest(
+                    {name: item["sha256"] for name, item in snapshot["sources"].items()})):
+            raise ValueError("invalid_source_evidence")
+
+
+def _acceptance_binding(task, snapshot):
     return {"task_sha256": _digest(task), "acceptance_sha256": _task_acceptance_contract(task),
-            "implementation_sha256": _task_implementation_fingerprint(task)}
+            "implementation_sha256": snapshot["implementation_sha256"],
+            "source_evidence_sha256": _digest(snapshot)}
 
 
 def _acceptance_bindings(record, tasks, *, append=False):
     bindings = dict(record.get("acceptance_bindings", {})) if append else {}
-    bindings.update({task["id"]: _acceptance_binding(task) for task in tasks})
+    evidence = dict(record.get("acceptance_source_evidence", {})) if append else {}
+    observed = {}
+    for task in tasks:
+        key = _task_source_key(task)
+        if key not in observed:
+            observed[key] = _task_source_evidence(task)
+        snapshot = observed[key]
+        binding = _acceptance_binding(task, snapshot)
+        evidence.setdefault(binding["source_evidence_sha256"], snapshot)
+        bindings[task["id"]] = binding
     record["acceptance_bindings"] = bindings
     record["acceptance_bindings_sha256"] = _digest(bindings)
+    record["acceptance_source_evidence"] = evidence
+    _validate_source_evidence(record)
 
 
 def _acceptance_contract_state(record, task):
@@ -593,7 +654,35 @@ def _view(record):
 
 
 def inspect(plan_id):
-    return _view(_load(_directory(plan_id)))
+    record = _load(_directory(plan_id))
+    view = _view(record)
+    return {**view, "acceptance_source_review": _source_review(record, view["acceptance_contract_states"])}
+
+
+def _source_review(record, states):
+    """Compare saved source evidence without modifying intent, bindings or claims."""
+    from readback_operations import classify_source_changes
+    results, current = {}, {}
+    for task in record["intent"]["tasks"]:
+        name = task["id"]
+        binding = record.get("acceptance_bindings", {}).get(name, {})
+        key = binding.get("source_evidence_sha256")
+        if key is None:
+            results[name] = {"state": "HISTORICAL_SOURCE_EVIDENCE_UNAVAILABLE"}
+            continue
+        if states[name] == "MATCH":
+            results[name] = {"state": "BOUND_SOURCE_MATCH", "source_evidence_sha256": key}
+            continue
+        try:
+            source_key = _task_source_key(task)
+            if source_key not in current:
+                current[source_key] = _task_source_evidence(task)
+            comparison = classify_source_changes(record["acceptance_source_evidence"][key], current[source_key])
+            results[name] = {**comparison, "source_evidence_sha256": key,
+                             "acceptance_contract_state": states[name]}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError):
+            results[name] = {"state": "CURRENT_SOURCE_UNAVAILABLE", "source_evidence_sha256": key}
+    return results
 
 
 def maintain_retention(min_age_seconds=86400, apply=False):

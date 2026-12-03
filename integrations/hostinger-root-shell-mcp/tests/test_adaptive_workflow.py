@@ -727,10 +727,51 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         directory = w._directory(self.id)
         record = w._load(directory)
         record["acceptance_bindings"]["a"].pop("implementation_sha256")
+        record["acceptance_bindings"]["a"].pop("source_evidence_sha256")
+        record.pop("acceptance_source_evidence")
         record["acceptance_bindings_sha256"] = w._digest(record["acceptance_bindings"])
         w._save(directory, record)
         self.assertEqual(w.inspect(self.id)["acceptance_contract_states"]["a"], "MATCH_DECLARED_ONLY")
         self.assertNotIn("implementation_sha256", w._load(directory)["acceptance_bindings"]["a"])
+
+    def test_source_evidence_deduplicates_and_preserves_extension_baselines(self):
+        self.create([read("a"), read("b")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        original = record["acceptance_source_evidence"]
+        self.assertEqual(len(original), 1)
+        key = record["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        self.assertEqual(record["acceptance_bindings"]["b"]["source_evidence_sha256"], key)
+        self.assertEqual(w.inspect(self.id)["acceptance_source_review"]["a"]["state"], "BOUND_SOURCE_MATCH")
+        w.extend(self.id, "b"*32, 0, [read("c")], CATALOG)
+        after = w._load(directory)
+        self.assertEqual(after["acceptance_source_evidence"], original)
+        self.assertEqual(after["acceptance_bindings"]["a"], record["acceptance_bindings"]["a"])
+        self.assertEqual(after["acceptance_bindings"]["c"]["source_evidence_sha256"], key)
+
+    def test_source_evidence_rejects_tampering_and_missing_baseline(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        key = record["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        record["acceptance_source_evidence"][key]["candidate_graph"]["complete"] = True
+        w._save(directory, record)
+        with self.assertRaisesRegex(ValueError, "workflow_checkpoint_invalid"):
+            w._load(directory)
+        record["acceptance_source_evidence"].clear()
+        w._save(directory, record)
+        with self.assertRaisesRegex(ValueError, "workflow_checkpoint_invalid"):
+            w._load(directory)
+
+    def test_source_review_preserves_original_evidence_on_drift(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        before = w._load(directory)
+        with patch.object(w, "_task_implementation_fingerprint", return_value="0"*64):
+            result = w.inspect(self.id)
+        self.assertEqual(result["acceptance_contract_states"]["a"], "CHANGED")
+        self.assertFalse(result["acceptance_source_review"]["a"]["dispatch_authorized"])
+        self.assertEqual(w._load(directory), before)
 
     def test_python_source_normalization_preserves_code_changes(self):
         from readback_operations import _normalized_python_source
@@ -855,6 +896,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         record = w._load(directory)
         record.pop("acceptance_bindings")
         record.pop("acceptance_bindings_sha256")
+        record.pop("acceptance_source_evidence")
         w._save(directory, record)
         report = w.extend(self.id, "b"*32, 0, [read("b")], CATALOG)
         self.assertEqual(report["acceptance_contract_states"], {"a": "LEGACY_UNBOUND", "b": "MATCH"})
