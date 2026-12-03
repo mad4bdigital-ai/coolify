@@ -983,6 +983,53 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual([item[1] for item in shell_jobs._receipt_recovery_candidates(1000)],
                              ["a"*32, "b"*32, "c"*32])
 
+    def test_optional_background_slots_do_not_force_a_worker(self):
+        compute = {"effective_cpu_count": 8, "available_memory_bytes": 1024**3}
+        for load in (8, 9, 7.5, None, float("nan"), float("inf"), True, -1):
+            with self.subTest(load=load):
+                self.assertEqual(shell_jobs.optional_background_slots(dict(compute, host_load_1m=load)), 0)
+        self.assertEqual(shell_jobs.optional_background_slots(dict(compute, host_load_1m=6)), 2)
+        self.assertEqual(shell_jobs.optional_background_slots(dict(compute, host_load_1m=0,
+                         available_memory_bytes=128*1024**2)), 2)
+
+    def test_optional_background_gate_defers_and_reuses_existing_cycle(self):
+        compute = {"effective_cpu_count": 8, "host_load_1m": 8, "available_memory_bytes": 1024**3}
+        with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+             patch.object(shell_jobs, "local_compaction_tick", return_value={"attempted_streams": 0}) as tick:
+            self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 60, 2, True))
+            tick.assert_not_called()
+            compute["host_load_1m"] = 1
+            self.assertEqual(shell_jobs._run_optional_maintenance(tick, 60, 2, True), {"attempted_streams": 0})
+            tick.assert_called_once_with(60, 2, True)
+
+    def test_optional_background_cycles_do_not_overlap(self):
+        compute = {"effective_cpu_count": 8, "host_load_1m": 1, "available_memory_bytes": 1024**3}
+        with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+             patch.object(shell_jobs, "receipt_recovery_tick") as tick:
+            self.assertTrue(shell_jobs._optional_maintenance_lock.acquire(False))
+            try:
+                self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 4))
+                tick.assert_not_called()
+            finally:
+                shell_jobs._optional_maintenance_lock.release()
+
+    def test_optional_background_lock_releases_on_exception(self):
+        compute = {"effective_cpu_count": 8, "host_load_1m": 1, "available_memory_bytes": 1024**3}
+        with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+             patch.object(shell_jobs, "receipt_recovery_tick", side_effect=ValueError("fixture")) as tick:
+            with self.assertRaisesRegex(ValueError, "fixture"):
+                shell_jobs._run_optional_maintenance(tick, 4)
+            self.assertEqual(shell_jobs._run_optional_maintenance(lambda: "next"), "next")
+
+    def test_receipt_recovery_defers_when_cpu_has_no_spare_slot(self):
+        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+                    "host_load_1m": 4, "available_memory_bytes": 1024**3}}
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=[(0, "a"*32, 0)]), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_recover_receipt_once") as read:
+            self.assertEqual(shell_jobs.receipt_recovery_tick(4), [])
+            read.assert_not_called()
+
     def test_receipt_recovery_does_not_read_when_resources_unavailable(self):
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=[(0, "a"*32, 0)]), \
              patch.object(shell_jobs, "resource_status", return_value={"capacity_available": False}), \

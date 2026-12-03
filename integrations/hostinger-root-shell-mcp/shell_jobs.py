@@ -1013,6 +1013,32 @@ def _pressure_adjusted_target(target, pressure):
     return min(target, reduced + int((target - reduced) * age / horizon))
 
 
+_optional_maintenance_lock = threading.Lock()
+
+
+def optional_background_slots(compute):
+    """Conservative local planning headroom; never reserve a mandatory worker."""
+    cpu, load, memory = (compute.get(k) for k in
+                         ("effective_cpu_count", "host_load_1m", "available_memory_bytes"))
+    if (type(cpu) not in (int, float) or type(load) not in (int, float)
+            or not math.isfinite(cpu) or not math.isfinite(load) or cpu < 1 or load < 0
+            or type(memory) is not int or memory < 64 * 1024**2):
+        return 0
+    return min(max(0, math.floor(cpu - load)), memory // (64 * 1024**2))
+
+
+def _run_optional_maintenance(callback, *args, **kwargs):
+    """One service-owned background cycle at a time; never wait for the lock."""
+    if not _optional_maintenance_lock.acquire(blocking=False):
+        return None
+    try:
+        if not optional_background_slots(local_compute_capacity()):
+            return None
+        return callback(*args, **kwargs)
+    finally:
+        _optional_maintenance_lock.release()
+
+
 def local_dispatch_targets(capacity, max_parallel=None):
     """Shared local target for workflow planning and pressure admission."""
     compute = capacity.get("compute", {})
@@ -1299,6 +1325,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         baseline, target = local_dispatch_targets(result)
         result["pressure_admission"] = {
             "baseline_target": baseline, "adjusted_target": target,
+            "optional_background_slots": optional_background_slots(result.get("compute") or {}),
+            "optional_background_busy": _optional_maintenance_lock.locked(),
             "dampening_active": target < baseline,
             "admission_deferred": _pressure_admission_block(result) is not None,
             "active_count_scope": "queued_without_receipt_and_observed_live_workers",
@@ -2148,14 +2176,9 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     capacity = resource_status(include_compute=True)
     if not capacity.get("capacity_available"):
         return []
-    compute = capacity.get("compute") or {}
-    cpu = compute.get("effective_cpu_count")
-    load = compute.get("host_load_1m")
-    available = compute.get("available_memory_bytes")
-    if not isinstance(cpu, (int, float)) or cpu < 1 or not isinstance(available, int) or available < 64 * 1024 * 1024:
+    workers = min(max_reads, optional_background_slots(capacity.get("compute") or {}), len(candidates))
+    if workers == 0:
         return []
-    headroom = max(1, int(cpu - load)) if isinstance(load, (int, float)) else 1
-    workers = min(max_reads, headroom, available // (64 * 1024 * 1024), len(candidates))
     # The operator budget bounds total reads, not just simultaneous reads.
     # Reuse the available worker slots for the remaining budget in this tick.
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2169,7 +2192,7 @@ async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay):
     while True:
         await asyncio.sleep(interval)
         try:
-            await asyncio.to_thread(receipt_recovery_tick, max_reads, base_delay, max_delay)
+            await asyncio.to_thread(_run_optional_maintenance, receipt_recovery_tick, max_reads, base_delay, max_delay)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             logging.getLogger(__name__).warning("receipt recovery deferred exception_type=%s", type(exc).__name__)
 
@@ -2551,21 +2574,24 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                 from cache_budget import configure_advisory_caches
                 configure_advisory_caches(compute_before, role="service_owner")
                 discovery.configure(compute_before)
-                settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
+                settlement = await asyncio.to_thread(_run_optional_maintenance, local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery)
-                _discovery_cache_observation = {**settlement["discovery_cache"],
-                    "observed_at": time.time(),
-                    "estimated_bytes": len(discovery.entries) * discovery.ESTIMATED_ENTRY_BYTES,
-                    "limit_bytes": discovery.entry_limit * discovery.ESTIMATED_ENTRY_BYTES,
-                    "checked": settlement["discovery_checked"],
-                    "unchanged": settlement["discovery_unchanged"]}
-                compute = await asyncio.to_thread(local_compute_capacity)
-                settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
-                logging.getLogger(__name__).info(
-                    "local settlement records=%s next_seconds=%s reason=%s checked=%s unchanged=%s cache_entries=%s cache_limit=%s cache_reason=%s",
-                    settlement["persisted"], settlement_interval, reason,
-                    settlement["discovery_checked"], settlement["discovery_unchanged"],
-                    len(discovery.entries), discovery.entry_limit, discovery.budget_reason)
+                if settlement is None:
+                    settlement_interval = interval
+                else:
+                    _discovery_cache_observation = {**settlement["discovery_cache"],
+                        "observed_at": time.time(),
+                        "estimated_bytes": len(discovery.entries) * discovery.ESTIMATED_ENTRY_BYTES,
+                        "limit_bytes": discovery.entry_limit * discovery.ESTIMATED_ENTRY_BYTES,
+                        "checked": settlement["discovery_checked"],
+                        "unchanged": settlement["discovery_unchanged"]}
+                    compute = await asyncio.to_thread(local_compute_capacity)
+                    settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
+                    logging.getLogger(__name__).info(
+                        "local settlement records=%s next_seconds=%s reason=%s checked=%s unchanged=%s cache_entries=%s cache_limit=%s cache_reason=%s",
+                        settlement["persisted"], settlement_interval, reason,
+                        settlement["discovery_checked"], settlement["discovery_unchanged"],
+                        len(discovery.entries), discovery.entry_limit, discovery.budget_reason)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 _discovery_cache_observation = None
                 settlement_interval = interval
@@ -2574,15 +2600,15 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
             next_settlement = time.monotonic() + settlement_interval
         if time.monotonic() >= next_compaction:
             try:
-                report = await asyncio.to_thread(local_compaction_tick, min_age_seconds, max_streams, True)
-                if report["attempted_streams"]:
+                report = await asyncio.to_thread(_run_optional_maintenance, local_compaction_tick, min_age_seconds, max_streams, True)
+                if report is not None and report["attempted_streams"]:
                     logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
                                                     report["attempted_streams"],
                                                     report["logical_duplicate_bytes_reclaimed"])
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logging.getLogger(__name__).warning("local compaction deferred exception_type=%s", type(exc).__name__)
             try:
-                await asyncio.to_thread(persist_evidence_runtime_checkpoint)
+                await asyncio.to_thread(_run_optional_maintenance, persist_evidence_runtime_checkpoint)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logging.getLogger(__name__).warning("evidence runtime checkpoint deferred exception_type=%s", type(exc).__name__)
             next_compaction = time.monotonic() + interval
@@ -2674,7 +2700,7 @@ async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams):
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            await asyncio.to_thread(remote_retention_tick, min_age_seconds, max_streams)
+            await asyncio.to_thread(_run_optional_maintenance, remote_retention_tick, min_age_seconds, max_streams)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logging.getLogger(__name__).warning("remote retention deferred exception_type=%s", type(exc).__name__)
 
