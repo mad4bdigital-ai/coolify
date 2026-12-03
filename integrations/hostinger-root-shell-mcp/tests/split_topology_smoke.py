@@ -21,6 +21,29 @@ def render(path, project):
          "config", "--format", "json"], env=env, text=True))
 
 
+def dependency_inventory(project):
+    """Report rendered service dependencies without environment values or secrets."""
+    services = project.get("services", {})
+    graph = {}
+    for name, service in sorted(services.items()):
+        dependencies = sorted(service.get("depends_on", {}))
+        networks = sorted(service.get("networks", {}))
+        if not set(dependencies) <= set(services):
+            raise ValueError("unknown_service_dependency")
+        if not set(networks) <= set(project.get("networks", {})):
+            raise ValueError("unknown_service_network")
+        volumes = sorted({item["source"] for item in service.get("volumes", [])
+                          if isinstance(item, dict) and item.get("type") == "volume"
+                          and item.get("source")})
+        if not set(volumes) <= set(project.get("volumes", {})):
+            raise ValueError("unknown_service_volume")
+        graph[name] = {"depends_on": dependencies, "networks": networks,
+                       "named_volumes": volumes,
+                       "healthcheck_declared": bool(service.get("healthcheck")),
+                       "build_declared": bool(service.get("build"))}
+    return graph
+
+
 def main():
     original = render("compose.yaml", "registry-baseline")
     backend = render("compose.backend.yaml", "registry-backend-fixture")
@@ -55,6 +78,11 @@ def main():
     assert redis["command"] == ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "always"]
     assert redis["volumes"][0]["target"] == "/data"
     print("split_topology: separate_projects=true existing_job_volume=true private_network=true no_published_ports=true auth_config_preserved=true")
+    print(json.dumps({"contract": "registry.compose-dependency-inventory.v1",
+                      "baseline": dependency_inventory(original),
+                      "backend": dependency_inventory(backend),
+                      "gateway": dependency_inventory(gateway),
+                      "deployment_performed": False}, sort_keys=True))
 
 
 if __name__ == "__main__":
