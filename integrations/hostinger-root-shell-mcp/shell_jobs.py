@@ -1417,13 +1417,39 @@ def _path(job_id):
         raise ValueError("invalid_job_id")
     return ROOT / job_id
 
+def _small_flat_json_record(data):
+    """Use the bounded fast encoder only for small, flat internal records."""
+    if type(data) is not dict or len(data) > 32:
+        return False
+    chars = 0
+    for key, value in data.items():
+        if type(key) is not str:
+            return False
+        chars += len(key)
+        if type(value) is str:
+            chars += len(value)
+        elif type(value) is int:
+            if value.bit_length() > 64:
+                return False
+        elif value is not None and type(value) is not bool:
+            return False
+        if chars > 8192:
+            return False
+    return True
+
+
 def _prepare_json_record(directory, data, *, max_bytes=None):
     """Prepare a complete private JSON record before atomic publication."""
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
         temp = Path(handle.name)
         try:
             if max_bytes is None:
-                json.dump(data, handle)
+                if _small_flat_json_record(data):
+                    # json.dumps uses the fast encoder. Bound materialization
+                    # and keep the same default JSON representation.
+                    handle.write(json.dumps(data))
+                else:
+                    json.dump(data, handle)
             else:
                 # Default ASCII JSON encoding makes the character count
                 # exactly the persisted UTF-8 byte count. Do not materialize
