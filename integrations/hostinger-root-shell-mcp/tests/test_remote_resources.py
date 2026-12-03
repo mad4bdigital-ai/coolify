@@ -362,6 +362,42 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observed["state"], "UNAVAILABLE")
             self.assertFalse(observed["snapshot_consistent"])
 
+    async def test_named_volume_without_source_preserves_partial_evidence(self):
+        import json
+        mount = {"Type": "volume", "Source": "", "Destination": "/data",
+                 "Name": "a"*64}
+        rows = [self.row(mounts=[mount])]
+        observed = await rr.observe_root_docker_inventory(AsyncMock(return_value=self.receipt(rows)),
+            paths=["/fixture/tree"], volume_names=["a"*64])
+        self.assertEqual(observed["state"], "OBSERVED")
+        self.assertEqual(observed["container_count"], 1)
+        self.assertEqual(observed["containers"][0]["mounts"][0]["source"], "")
+        self.assertEqual(observed["unresolved_volume_sources"], ["a"*64])
+        self.assertFalse(observed["volume_source_paths_complete"])
+        self.assertFalse(observed["dependency_absence_verified"])
+        states = {row["kind"]: row["state"] for row in observed["dependency_observations"]}
+        self.assertEqual(states, {"path": "NO_OBSERVED_MATCH", "volume": "MATCH_OBSERVED"})
+        self.assertTrue(all(not row["dependency_absence_verified"]
+                            for row in observed["dependency_observations"]))
+        receipt = self.receipt(rows)
+        receipt["stdout"] = json.dumps({"contract": "registry.docker-projection-pair.v1",
+            "first": rows, "second": [self.row(mounts=[{**mount, "Source": "/fixture/tree"}])]})
+        changed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt),
+            paths=["/fixture/tree"], volume_names=["a"*64])
+        self.assertEqual(changed["state"], "SNAPSHOT_UNSTABLE")
+        self.assertFalse(changed["volume_source_paths_complete"])
+        self.assertTrue(all(row["state"] == "CHANGED" for row in changed["dependency_observations"]))
+
+    async def test_missing_volume_source_does_not_relax_other_mount_validation(self):
+        mount = {"Type": "volume", "Source": "", "Destination": "/data", "Name": "native-volume"}
+        for invalid in ({**mount, "Name": None}, {**mount, "Source": "relative"},
+                        {**mount, "Source": None}, {**mount, "Type": "bind"},
+                        {**mount, "Destination": "relative"}):
+            observed = await rr.observe_root_docker_inventory(AsyncMock(
+                return_value=self.receipt([self.row(mounts=[invalid])])))
+            self.assertEqual(observed["state"], "UNAVAILABLE")
+            self.assertFalse(observed["dependency_absence_verified"])
+
     async def test_invalid_and_duplicate_rows_fail_closed(self):
         for rows in ([self.row(), self.row()], [{"Id": "short"}],
                      [self.row(mounts=[{"Type": "bind", "Source": "relative", "Destination": "/app"}])],
