@@ -2308,6 +2308,28 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(report["release_performed"])
             self.assertNotIn("reservation_retention", shell_jobs.resource_status())
 
+    def test_reservation_fresh_read_distinguishes_missing_and_invalid_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running"})
+            receipt = job / "result.json"
+            self.assertEqual(shell_jobs._reservation_record(job)[2:4], (True, True))
+            self.assertIsNone(shell_jobs._reservation_record(job)[1])
+            receipt.symlink_to(job / "missing.json")
+            self.assertEqual(shell_jobs._reservation_record(job)[2:4], (True, False))
+            receipt.unlink()
+            receipt.mkdir()
+            self.assertEqual(shell_jobs._reservation_record(job)[2:4], (True, False))
+            receipt.rmdir()
+            os.mkfifo(receipt)
+            self.assertEqual(shell_jobs._reservation_record(job)[2:4], (True, False))
+            receipt.unlink()
+            shell_jobs._write(receipt, {"state": "completed", "exit_code": 0})
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 0)
+            shell_jobs._write(receipt, {"state": "completed", "exit_code": 1})
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
     def test_reservation_does_not_trust_symlinked_receipt_or_drain(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a"*32)

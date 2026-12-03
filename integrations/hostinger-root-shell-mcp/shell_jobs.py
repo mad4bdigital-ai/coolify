@@ -1318,6 +1318,19 @@ def _retained_reservation_reason(directory, metadata, receipt, status_valid, rec
     return "LOCAL_SETTLEMENT_UNVERIFIED"
 
 
+def _read_reservation_evidence(path, read_scope=None):
+    """Read fresh regular-file evidence without a separate path probe."""
+    if read_scope is not None:
+        if path.is_symlink():
+            raise ValueError("invalid_reservation_evidence")
+        return _read_evidence_json(path, read_scope)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
+                   "r", encoding="utf-8") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("invalid_reservation_evidence")
+        return json.load(handle)
+
+
 def _reservation_record(directory, *, read_scope=None):
     """Read the same local accounting inputs for aggregate and historical views."""
     # Read status once; corrupt or mismatched identity evidence must not
@@ -1326,9 +1339,7 @@ def _reservation_record(directory, *, read_scope=None):
     memory_budget = 0
     metadata = {}
     try:
-        if (directory / "status.json").is_symlink():
-            raise ValueError("invalid_status")
-        metadata = _read_evidence_json(directory / "status.json", read_scope)
+        metadata = _read_reservation_evidence(directory / "status.json", read_scope)
         if not isinstance(metadata, dict):
             raise ValueError("invalid_status")
         recorded = metadata.get("storage_reservation_bytes")
@@ -1343,9 +1354,7 @@ def _reservation_record(directory, *, read_scope=None):
     receipt_valid = True
     receipt = None
     try:
-        if (directory / "result.json").is_symlink():
-            raise ValueError("invalid_receipt")
-        receipt = _read_evidence_json(directory / "result.json", read_scope)
+        receipt = _read_reservation_evidence(directory / "result.json", read_scope)
         receipt_valid = (isinstance(receipt, dict)
                          and receipt.get("job_id", directory.name) == directory.name
                          and receipt.get("state") in JOB_STATES
