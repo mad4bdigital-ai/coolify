@@ -7,6 +7,38 @@ import time
 import uuid
 
 
+def classify_transport(status, complete, early_disconnect, failure):
+    """Classify observed HTTP transport, never infer application execution."""
+    if status in (401, 403):
+        category = "HTTP_ACCESS_REJECTED"
+        action = "review_access_decision"
+    elif status == 429:
+        category = "HTTP_RATE_LIMITED"
+        action = "respect_server_limit_and_reconcile_existing_request"
+    elif failure is not None or early_disconnect or not complete:
+        category = "TRANSPORT_INCOMPLETE"
+        action = "recover_existing_request_evidence"
+    elif status is None:
+        category = "HTTP_STATUS_UNOBSERVED"
+        action = "review_transport_evidence"
+    elif 500 <= status <= 599:
+        category = "HTTP_SERVER_ERROR"
+        action = "recover_existing_request_evidence"
+    elif 400 <= status <= 499:
+        category = "HTTP_CLIENT_ERROR"
+        action = "review_request_contract"
+    elif 200 <= status <= 299:
+        category = "HTTP_RESPONSE_COMPLETE"
+        action = "review_application_result"
+    else:
+        category = "HTTP_OTHER_RESPONSE"
+        action = "review_transport_evidence"
+    return {"contract": "registry.http-transport-classification.v1",
+            "category": category, "diagnostic_action": action,
+            "application_execution_verified": False,
+            "non_execution_proven": False, "automatic_retry": False}
+
+
 class TransportDiagnostics:
     def __init__(self, app, before_shutdown=None):
         self.app = app
@@ -74,7 +106,8 @@ class TransportDiagnostics:
                       "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
                       "response_complete": complete, "disconnect_observed": disconnected,
                       "disconnect_before_completion_observed": early_disconnect,
-                      "exception_type": failure}
+                      "exception_type": failure,
+                      "classification": classify_transport(status, complete, early_disconnect, failure)}
             logger = logging.getLogger("uvicorn.error")
             logger.log(logging.WARNING if failure or not complete or (status or 0) >= 500 else logging.INFO,
                        "%s", json.dumps(record, separators=(",", ":")))

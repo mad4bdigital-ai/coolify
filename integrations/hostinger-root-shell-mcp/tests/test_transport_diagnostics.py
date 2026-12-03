@@ -4,7 +4,7 @@ import hashlib
 import json
 import unittest
 
-from transport_diagnostics import TransportDiagnostics
+from transport_diagnostics import TransportDiagnostics, classify_transport
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
@@ -45,6 +45,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(record["response_complete"])
         self.assertFalse(record["disconnect_before_completion_observed"])
         self.assertEqual(record["http_status"], 200)
+        self.assertEqual(record["classification"]["category"], "HTTP_RESPONSE_COMPLETE")
         self.assertEqual(record["upstream_request_sha256"], hashlib.sha256(b"private-proxy-id").hexdigest())
         self.assertEqual(dict(sent[0]["headers"])[b"x-registry-trace-id"].decode(), record["trace_id"])
         self.assertEqual(sent[1]["body"], b"private-result")
@@ -83,3 +84,30 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(record["response_complete"])
         self.assertTrue(record["disconnect_observed"])
         self.assertFalse(record["disconnect_before_completion_observed"])
+
+
+class TransportClassificationTests(unittest.TestCase):
+    def test_status_categories_do_not_authorize_execution(self):
+        cases = [
+            (401, "HTTP_ACCESS_REJECTED"), (403, "HTTP_ACCESS_REJECTED"),
+            (429, "HTTP_RATE_LIMITED"), (422, "HTTP_CLIENT_ERROR"),
+            (503, "HTTP_SERVER_ERROR"), (200, "HTTP_RESPONSE_COMPLETE"),
+            (302, "HTTP_OTHER_RESPONSE"), (None, "HTTP_STATUS_UNOBSERVED"),
+        ]
+        for status, category in cases:
+            with self.subTest(status=status):
+                result = classify_transport(status, True, False, None)
+                self.assertEqual(result["category"], category)
+                self.assertFalse(result["automatic_retry"])
+                self.assertFalse(result["application_execution_verified"])
+                self.assertFalse(result["non_execution_proven"])
+
+    def test_incomplete_response_is_not_success(self):
+        self.assertEqual(classify_transport(200, False, True, None)["category"], "TRANSPORT_INCOMPLETE")
+        self.assertEqual(classify_transport(200, True, False, "OSError")["category"], "TRANSPORT_INCOMPLETE")
+
+    def test_access_denial_not_reclassified_as_transient(self):
+        result = classify_transport(403, False, True, "OSError")
+        self.assertEqual(result["category"], "HTTP_ACCESS_REJECTED")
+        self.assertEqual(result["diagnostic_action"], "review_access_decision")
+        self.assertFalse(result["automatic_retry"])
