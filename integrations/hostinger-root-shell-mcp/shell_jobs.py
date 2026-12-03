@@ -2038,7 +2038,7 @@ def cleanup_remote_output(job_id, stream="stdout", apply=False, expected_sha256=
             "local_copy_verified": True}
 
 
-def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_seconds=86400):
+def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_seconds=86400, *, _read_scope=None):
     """Coalesce two identical complete local copies; keep both API paths.
 
     This is lossless local deduplication, never remote cleanup or receipt
@@ -2047,6 +2047,8 @@ def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_se
     if (stream not in ("stdout", "stderr") or type(apply) is not bool
             or type(min_age_seconds) is not int or min_age_seconds < 1):
         raise ValueError("invalid_local_compaction_request")
+    if apply and _read_scope is not None:
+        raise ValueError("compaction_requires_fresh_evidence")
     directory = _path(job_id)
     base = {"contract": "registry.local-output-compaction.v1", "job_id": job_id,
             "stream": stream, "state": "INELIGIBLE", "receipt_preserved": True,
@@ -2065,7 +2067,7 @@ def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_se
         result = directory / "result.json"
         if result.is_symlink() or not result.is_file() or time.time() - result.stat().st_mtime < min_age_seconds:
             return {**base, "reason": "retention_age_not_met"}
-        data = status(job_id, include_logs=False)
+        data = status(job_id, include_logs=False, _read_scope=_read_scope)
         e = data["execution_evidence"]
         drain = data.get("local_drain") or {}
         streams = drain.get("streams")
@@ -2134,6 +2136,7 @@ def local_compaction_candidates(min_age_seconds):
                     or now - result.stat().st_mtime < min_age_seconds
                     or receipt.is_symlink() or not receipt.is_file()):
                 continue
+            read_scope = EvidenceReadScope(directory)
             for stream in ("stdout", "stderr"):
                 log = directory / (stream + ".log")
                 prefix = directory / (stream + ".prefix")
@@ -2144,7 +2147,8 @@ def local_compaction_candidates(min_age_seconds):
                             or a.st_nlink != 1 or b.st_nlink != 1
                             or a.st_dev != b.st_dev or a.st_ino == b.st_ino):
                         continue
-                    preview = compact_local_direct_output(directory.name, stream, False, min_age_seconds)
+                    preview = compact_local_direct_output(directory.name, stream, False, min_age_seconds,
+                                                          _read_scope=read_scope)
                     if preview["state"] == "ELIGIBLE":
                         candidates.append({"job_id": directory.name, "stream": stream,
                                            "duplicate_bytes": preview["duplicate_bytes"]})
@@ -2248,10 +2252,11 @@ def remote_retention_candidates(min_age_seconds):
             result = directory / "result.json"
             if result.is_symlink() or not result.is_file() or now - result.stat().st_mtime < min_age_seconds:
                 continue
-            metadata = json.loads((directory / "status.json").read_text())
+            read_scope = EvidenceReadScope(directory)
+            metadata = _read_evidence_json(directory / "status.json", read_scope)
             if metadata.get("containment_backend") != "systemd":
                 continue
-            data = status(directory.name, include_logs=False)
+            data = status(directory.name, include_logs=False, _read_scope=read_scope)
             evidence = data["execution_evidence"]
             streams = (data.get("local_drain") or {}).get("streams")
             if (data.get("state") != "completed" or data.get("exit_code") != 0
