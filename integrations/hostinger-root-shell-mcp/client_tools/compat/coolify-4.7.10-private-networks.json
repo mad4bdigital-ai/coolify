@@ -1,0 +1,13 @@
+{
+  "contract": "registry.coolify-backport.v1",
+  "target_version": "4.7.10",
+  "target_php": "8.4.28",
+  "target_image_id": "sha256:3fa2d560cb41a1761c1dc3ad2ef83f0171993041e3609a9369dda9bc381094f0",
+  "source_path": "bootstrap/helpers/parsers.php",
+  "baseline_sha256": "0dbe76ca0ffaa37d8e4f6968d43d9c67d36ed2e91e195c54f70c583acc45974d",
+  "candidate_sha256": "eaf94a599ffcf5f79118b92c8bb0caa95a1af82b69050fb8c00126aafae782f2",
+  "patch": "coolify-4.7.10-private-networks.patch",
+  "fixture": "coolify-4.7.10-network-render-fixture.php",
+  "full_application_parser_verified": false,
+  "deployment_authorized": false
+}

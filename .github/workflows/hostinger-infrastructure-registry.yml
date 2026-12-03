@@ -67,6 +67,10 @@ jobs:
           for script in application_scripts/wordpress/*.php; do
             php -l "$script" || exit 1
           done
+      - name: Validate offline Coolify backport package
+        run: |
+          python client_tools/compat/verify_backport.py
+          php -l client_tools/compat/coolify-4.7.10-network-render-fixture.php
       - name: Enforce Registry architecture boundaries
         run: PYTHONPATH=. python tests/architecture_boundary.py -v
       - name: Install offline provider test dependency
