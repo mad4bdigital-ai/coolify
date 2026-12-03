@@ -929,6 +929,22 @@ async def observe_registry_deployment_remote_inventory(candidate_sha: str, job_i
 
 
 @server.tool()
+async def assess_registry_deployment_remote_connections(candidate_sha: str, after: str = "",
+                                                        limit: int = 2, snapshot: str = "") -> dict:
+    """Discover exact retained SSH bindings and observe at most four per page.
+
+    Reuse the snapshot and next_after cursor. Missing anchors remain visible.
+    No arbitrary hosts, replay, remote mutation or deployment authority.
+    """
+    from shell_jobs import deployment_remote_inventory_page
+    try:
+        return await asyncio.to_thread(deployment_remote_inventory_page, candidate_sha, after, limit, snapshot)
+    except ValueError:
+        return {"error": "invalid_remote_inventory_page", "deployment_authorized": False,
+                "automatic_retry": False}
+
+
+@server.tool()
 def assess_registry_deployment_settlement(candidate_sha: str, after: str = "",
                                           limit: int = 100, snapshot: str = "") -> dict:
     """Inspect retained execution evidence against an exact paused candidate.

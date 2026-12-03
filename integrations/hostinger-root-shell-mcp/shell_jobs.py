@@ -2578,7 +2578,7 @@ def _parse_remote_scope_inventory(raw):
     return {"remote_boot_id": header[1].decode("ascii"), "units": units}
 
 
-def _scope_inventory_local(transport):
+def _scope_inventory_local(transport=None):
     """Read retained systemd job bindings; no network discovery or key search."""
     bindings = {}
     count = 0
@@ -2605,7 +2605,8 @@ def _scope_inventory_local(transport):
                 or argv[0] != "ssh" or not argv[-2].startswith("root@")):
             raise ValueError("scope_inventory_invalid_binding")
         bindings[directory.name] = {
-            "connection_matches": argv[:-1] == transport,
+            **({"connection_sha256": _batch_request_digest(argv[:-1])} if transport is None
+               else {"connection_matches": argv[:-1] == transport}),
             "input_sha256": _batch_request_digest(payload)}
     return bindings
 
@@ -2680,6 +2681,92 @@ def observe_deployment_remote_inventory(candidate_sha, job_id):
                 "loaded_units": rows, "relation_counts": dict(Counter(r["relation"] for r in rows))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
         return {**base, "reason": "inventory_observation_unavailable"}
+
+
+def _deployment_connection_groups():
+    """Discover exact saved transport groups, including groups without receipts."""
+    bindings = _scope_inventory_local()
+    groups = {}
+    for identity, binding in sorted(bindings.items()):
+        group = groups.setdefault(binding["connection_sha256"],
+                                  {"jobs": [], "anchor_job_id": None, "anchor_evidence_sha256": None})
+        group["jobs"].append(identity)
+        if group["anchor_job_id"] is not None:
+            continue
+        data = status(identity, include_logs=False)
+        evidence = data["execution_evidence"]
+        invocation = evidence.get("remote_invocation_id")
+        if (data.get("job_id") == identity and not data["diagnostics"]["issues"]
+                and data.get("containment_backend") == "systemd"
+                and evidence.get("remote_receipt_state") == "AVAILABLE"
+                and _valid_fence_identity(invocation, 32) and invocation != "0"*32):
+            group["anchor_job_id"] = identity
+            group["anchor_evidence_sha256"] = _batch_request_digest(evidence)
+    return {"bindings": bindings, "groups": groups}
+
+
+def deployment_remote_inventory_page(candidate_sha, after="", limit=2, snapshot=""):
+    """Bounded per-connection inventory; no global settlement or host equivalence."""
+    if (not _valid_fence_identity(candidate_sha, 40)
+            or (after and not _valid_fence_identity(after, 64))
+            or type(limit) is not int or not 1 <= limit <= 4
+            or (snapshot and not _valid_fence_identity(snapshot, 64))
+            or (after and not snapshot)):
+        raise ValueError("invalid_remote_inventory_page")
+    base = {"contract": "registry.deployment-remote-inventory-page.v1",
+            "candidate_sha": candidate_sha, "state": "UNCONFIRMED", "items": [],
+            "next_after": None, "snapshot_consistent": False,
+            "scope": "retained_systemd_connections_only",
+            "remote_settlement_verified": False, "remote_process_tree_verified": False,
+            "untracked_execution_excluded": False, "deployment_authorized": False,
+            "automatic_retry": False, "mutation_performed": False}
+    try:
+        if not ROOT.is_dir() or ROOT.is_symlink():
+            raise ValueError("invalid_job_store")
+        root = ROOT.stat()
+        fence = _read_deployment_fence()
+        if not fence or fence["candidate_sha"] != candidate_sha:
+            return {**base, "reason": "deployment_fence_required_or_mismatch"}
+        first = _deployment_connection_groups()
+        token = _batch_request_digest({"root": [root.st_dev, root.st_ino],
+                                      "fence": fence, "inventory": first})
+        if snapshot and snapshot != token:
+            return {**base, "reason": "inventory_snapshot_changed"}
+        if after and after not in first["groups"]:
+            return {**base, "reason": "inventory_cursor_unconfirmed"}
+        keys = sorted(k for k in first["groups"] if k > after)
+        page = keys[:limit]
+        rows = []
+        for key in page:
+            group = first["groups"][key]
+            anchor = group["anchor_job_id"]
+            row = {"connection_binding_sha256": key, "retained_jobs": len(group["jobs"]),
+                   "anchor_job_id": anchor, "remote_settlement_verified": False}
+            if _read_deployment_fence() != fence:
+                return {**base, "reason": "inventory_binding_changed"}
+            if anchor is None:
+                rows.append({**row, "state": "NO_RECEIPT_BOUND_ANCHOR"})
+                continue
+            observed = observe_deployment_remote_inventory(candidate_sha, anchor)
+            if (observed["state"] == "OBSERVED"
+                    and (observed.get("connection_binding_sha256") != key
+                         or observed.get("fence_sha256") != _batch_request_digest(fence)
+                         or observed.get("retained_same_connection_jobs") != len(group["jobs"]))):
+                return {**base, "reason": "inventory_binding_changed"}
+            rows.append({**row, "state": observed["state"], "observation": observed})
+        end = ROOT.stat()
+        if (_read_deployment_fence() != fence or ROOT.is_symlink()
+                or (root.st_dev, root.st_ino) != (end.st_dev, end.st_ino)
+                or _deployment_connection_groups() != first):
+            return {**base, "reason": "inventory_binding_changed"}
+        return {**base, "state": "OBSERVED_PAGE", "snapshot_consistent": True,
+                "snapshot": token, "fence_sha256": _batch_request_digest(fence),
+                "retained_connections": len(first["groups"]),
+                "connections_without_anchor": sum(g["anchor_job_id"] is None
+                                                  for g in first["groups"].values()),
+                "items": rows, "next_after": page[-1] if len(keys) > limit else None}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "reason": "inventory_discovery_unavailable"}
 
 
 def _remote_receipt_argv(argv, job_id, *, legacy=False):

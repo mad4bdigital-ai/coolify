@@ -572,3 +572,53 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             remote.side_effect = changed
             self.assertEqual(jobs.observe_deployment_remote_inventory(self.sha, anchor)["reason"],
                              "inventory_binding_changed")
+
+
+    def test_remote_connection_pages_deduplicate_and_preserve_missing_anchor(self):
+        ids = ["1"*32, "2"*32, "3"*32]
+        digest, invocation = "4"*64, "5"*32
+        records = {}
+        for identity, host in zip(ids, ("fixture", "fixture", "other")):
+            directory = self.root / identity
+            directory.mkdir()
+            metadata = {"job_id": identity, "containment_backend": "systemd", "remote_intent_sha256": digest}
+            (directory / "status.json").write_text(json.dumps(metadata))
+            (directory / "input.json").write_text(json.dumps(
+                {**metadata, "argv": ["ssh", "root@" + host, "fixture-command"]}))
+            records[identity] = {**metadata, "diagnostics": {"issues": []},
+                "execution_evidence": {"remote_receipt_state": "AVAILABLE" if identity == ids[1] else "MISSING",
+                                       "remote_invocation_id": invocation}}
+        self.change("pause")
+        def observe(candidate, anchor):
+            key = jobs._batch_request_digest(["ssh", "root@fixture"])
+            return {"state": "OBSERVED", "connection_binding_sha256": key,
+                    "fence_sha256": jobs._batch_request_digest(jobs._read_deployment_fence()),
+                    "retained_same_connection_jobs": 2}
+        with patch.object(jobs, "status", side_effect=lambda identity, **kw: records[identity]), patch.object(
+                jobs, "observe_deployment_remote_inventory", side_effect=observe) as remote:
+            first = jobs.deployment_remote_inventory_page(self.sha, limit=1)
+            self.assertEqual(first["retained_connections"], 2)
+            self.assertEqual(first["connections_without_anchor"], 1)
+            second = jobs.deployment_remote_inventory_page(self.sha, first["next_after"], 1, first["snapshot"])
+            rows = first["items"] + second["items"]
+            self.assertEqual({r["state"] for r in rows}, {"OBSERVED", "NO_RECEIPT_BOUND_ANCHOR"})
+            self.assertEqual(sum(r["retained_jobs"] for r in rows), 3)
+            self.assertFalse(second["deployment_authorized"])
+            self.assertIsNone(second["next_after"])
+            remote.assert_called_once_with(self.sha, ids[1])
+            records[ids[0]]["execution_evidence"]["remote_receipt_state"] = "AVAILABLE"
+            changed = jobs.deployment_remote_inventory_page(self.sha, first["next_after"], 1, first["snapshot"])
+            self.assertEqual(changed["reason"], "inventory_snapshot_changed")
+            self.assertEqual(remote.call_count, 1)
+
+    def test_remote_connection_page_empty_and_fence_change_never_authorize(self):
+        self.change("pause")
+        report = jobs.deployment_remote_inventory_page(self.sha)
+        self.assertEqual(report["state"], "OBSERVED_PAGE")
+        self.assertEqual(report["retained_connections"], 0)
+        self.assertFalse(report["remote_settlement_verified"])
+        self.change("resume")
+        self.assertEqual(jobs.deployment_remote_inventory_page(self.sha)["reason"],
+                         "deployment_fence_required_or_mismatch")
+        with self.assertRaises(ValueError):
+            jobs.deployment_remote_inventory_page(self.sha, limit=5)
