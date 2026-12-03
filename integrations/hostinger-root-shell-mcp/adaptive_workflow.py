@@ -703,6 +703,55 @@ def _workflow_records():
         yield _load(directory)
 
 
+def _historical_verifier_receipt(task, node, original_attempt, original_job_id):
+    """Observe an already submitted later verifier, never run or refresh it."""
+    base = {"state": "NO_LATER_VERIFIER_RECEIPT", "current_effect_verified": False,
+            "original_execution_verified": False, "automatic_retry": False}
+    attempts = node["attempts"]
+    index = next(i for i, attempt in enumerate(attempts) if attempt is original_attempt)
+    # Never select an older favorable receipt over a later uncertain verifier.
+    later = attempts[index + 1:]
+    if any(attempt["phase"] != "verify" for attempt in later):
+        return {**base, "state": "VERIFIER_SEQUENCE_CONFLICT"}
+    if not later:
+        return base
+    verifier = later[-1]
+    batch_id = verifier["batch_id"]
+    if batch_id == original_attempt["batch_id"]:
+        return {**base, "state": "VERIFIER_IDENTITY_CONFLICT"}
+    identity = _batch_identity("readback", task["verification"]["args"])
+    try:
+        manifest = jobs._load_batch_manifest(batch_id)
+        members = manifest["job_ids"]
+        if (len(members) != 1 or manifest["request_sha256"] != jobs._batch_request_digest(identity)
+                or members[0] == original_job_id or verifier.get("job_id") not in (None, members[0])):
+            return {**base, "state": "VERIFIER_IDENTITY_CONFLICT"}
+        report = jobs.replay_batch(batch_id, identity, page_limit=1)
+        if report is None or report["pagination"]["total"] != 1 or len(report["items"]) != 1:
+            return {**base, "state": "VERIFIER_RECEIPT_UNAVAILABLE"}
+        item = report["items"][0]
+        if item["job_id"] != members[0]:
+            return {**base, "state": "VERIFIER_IDENTITY_CONFLICT"}
+        evidence = item.get("execution_evidence") or {}
+        streams = evidence.get("complete_streams")
+        if (item["admission"]["state"] != "submitted"
+                or evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"
+                or evidence.get("local_streams_drained") is not True
+                or not jobs._valid_stream_evidence(streams)):
+            return {**base, "state": "VERIFIER_RECEIPT_UNCONFIRMED"}
+        actual = streams["stdout"]["sha256"]
+        expected = task["verification"]["expected_stdout_sha256"]
+        return {**base, "state": "HISTORICAL_READBACK_MATCHED" if actual == expected
+                else "HISTORICAL_READBACK_MISMATCH",
+                "verification_batch_id": batch_id, "verification_job_id": members[0],
+                "observed_stdout_sha256": actual, "expected_stdout_sha256": expected,
+                "observation_scope": "retained_complete_stream_receipt",
+                "historical_predicate_matched": actual == expected}
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return {**base, "state": "VERIFIER_RECEIPT_UNAVAILABLE"}
+
+
 def historical_effect_contexts(rows):
     """Correlate historical members to existing immutable workflow verifiers.
 
@@ -761,6 +810,9 @@ def historical_effect_contexts(rows):
                                 effect_verified=False,
                                 execution_authorized=False,
                                 automatic_retry=False)
+                        if task["kind"] == "shell" and attempt["phase"] == "execute":
+                            context["historical_verifier_receipt"] = _historical_verifier_receipt(
+                                task, node, attempt, job_id)
                         contexts[job_id] = context
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # An incomplete scan must not certify uniqueness of a binding.

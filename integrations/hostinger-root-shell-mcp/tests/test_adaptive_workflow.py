@@ -689,6 +689,45 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
         self.assertEqual(len(self.calls), 1)
 
+    async def test_historical_verifier_receipt_requires_exact_later_complete_evidence(self):
+        self.create([write("a")])
+        await self.advance()
+        original = self.calls[0]
+        self.finish(original)
+        await self.advance()
+        verifier = self.calls[1]
+        record = w._load(w._directory(self.id))
+        task = record["intent"]["tasks"][0]
+        original_digest = jobs._batch_request_digest(w._batch_identity("shell", task["args"]))
+        verifier_digest = jobs._batch_request_digest(w._batch_identity("readback", task["verification"]["args"]))
+        row = {"job_id": original, "historical_batch_binding": {"state": "BATCH_MEMBER_MATCHED",
+               "batch_id": original, "request_sha256": original_digest, "member_count": 1}}
+        manifest = {"job_ids": [verifier], "request_sha256": verifier_digest}
+        complete = self.report(verifier, "COMPLETED")
+        complete["pagination"] = {"total": 1}
+        evidence = complete["items"][0]["execution_evidence"]
+        evidence["complete_streams"] = {"stdout": {"sha256": DIGEST, "bytes": 3},
+                                        "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}}
+        self.records[verifier] = complete
+        before = (w._directory(self.id) / "checkpoint.json").read_bytes()
+        with patch.object(jobs, "_load_batch_manifest", return_value=manifest):
+            receipt = w.historical_effect_contexts([row])[original]["historical_verifier_receipt"]
+            self.assertEqual(receipt["state"], "HISTORICAL_READBACK_MATCHED")
+            self.assertTrue(receipt["historical_predicate_matched"])
+            self.assertFalse(receipt["current_effect_verified"])
+            self.assertFalse(receipt["original_execution_verified"])
+            evidence["complete_streams"]["stdout"]["sha256"] = "1"*64
+            self.assertEqual(w.historical_effect_contexts([row])[original]["historical_verifier_receipt"]["state"],
+                             "HISTORICAL_READBACK_MISMATCH")
+            evidence.pop("complete_streams")
+            self.assertEqual(w.historical_effect_contexts([row])[original]["historical_verifier_receipt"]["state"],
+                             "VERIFIER_RECEIPT_UNCONFIRMED")
+        with patch.object(jobs, "_load_batch_manifest", return_value={**manifest, "request_sha256": "0"*64}):
+            self.assertEqual(w.historical_effect_contexts([row])[original]["historical_verifier_receipt"]["state"],
+                             "VERIFIER_IDENTITY_CONFLICT")
+        self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
+        self.assertEqual(len(self.calls), 2)
+
     async def test_historical_readback_expectation_is_bound_before_observation(self):
         task = {**read("a"), "expected_stdout_sha256": DIGEST}
         self.create([task])

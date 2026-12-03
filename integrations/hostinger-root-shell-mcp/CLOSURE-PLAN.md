@@ -22,3 +22,6 @@ CI run 47000267637 built the image and failed the MCP tool smoke because the man
 
 ## Local worker settlement observation
 CI for 4c350f2ee7bfa3aaedb08b740d293da0803555f2 passed (47001038312). Add a local worker observation to unsettled records and historical projections: exact worker incarnation, missing worker, changed PID context, conflicting marker or unavailable observation. This is live local metadata only; it does not attest remote process termination, complete streams, release reservations, or alter execution acceptance. Tests use synthetic local process observations; production worker-failure records remain unresolved until independent evidence supports settlement.
+
+## Historical verifier receipt projection
+CI 47002689004 passed for d5e74c5b129e95cb384da73ce321672e81e5a738. Historical effect context now includes the latest already submitted later verifier receipt when the exact immutable workflow, batch identity and single distinct member agree. Only completed receipts with valid full binary stream digests qualify. Match and mismatch describe the historical predicate at the time of the verifier, not present application state or proof that the original command caused the effect. No new readback is scheduled, no workflow checkpoint is altered and no unknown claim is released. Jobs without an immutable expectation remain unresolved.
