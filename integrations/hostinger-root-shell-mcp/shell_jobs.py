@@ -526,9 +526,13 @@ class EvidenceReadScope:
     """Reuse unchanged JSON records within one advisory job projection only."""
 
     MAX_RECORD_BYTES = 256 * 1024
+    MIN_ADAPTIVE_CHARS = 16 * 1024
+    MAX_ADAPTIVE_CONTAINER_MARKERS = 32
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, adaptive=False):
         self.directory = directory
+        self.adaptive = adaptive
+        self.direct_only = set()
         self.entries = {}
         self.reads = 0
         self.hits = 0
@@ -549,6 +553,9 @@ class EvidenceReadScope:
     def read(self, path):
         if path.parent != self.directory or path.name not in ("status.json", "result.json"):
             raise ValueError("invalid_evidence_read_scope")
+        if path.name in self.direct_only:
+            self.reads += 1
+            return json.loads(path.read_text())
         before = self.signature(path)
         entry = self.entries.get(path.name)
         if before is not None and entry is not None and entry[0] == before:
@@ -556,7 +563,14 @@ class EvidenceReadScope:
             return copy.deepcopy(entry[1])
         self.entries.pop(path.name, None)
         self.reads += 1
-        value = json.loads(path.read_text())
+        raw = path.read_text()
+        value = json.loads(raw)
+        # Conservative cost proxy only. Markers inside strings may cause
+        # a false exclusion, which merely selects fresh direct reads.
+        if self.adaptive and (len(raw) < self.MIN_ADAPTIVE_CHARS
+                or sum(raw.count(c) for c in ('{', '[')) > self.MAX_ADAPTIVE_CONTAINER_MARKERS):
+            self.direct_only.add(path.name)
+            return value
         if before is not None and self.signature(path) == before:
             self.entries[path.name] = (before, copy.deepcopy(value))
         return value
@@ -1674,7 +1688,7 @@ def _receipt_recovery_candidates(now):
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
                 continue
-            read_scope = EvidenceReadScope(directory)
+            read_scope = EvidenceReadScope(directory, adaptive=True)
             metadata = _read_evidence_json(directory / "status.json", read_scope)
             if (not isinstance(metadata, dict) or metadata.get("job_id") != directory.name
                     or not (metadata.get("containment_backend") == "systemd" or _legacy_receipt_enabled(metadata))
@@ -2136,7 +2150,7 @@ def local_compaction_candidates(min_age_seconds):
                     or now - result.stat().st_mtime < min_age_seconds
                     or receipt.is_symlink() or not receipt.is_file()):
                 continue
-            read_scope = EvidenceReadScope(directory)
+            read_scope = EvidenceReadScope(directory, adaptive=True)
             for stream in ("stdout", "stderr"):
                 log = directory / (stream + ".log")
                 prefix = directory / (stream + ".prefix")
@@ -2252,7 +2266,7 @@ def remote_retention_candidates(min_age_seconds):
             result = directory / "result.json"
             if result.is_symlink() or not result.is_file() or now - result.stat().st_mtime < min_age_seconds:
                 continue
-            read_scope = EvidenceReadScope(directory)
+            read_scope = EvidenceReadScope(directory, adaptive=True)
             metadata = _read_evidence_json(directory / "status.json", read_scope)
             if metadata.get("containment_backend") != "systemd":
                 continue
@@ -3098,7 +3112,7 @@ def _historical_evidence_rows():
                 continue
         except (OSError, ValueError):
             continue
-        read_scope = EvidenceReadScope(directory)
+        read_scope = EvidenceReadScope(directory, adaptive=True)
         try:
             data = status(directory.name, include_logs=False, _read_scope=read_scope)
             evidence = data["execution_evidence"]
