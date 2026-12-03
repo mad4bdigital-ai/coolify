@@ -291,9 +291,8 @@ def inspect_request_contract(request):
     This is advisory validation only. It does not modify arguments, select
     alternative operations, prove authorization, or perform dispatch.
     """
-    base = {"contract": "registry.native-request-contract-inspection.v1",
-            "execution_performed": False, "execution_authorized": False,
-            "request_modified": False, "automatic_retry": False}
+    from request_inspection import inspection_base
+    base = inspection_base("registry.native-request-contract-inspection.v1")
     if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
         return {**base, "state": "INVALID", "reason": "native_operation_not_registered"}
     adapter = _ADAPTERS.get(request["operation"])

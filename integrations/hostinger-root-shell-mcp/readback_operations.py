@@ -76,9 +76,8 @@ def inspect_readback_request_contract(request, default_timeout_seconds=None):
     A valid shape does not establish provider-specific argument validity,
     resource existence, authorization, or the outcome of an earlier request.
     """
-    base = {"contract": "registry.readback-request-contract-inspection.v1",
-            "execution_performed": False, "execution_authorized": False,
-            "request_modified": False, "automatic_retry": False,
+    from request_inspection import inspection_base
+    base = {**inspection_base("registry.readback-request-contract-inspection.v1"),
             "provider_validation_performed": False}
     try:
         validate_assessment_request(request, default_timeout_seconds)

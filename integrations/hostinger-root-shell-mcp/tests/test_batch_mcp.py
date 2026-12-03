@@ -29,6 +29,8 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
             native = handler("inspect_native_request_contract")(request)
             shell = handler("inspect_shell_request_contract")("true", "fixture", 60)
             bulk = handler("inspect_shell_batch_contract")([{"command": "true"}, {"command": ""}], "fixture")
+            readback = handler("inspect_readback_request_contract")({
+                "target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"})
             execute.assert_not_called()
             start.assert_not_called()
             single.assert_not_called()
@@ -36,7 +38,10 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shell["state"], "CONTRACT_VALIDATED")
         self.assertEqual(bulk["issues"], [{"member_index": 1, "reason": "invalid_shell_command"}])
         self.assertNotIn("filename", request)
-        for inspected in (native, shell, bulk):
+        self.assertEqual(readback["state"], "CONTRACT_SHAPE_VALIDATED")
+        for inspected in (native, shell, bulk, readback):
+            self.assertEqual(inspected["inspection_metadata_contract"], "registry.advisory-request-inspection.v1")
+            self.assertFalse(inspected["authorization_verified"])
             self.assertFalse(inspected["execution_authorized"])
             self.assertFalse(inspected["execution_performed"])
             self.assertFalse(inspected["request_modified"])

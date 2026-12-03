@@ -41,7 +41,7 @@ async def smoke():
                 assert required <= tools.keys(), required - tools.keys()
                 # Exercise the advisory inspectors through the installed MCP SDK.
                 assert {"inspect_native_request_contract", "inspect_shell_request_contract",
-                        "inspect_shell_batch_contract"} <= tools.keys()
+                        "inspect_shell_batch_contract", "inspect_readback_request_contract"} <= tools.keys()
                 native_inspection = response(await session.call_tool("inspect_native_request_contract", {
                     "request": {"operation": "artifact_delivery", "target_id": "fixture",
                                 "scope_id": "fixture:site", "artifact_sha256": "1"*64,
@@ -56,7 +56,12 @@ async def smoke():
                     "default_key_name": "unmounted-fixture"}))
                 assert batch_inspection["state"] == "INVALID"
                 assert batch_inspection["issues"] == [{"member_index": 1, "reason": "invalid_shell_command"}]
-                for inspected in (native_inspection, shell_inspection, batch_inspection):
+                readback_inspection = response(await session.call_tool("inspect_readback_request_contract", {
+                    "request": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"}}))
+                assert readback_inspection["state"] == "CONTRACT_SHAPE_VALIDATED"
+                for inspected in (native_inspection, shell_inspection, batch_inspection, readback_inspection):
+                    assert inspected["inspection_metadata_contract"] == "registry.advisory-request-inspection.v1"
+                    assert inspected["authorization_verified"] is False
                     assert inspected["execution_performed"] is False
                     assert inspected["execution_authorized"] is False
                     assert inspected["request_modified"] is False

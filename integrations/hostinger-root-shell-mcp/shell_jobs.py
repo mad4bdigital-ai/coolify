@@ -4094,9 +4094,8 @@ def batch_request_identity(kind, items, default_key_name="", default_timeout_sec
 
 def inspect_shell_request_contract(command, key_name, timeout_seconds, mode="direct", verification=None):
     """Inspect technical input shape only; no command rewriting or admission."""
-    base = {"contract": "registry.shell-request-contract-inspection.v1",
-            "execution_performed": False, "execution_authorized": False,
-            "request_modified": False, "automatic_retry": False}
+    from request_inspection import inspection_base
+    base = inspection_base("registry.shell-request-contract-inspection.v1")
     if type(timeout_seconds) is not int:
         return {**base, "state": "INVALID", "reason": "invalid_shell_timeout"}
     try:
@@ -4112,9 +4111,8 @@ def inspect_shell_request_contract(command, key_name, timeout_seconds, mode="dir
 def inspect_shell_batch_contract(items, default_key_name="", default_timeout_seconds=None,
                                  effect_expectations=None):
     """Inspect batch input without allocating identifiers or reading credentials."""
-    base = {"contract": "registry.shell-batch-contract-inspection.v1",
-            "execution_performed": False, "execution_authorized": False,
-            "request_modified": False, "automatic_retry": False}
+    from request_inspection import inspection_base
+    base = inspection_base("registry.shell-batch-contract-inspection.v1")
     if not isinstance(items, list) or not items:
         return {**base, "state": "INVALID", "reason": "empty_or_invalid_batch"}
     if type(default_key_name) is not str:
