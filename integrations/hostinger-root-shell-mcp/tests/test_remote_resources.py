@@ -696,6 +696,31 @@ class DockerInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(observed["dependency_absence_verified"])
         self.assertFalse(observed["event_hints"]["coverage_verified"])
 
+
+    async def test_health_and_exec_events_do_not_invalidate_equal_projections(self):
+        import json
+        rows = [self.row("a")]
+        receipt = self.receipt(rows)
+        pair = json.loads(receipt["stdout"])
+        pair["events"] = {"state": "OBSERVED", "items": [
+            {"type": "container", "id": "a"*64, "action": action, "time_ns": stamp}
+            for stamp, action in enumerate(("exec_create: fixture-sensitive-argument",
+                "exec_start: fixture-sensitive-argument", "exec_die",
+                "health_status: healthy", "rename", "attach"), 1)]}
+        receipt["stdout"] = json.dumps(pair)
+        result = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt))
+        self.assertEqual(result["state"], "OBSERVED")
+        self.assertEqual(result["event_hints"]["event_count"], 0)
+        self.assertTrue(result["snapshot_consistent"])
+        self.assertFalse(result["dependency_absence_verified"])
+        self.assertNotIn("fixture-sensitive-argument", json.dumps(result))
+        pair["events"]["items"].append({"type": "container", "id": "a"*64,
+                                        "action": "start", "time_ns": 9})
+        receipt["stdout"] = json.dumps(pair)
+        changed = await rr.observe_root_docker_inventory(AsyncMock(return_value=receipt))
+        self.assertEqual(changed["state"], "SNAPSHOT_UNSTABLE")
+        self.assertEqual(changed["event_hints"]["event_count"], 1)
+
     async def test_missing_or_invalid_event_history_preserves_projection_evidence(self):
         import json
         before = [self.row("a", [{"Type": "bind", "Source": "/fixture/tree", "Destination": "/app"}])]

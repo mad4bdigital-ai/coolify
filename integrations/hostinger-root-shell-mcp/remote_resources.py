@@ -246,7 +246,21 @@ async def prove_root_systemd_readiness(execute, key_name, request_id):
 # Native Docker list includes mount summaries in a single Engine response.
 # Explicit local Unix socket avoids accidentally observing a different daemon
 # via a CLI context or DOCKER_HOST. This command performs no mutation.
-_DOCKER_INVENTORY_COMMAND = "python3 -c " + shlex.quote("""
+# Only topology/state-relevant events can invalidate a mount projection.
+# Docker exec action suffixes may contain sensitive command arguments.
+_DOCKER_PROJECTION_EVENT_ACTIONS = {
+    "container": frozenset(("create", "destroy", "start", "stop", "die",
+                           "kill", "restart", "pause", "unpause", "oom", "update")),
+    "volume": frozenset(("create", "destroy", "mount", "unmount")),
+}
+
+def _docker_projection_event_action(kind, action):
+    if not isinstance(action, str):
+        return None
+    token = action.split(":", 1)[0].strip()
+    return token if token in _DOCKER_PROJECTION_EVENT_ACTIONS.get(kind, ()) else None
+
+_DOCKER_INVENTORY_COMMAND = "python3 -c " + shlex.quote("projection_actions = " + repr({k: sorted(v) for k, v in _DOCKER_PROJECTION_EVENT_ACTIONS.items()}) + "\n" + """
 import json
 import subprocess
 
@@ -311,9 +325,14 @@ try:
         stamp = event["timeNano"]
         if type(stamp) is not int:
             raise ValueError("invalid_event_time")
-        if started <= stamp <= finished:
-            items.append({"type": event["Type"], "id": event["Actor"]["ID"],
-                          "action": event["Action"], "time_ns": stamp})
+        kind = event["Type"]
+        action = event["Action"]
+        if not isinstance(action, str):
+            raise ValueError("invalid_event_action")
+        action = action.split(":", 1)[0].strip()
+        if started <= stamp <= finished and action in projection_actions.get(kind, ()):
+            items.append({"type": kind, "id": event["Actor"]["ID"],
+                          "action": action, "time_ns": stamp})
     events = {"state": "OBSERVED", "items": items}
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
     pass
@@ -482,7 +501,9 @@ def _docker_event_hints(events, first, second):
                     or not re.fullmatch(pattern, identity) or not isinstance(action, str)
                     or not action or type(stamp) is not int or stamp <= 0):
                 raise ValueError("invalid_event")
-            identities.add((kind, identity, action, stamp))
+            action = _docker_projection_event_action(kind, action)
+            if action is not None:
+                identities.add((kind, identity, action, stamp))
         containers = {identity for kind, identity, _, _ in identities if kind == "container"}
         volumes = {identity for kind, identity, _, _ in identities if kind == "volume"}
         known = {row["id"] for row in first + second}
