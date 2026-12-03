@@ -101,8 +101,8 @@ def prepare(source, target):
     # non-sensitive caller before dispatch rather than returning isError.
     test = changes[TEST]
     test = replace_once(test,
-                        "    expect($denied->json('result.isError'))->toBeTrue();\n\n    $other",
-                        "    expect($denied->json('error.message'))->toBe('Tool ['.$tool.'] not found.');\n\n    $other")
+                        "    $denied->assertOk();\n    expect($denied->json('result.isError'))->toBeTrue();\n\n    $other",
+                        "    $denied->assertStatus(400);\n    expect($denied->json('error.message'))->toBe('Tool ['.$tool.'] not found.');\n\n    $other")
     test += r"""
 
 test('compatibility diagnostics appear only in the sensitive read catalog', function () {
