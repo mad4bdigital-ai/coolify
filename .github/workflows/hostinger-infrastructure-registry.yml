@@ -122,6 +122,20 @@ jobs:
   registry-parser-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: registry_parser_fixture
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: registry-ci-disposable-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U fixture -d registry_parser_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       APP_ENV: testing
       DB_CONNECTION: testing
@@ -170,3 +184,30 @@ jobs:
       - name: Run full compatibility Parser integration on disposable SQLite
         working-directory: coolify-compat-target
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Run exact target Parser integration on disposable PostgreSQL 15
+        working-directory: coolify-compat-target
+        env:
+          DB_CONNECTION: pgsql
+          DB_HOST: 127.0.0.1
+          DB_PORT: ${{ job.services.postgres.ports[5432] }}
+          DB_DATABASE: registry_parser_fixture
+          DB_USERNAME: fixture
+          DB_PASSWORD: registry-ci-disposable-only
+        run: |
+          set -eu
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          import os
+          assert os.environ["APP_ENV"] == "testing"
+          assert os.environ["DB_HOST"] == "127.0.0.1"
+          assert os.environ["DB_DATABASE"] == "registry_parser_fixture"
+          assert os.environ["DB_PORT"].isdigit()
+          tree = ET.parse("phpunit.xml")
+          entries = tree.findall("./php/env[@name='DB_CONNECTION']")
+          assert len(entries) == 1 and entries[0].get("value") == "testing"
+          entries[0].set("value", "pgsql")
+          tree.write("phpunit.registry-pgsql.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          php -r 'chdir(getcwd()); require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); $db=Illuminate\Support\Facades\DB::connection(); if ($db->getDriverName()!=="pgsql" || $db->getDatabaseName()!=="registry_parser_fixture" || config("database.connections.pgsql.host")!=="127.0.0.1") { throw new RuntimeException("unexpected fixture database"); } echo "DISPOSABLE_POSTGRES_CONNECTION_PASS",PHP_EOL;'
+          vendor/bin/pest --configuration phpunit.registry-pgsql.xml tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
