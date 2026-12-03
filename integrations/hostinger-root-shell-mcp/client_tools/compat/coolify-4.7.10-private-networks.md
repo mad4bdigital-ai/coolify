@@ -117,3 +117,32 @@ registry push, service replacement, migration or authorization was performed.
 Full applicationParser/database qualification and live OAuth continuity
 remain outstanding. The local image identity is an observation, not a claim
 of reproducible bit-for-bit image IDs on other builders.
+
+## Activation and rollback configuration preflight — 2026-12-03 UTC
+
+The running Coolify container remains healthy on the original image
+`sha256:3fa2d560cb41a1761c1dc3ad2ef83f0171993041e3609a9369dda9bc381094f0`.
+The local candidate image is still available with the recorded identity.
+Image inspection showed identical Config fields and platform, all 68 original
+root filesystem layers retained and exactly one additional layer.
+
+The live Compose project is source, under /data/coolify/source, with
+docker-compose.yml and docker-compose.prod.yml. A transient, stdin-only
+Compose override was rendered, not saved or applied. It selected the local
+candidate tag and pull_policy: never for coolify only. The resulting model
+differed from the original in precisely those two service keys. The other
+three services and all top-level resources were identical. No configuration
+values or credentials were emitted. Durable job 13352be48f29404799a21585c32f326e.
+
+Original Compose configuration and original image remain intact. PostgreSQL
+and Redis were healthy; their existing named volumes are coolify-db and
+coolify-redis. A future approved activation must preserve these resources,
+verify the exact candidate image ID and original rollback image immediately
+before replacement, and verify the rendered model again if configuration has
+changed. Do not use a whole-stack replacement or alter the current source
+files merely to perform this preflight.
+
+This is configuration-scope and image-identity evidence only, not a tested
+rollback, completed applicationParser integration, proof of zero downtime,
+or release authorization. An approved disposable database integration test
+and an authorized operational cutover remain outstanding.
