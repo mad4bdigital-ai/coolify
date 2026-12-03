@@ -56,7 +56,15 @@ def validate_assessment_request(operation, default_timeout_seconds=None):
     allowed = required | set(spec["parameters"]) | {"timeout_seconds"}
     if spec["family"] == "inventory":
         allowed.add("expected_payload_bytes")
-    if set(operation) - allowed:
+    if set(operation) - allowed or any(
+            not isinstance(key, str) or not (type(value) is str or
+                (key in ("post_id", "timeout_seconds", "expected_payload_bytes") and type(value) is int))
+            for key, value in operation.items()):
         raise ValueError("invalid_readback_item")
+    if "timeout_seconds" in operation:
+        validate_readback_timeout(operation["timeout_seconds"])
+    if "expected_payload_bytes" in operation and (
+            type(operation["expected_payload_bytes"]) is not int or operation["expected_payload_bytes"] <= 0):
+        raise ValueError("invalid_expected_payload_bytes")
     if default_timeout_seconds is not None:
         validate_readback_timeout(default_timeout_seconds)

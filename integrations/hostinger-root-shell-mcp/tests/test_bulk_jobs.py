@@ -65,6 +65,10 @@ class BulkJobTests(unittest.TestCase):
             validate_assessment_request(operation, 10)
             for item, timeout in (({**operation, "operation": "unknown_fixture"}, None),
                                   ({**operation, "unexpected": True}, None),
+                                  ({**operation, "timeout_seconds": 0}, None),
+                                  ({**operation, "timeout_seconds": True}, None),
+                                  ({**operation, "operation": "elementor_inventory", "expected_payload_bytes": -1}, None),
+                                  ({**operation, "operation": "file_sha256", "filename": ["fixture"]}, None),
                                   (operation, 0)):
                 with self.assertRaises(ValueError):
                     validate_assessment_request(item, timeout)
