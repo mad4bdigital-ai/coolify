@@ -18,6 +18,19 @@ class CIValidationObservationTests(unittest.TestCase):
         report = build_observation({}, {}, result.observations, result.testsRun, result.wasSuccessful())
         self.assertEqual(report["state"], "REVIEW_REQUIRED")
 
+    def test_fixture_owned_id_does_not_break_observation(self):
+        class Fixture(unittest.TestCase):
+            def test_one(self):
+                self.id = "fixture-resource"
+            def test_two(self):
+                self.id = "fixture-resource"
+        result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=ObservationResult).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Fixture))
+        self.assertTrue(result.wasSuccessful())
+        self.assertEqual(result.testsRun, 2)
+        self.assertEqual(len(result.observations), 2)
+        self.assertTrue(all(r["state"] == "PASS" for r in result.observations.values()))
+
     def test_exact_context_is_only_review_candidate(self):
         context = {"source_sha256": "a", "python": "fixture"}
         report = build_observation(context, context, {"test_example.Fixture.test_one":
