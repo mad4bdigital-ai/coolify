@@ -433,8 +433,34 @@ def _validate_source_evidence(record):
     evidence = record.get("acceptance_source_evidence", {})
     if not isinstance(evidence, dict):
         raise ValueError("invalid_source_evidence")
+    history = record.get("acceptance_reconciliation_history", [])
+    if (not isinstance(history, list)
+            or ("acceptance_reconciliation_history" in record or "acceptance_reconciliation_history_sha256" in record)
+            and record.get("acceptance_reconciliation_history_sha256") != _digest(history)):
+        raise ValueError("invalid_source_evidence_history")
+    previous_revision = -1
+    previous = {}
+    historical = []
+    for event in history:
+        revision = event["revision"]
+        if (type(revision) is not int or not previous_revision < revision <= record["revision"]
+                or not isinstance(event["changes"], dict) or not event["changes"]):
+            raise ValueError("invalid_source_evidence_history")
+        previous_revision = revision
+        for name, change in event["changes"].items():
+            old, new = change["before"], change["after"]
+            if (name not in bindings or old == new
+                    or old["task_sha256"] != new["task_sha256"]
+                    or old["acceptance_sha256"] != new["acceptance_sha256"]
+                    or new["task_sha256"] != bindings[name]["task_sha256"]
+                    or (name in previous and previous[name] != old)):
+                raise ValueError("invalid_source_evidence_history")
+            previous[name] = new
+            historical.extend((old, new))
+    if any(bindings[name] != binding for name, binding in previous.items()):
+        raise ValueError("invalid_source_evidence_history")
     referenced = set()
-    for binding in bindings.values():
+    for binding in [*bindings.values(), *historical]:
         if "source_evidence_sha256" not in binding:
             continue
         key = binding["source_evidence_sha256"]
@@ -649,6 +675,7 @@ def _view(record):
             "closure": closure, "counts": counts, "nodes": nodes,
             "intent_sha256": record["intent_sha256"],
             "extension_count": len(record.get("extensions", {})),
+            "acceptance_reconciliation_count": len(record.get("acceptance_reconciliation_history", [])),
             "acceptance_contract_states": acceptance_states,
             "acceptance_source_review": _source_review(record, acceptance_states),
             "autorun": record.get("autorun", {"enabled": False, "state": "disabled"}),
@@ -686,6 +713,87 @@ def _source_review(record, states):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError):
             results[name] = {"state": "CURRENT_SOURCE_UNAVAILABLE", "source_evidence_sha256": key}
     return results
+
+
+def reconcile_acceptance(plan_id, expected_revision, reviewed_proposal_sha256=None):
+    """Discover and optionally bind a reviewed source transition before any attempt.
+
+    A matching declared predicate does not prove code equivalence. The proposal
+    pins the precise old/new bindings and plan revision; applying it preserves
+    intent, history and attempts and pauses autorun. Never dispatch here.
+    """
+    from readback_operations import classify_source_changes
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("invalid_workflow_revision")
+    if reviewed_proposal_sha256 is not None and (
+            not isinstance(reviewed_proposal_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", reviewed_proposal_sha256)):
+        raise ValueError("invalid_acceptance_proposal_digest")
+    directory = _directory(plan_id)
+    with _lock():
+        record = _load(directory)
+        if record["revision"] != expected_revision:
+            raise ValueError("workflow_revision_conflict")
+        proposals, snapshots, outcomes, observed = {}, {}, {}, {}
+        for task in record["intent"]["tasks"]:
+            name = task["id"]
+            node = record["nodes"][name]
+            old = record.get("acceptance_bindings", {}).get(name)
+            if node["state"] != "pending" or node["phase"] != "execute" or node["attempts"]:
+                outcomes[name] = {"state": "EXECUTION_HISTORY_PRESERVED"}
+                continue
+            if old is None or "implementation_sha256" not in old:
+                outcomes[name] = {"state": "HISTORICAL_SOURCE_EVIDENCE_UNAVAILABLE"}
+                continue
+            try:
+                if old["acceptance_sha256"] != _task_acceptance_contract(task):
+                    outcomes[name] = {"state": "DECLARED_ACCEPTANCE_CHANGED"}
+                    continue
+                key = _task_source_key(task)
+                if key not in observed:
+                    observed[key] = _task_source_evidence(task)
+                snapshot = observed[key]
+                new = _acceptance_binding(task, snapshot)
+                if old == new:
+                    outcomes[name] = {"state": "MATCH"}
+                    continue
+                prior_key = old.get("source_evidence_sha256")
+                if prior_key is None and old["implementation_sha256"] != new["implementation_sha256"]:
+                    outcomes[name] = {"state": "HISTORICAL_SOURCE_EVIDENCE_UNAVAILABLE"}
+                    continue
+                comparison = (classify_source_changes(record["acceptance_source_evidence"][prior_key], snapshot)
+                              if prior_key is not None else {"state": "MATCHING_DIGEST_OBSERVED_NOW"})
+                proposals[name] = {"before": old, "after": new}
+                snapshots[new["source_evidence_sha256"]] = snapshot
+                outcomes[name] = {"state": "REVIEWABLE_TRANSITION", "comparison": comparison}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError):
+                outcomes[name] = {"state": "CURRENT_SOURCE_UNAVAILABLE"}
+        proposal = {"contract": "registry.acceptance-reconciliation.v1", "plan_id": plan_id,
+                    "revision": expected_revision, "intent_sha256": record["intent_sha256"],
+                    "changes": proposals}
+        digest = _digest(proposal)
+        changed = False
+        if reviewed_proposal_sha256 is not None:
+            if reviewed_proposal_sha256 != digest:
+                raise ValueError("acceptance_proposal_conflict")
+            if proposals:
+                record["acceptance_bindings"].update({name: change["after"] for name, change in proposals.items()})
+                record["acceptance_bindings_sha256"] = _digest(record["acceptance_bindings"])
+                record.setdefault("acceptance_source_evidence", {}).update(snapshots)
+                record["revision"] += 1
+                history = record.setdefault("acceptance_reconciliation_history", [])
+                history.append({"revision": record["revision"], "proposal_sha256": digest,
+                                "changes": proposals})
+                record["acceptance_reconciliation_history_sha256"] = _digest(history)
+                record["autorun"] = {"enabled": False, "state": "paused"}
+                _validate_source_evidence(record)
+                _save(directory, record)
+                changed = True
+        return {"contract": proposal["contract"], "plan_id": plan_id,
+                "revision": record["revision"], "proposal_sha256": digest,
+                "changes": proposals, "outcomes": outcomes, "checkpoint_changed": changed,
+                "semantic_equivalence_proven": False, "execution_dispatched": False,
+                "automatic_retry": False}
 
 
 def maintain_retention(min_age_seconds=86400, apply=False):

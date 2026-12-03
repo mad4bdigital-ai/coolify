@@ -1104,6 +1104,26 @@ def reconcile_adaptive_workflow_claim(plan_id: str, task_id: str, expected_revis
 
 
 @server.tool()
+def reconcile_adaptive_workflow_acceptance(plan_id: str, expected_revision: int,
+                                          reviewed_proposal_sha256: str | None = None) -> dict:
+    """Discover source transitions for never-attempted pending tasks.
+
+    Omit the digest to preview all eligible transitions. Review their source
+    changes, then supply the exact proposal digest and revision to bind them.
+    A changed predicate, absent historical baseline with changed digest, or
+    any previous attempt is excluded. Does not prove semantic equivalence,
+    dispatch work, or enable autorun.
+    """
+    from adaptive_workflow import reconcile_acceptance
+    try:
+        return reconcile_acceptance(plan_id, expected_revision, reviewed_proposal_sha256)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except (OSError, KeyError, TypeError):
+        return {"error": "workflow_storage_unavailable", "plan_id": plan_id}
+
+
+@server.tool()
 def recheck_adaptive_workflow_verifier(plan_id: str, task_id: str) -> dict:
     """Reopen a failed independent verifier of a completed shell step.
 

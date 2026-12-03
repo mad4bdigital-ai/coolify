@@ -773,6 +773,52 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["acceptance_source_review"]["a"]["dispatch_authorized"])
         self.assertEqual(w._load(directory), before)
 
+    def test_acceptance_reconciliation_preserves_history_and_requires_exact_proposal(self):
+        from readback_operations import _implementation_digest
+        import copy
+        self.create([read("a"), read("b")])
+        directory = w._directory(self.id)
+        before = w._load(directory)
+        old_key = before["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        snapshot = copy.deepcopy(before["acceptance_source_evidence"][old_key])
+        module = next(iter(snapshot["sources"]))
+        snapshot["sources"][module]["sha256"] = "0"*64
+        snapshot["implementation_sha256"] = _implementation_digest(
+            {name: item["sha256"] for name, item in snapshot["sources"].items()})
+        with patch.object(w, "_task_source_evidence", return_value=snapshot):
+            preview = w.reconcile_acceptance(self.id, 0)
+            self.assertEqual(set(preview["changes"]), {"a", "b"})
+            self.assertFalse(preview["checkpoint_changed"])
+            self.assertEqual(w._load(directory), before)
+            with self.assertRaisesRegex(ValueError, "acceptance_proposal_conflict"):
+                w.reconcile_acceptance(self.id, 0, "0"*64)
+            applied = w.reconcile_acceptance(self.id, 0, preview["proposal_sha256"])
+            self.assertTrue(applied["checkpoint_changed"])
+            self.assertFalse(applied["execution_dispatched"])
+            with self.assertRaisesRegex(ValueError, "workflow_revision_conflict"):
+                w.reconcile_acceptance(self.id, 0, preview["proposal_sha256"])
+        after = w._load(directory)
+        self.assertEqual(after["intent"], before["intent"])
+        self.assertEqual(after["nodes"], before["nodes"])
+        self.assertEqual(after["acceptance_source_evidence"][old_key], before["acceptance_source_evidence"][old_key])
+        self.assertEqual(after["acceptance_reconciliation_history"][0]["changes"]["a"]["before"],
+                         before["acceptance_bindings"]["a"])
+        self.assertEqual(len(after["acceptance_source_evidence"]), 2)
+        self.assertFalse(after["autorun"]["enabled"])
+        self.assertEqual(self.calls, [])
+
+    async def test_acceptance_reconciliation_excludes_attempted_and_changed_predicates(self):
+        self.create([read("a"), read("b", ["a"])])
+        await self.advance()
+        before = w._load(w._directory(self.id))
+        with patch.object(w, "_task_acceptance_contract", return_value="0"*64):
+            review = w.reconcile_acceptance(self.id, before["revision"])
+        self.assertEqual(review["outcomes"]["a"]["state"], "EXECUTION_HISTORY_PRESERVED")
+        self.assertEqual(review["outcomes"]["b"]["state"], "DECLARED_ACCEPTANCE_CHANGED")
+        self.assertEqual(review["changes"], {})
+        self.assertEqual(w._load(w._directory(self.id)), before)
+        self.assertEqual(len(self.calls), 1)
+
     def test_python_source_normalization_preserves_code_changes(self):
         from readback_operations import _normalized_python_source
         self.assertEqual(_normalized_python_source(b"def f():\n    return 1\n"),
