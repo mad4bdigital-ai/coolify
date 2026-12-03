@@ -353,3 +353,25 @@ observations are not individual request traces and can miss failures between
 probes or before metrics become available. No proof of execution or automated
 replay. The separate nonroot gateway volume requires live initialization and
 ownership verification. Full cross-layer request correlation remains separate.
+
+
+### Durable job admission fence (first phase)
+
+The local operator helper shell_jobs.change_deployment_admission_fence
+serializes pause/resume under the same volume-directory flock used by
+_admit_job. The exact fence ID and candidate commit bind the persistent
+private marker. Fresh durable worker admissions fail closed while paused or
+when the marker is invalid. Existing receipt and status reads remain
+available; this does not stop, cancel, replay or certify existing work.
+The marker is not automatically expired. Only exact-ID resume clears it.
+
+This covers the durable worker admission path (shell, readback and native
+batches), not every synchronous MCP operation. Existing batch members can
+receive individual admission rejections while a pause is active; there is
+no automatic retry. Workflow dispatch/autorun and synchronous transport
+admission still require explicit coordination before full service drain.
+The read-only deployment observation now exposes the fence separately
+from drain_lock_held and deployment_authorized, which remain false.
+Do not enable the marker on a mixed-version service where old workers do
+not honor it. No new MCP mutation or scheduler is registered, and no
+release-ref move or service replacement is authorized by this marker.

@@ -3319,6 +3319,93 @@ def admission_profile_snapshot():
                 "live_policy_changed": False}
 
 
+# Operator-owned admission fence. Use the existing volume-wide admission lock.
+# This is not a remote settlement certificate or a release authorization.
+_DEPLOYMENT_FENCE_NAME = "_deployment-admission-fence.json"
+_DEPLOYMENT_FENCE_CONTRACT = "registry.deployment-admission-fence.v1"
+
+
+def _valid_fence_identity(value, length):
+    return (isinstance(value, str) and len(value) == length
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def _read_deployment_fence():
+    try:
+        fd = os.open(ROOT / _DEPLOYMENT_FENCE_NAME,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size > 4096):
+            raise ValueError("invalid_deployment_admission_fence")
+        raw = stream.read(4097)
+    record = json.loads(raw)
+    if (len(raw) > 4096 or not isinstance(record, dict)
+            or set(record) != {"contract", "fence_id", "candidate_sha"}
+            or record["contract"] != _DEPLOYMENT_FENCE_CONTRACT
+            or not _valid_fence_identity(record["fence_id"], 32)
+            or not _valid_fence_identity(record["candidate_sha"], 40)):
+        raise ValueError("invalid_deployment_admission_fence")
+    return record
+
+
+def deployment_admission_fence_observation():
+    """A read-only observation, not a grant and not a remote process check."""
+    try:
+        if not ROOT.is_dir() or ROOT.is_symlink():
+            raise ValueError("job_store_unavailable")
+        record = _read_deployment_fence()
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return {"state": "UNAVAILABLE", "scope": "durable_job_admission",
+                "deployment_authorized": False}
+    return {"state": "PAUSED" if record is not None else "OPEN",
+            "scope": "durable_job_admission",
+            "candidate_sha": record["candidate_sha"] if record else None,
+            "deployment_authorized": False}
+
+
+def change_deployment_admission_fence(action, fence_id, candidate_sha):
+    """Local operator helper; intentionally not an MCP mutation tool.
+
+    A pause persists across container replacement. No expiration, automatic
+    reopening, worker cancellation, remote calls, or Git ref changes.
+    Only the exact owner identity may release it, under the same admission lock.
+    """
+    if (action not in ("pause", "resume")
+            or not _valid_fence_identity(fence_id, 32)
+            or not _valid_fence_identity(candidate_sha, 40)):
+        raise ValueError("invalid_deployment_fence_request")
+    record = {"contract": _DEPLOYMENT_FENCE_CONTRACT,
+              "fence_id": fence_id, "candidate_sha": candidate_sha}
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = _read_deployment_fence()
+        if current is not None and current != record:
+            raise ValueError("deployment_fence_identity_conflict")
+        path = ROOT / _DEPLOYMENT_FENCE_NAME
+        if action == "pause" and current is None:
+            _write(path, record)
+            os.fsync(fd)
+        elif action == "resume":
+            if current is None:
+                raise ValueError("deployment_fence_not_observed")
+            path.unlink()
+            os.fsync(fd)
+        observed = _read_deployment_fence()
+        if observed != (record if action == "pause" else None):
+            raise ValueError("deployment_fence_readback_mismatch")
+        return {"state": "PAUSED" if observed else "OPEN",
+                "candidate_sha": candidate_sha, "deployment_authorized": False,
+                "remote_settlement_verified": False, "automatic_retry": False}
+    finally:
+        os.close(fd)
+
+
 def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
@@ -3331,6 +3418,14 @@ def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, bat
         fcntl.flock(fd, fcntl.LOCK_EX)
         _admission_elapsed("lock_wait", started)
         locked = _admission_clock()
+        # The same lock protects the marker transition and worker admission.
+        # Invalid markers fail closed; existing receipt/status reads stay available.
+        try:
+            paused = _read_deployment_fence() is not None
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return {"state": "rejected", "error": "deployment_admission_fence_unavailable"}
+        if paused:
+            return {"state": "rejected", "error": "deployment_admission_paused"}
         result = _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
     finally:
         if "locked" in locals():

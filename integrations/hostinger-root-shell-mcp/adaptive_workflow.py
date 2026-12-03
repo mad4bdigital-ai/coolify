@@ -90,6 +90,9 @@ def deployment_observation():
     enabled = snapshot["autorun_enabled_plans"] if snapshot is not None else None
     uncertain_tasks = snapshot["task_states"].get("unknown", 0) if snapshot is not None else None
     reasons = []
+    admission_fence = jobs.deployment_admission_fence_observation()
+    if admission_fence['state'] != 'OPEN':
+        reasons.append('deployment_admission_fence_' + admission_fence['state'].lower())
     if health["health"] == "unavailable":
         reasons.append("job_store_observation_unavailable")
     if snapshot is None or not snapshot["complete"]:
@@ -133,6 +136,7 @@ def deployment_observation():
             "jobs_with_evidence_gaps": health["jobs_with_evidence_gaps"],
             "active_workflow_tasks": active_tasks, "unknown_workflow_tasks": uncertain_tasks,
             "autorun_enabled_plans": enabled,
+            "deployment_admission_fence": admission_fence,
             "drain_lock_held": False, "remote_process_tree_verified": False,
             "deployment_authorized": False, "mutation_performed": False,
             "automatic_retry": False}
