@@ -786,6 +786,44 @@ def _closure(states):
             "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
 
 
+def _failure_summary(record):
+    """Report saved workflow states without changing admission or retry policy."""
+    nodes = record["nodes"]
+    classes = Counter()
+    for node in nodes.values():
+        state = node["state"]
+        reason = node.get("reason")
+        if state in ("completed", "verified"):
+            label = "accepted"
+        elif state == "unknown":
+            label = "receipt_unconfirmed"
+        elif state == "rejected":
+            label = "admission_rejected"
+        elif state == "failed":
+            label = "execution_failed"
+        elif state == "verification_failed":
+            label = "acceptance_mismatch"
+        elif state == "blocked_dependency":
+            label = "dependency_not_accepted"
+        elif state == "pending" and reason == "resource_deferred":
+            label = "resource_deferred"
+        elif state == "pending" and reason == "eligible_readback_retry":
+            label = "existing_readback_retry_policy"
+        elif state == "pending":
+            label = "pending"
+        elif state in ("dispatching", "running"):
+            label = "active"
+        else:
+            label = "unclassified"
+        classes[label] += 1
+    return {"contract": "registry.workflow-failure-summary.v1",
+            "counts": dict(sorted(classes.items())),
+            "scope": "retained_workflow_state_only",
+            "client_side_rejections_observable": False,
+            "dispatch_authorized": False, "retry_authorized": False,
+            "state_changed": False}
+
+
 def _view(record):
     nodes = record["nodes"]
     counts = dict(Counter(node["state"] for node in nodes.values()))
@@ -798,6 +836,7 @@ def _view(record):
                              for task in record["intent"]["tasks"]}
     return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
             "closure": closure, "counts": counts, "nodes": nodes,
+            "failure_summary": _failure_summary(record),
             "intent_sha256": record["intent_sha256"],
             "extension_count": len(record.get("extensions", {})),
             "acceptance_reconciliation_count": len(record.get("acceptance_reconciliation_history", [])),
