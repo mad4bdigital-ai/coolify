@@ -1004,6 +1004,41 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w._load(directory)["acceptance_bindings"]["a"], binding)
         self.assertEqual(self.calls, [])
 
+    def test_symbol_projection_matches_original_deepcopy_algorithm(self):
+        import ast
+        import copy
+        from readback_operations import _python_symbol_observation
+
+        def original(raw):
+            tree = ast.parse(raw)
+            kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+            names = [node.name for node in tree.body if isinstance(node, kinds)]
+            def digest(node):
+                return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+            functions = {}
+            shared = copy.deepcopy(tree)
+            for source, projected in zip(tree.body, shared.body):
+                if not isinstance(source, kinds) or names.count(source.name) != 1:
+                    continue
+                functions[source.name] = digest(ast.Module(body=source.body, type_ignores=[]))
+                projected.body = [ast.Pass()]
+            return digest(shared), tuple(sorted(functions.items()))
+
+        fixture = (
+            "import math\n"
+            "@decorator\n"
+            "def unique(value: int = 1):\n    return value\n"
+            "async def async_unique():\n    return 2\n"
+            "def duplicate():\n    return 3\n"
+            "def duplicate():\n    return 4\n"
+            "class Fixture:\n    def method(self):\n        return 5\n"
+        )
+        root = Path(w.__file__).parent
+        for raw in (fixture, (root / "readback_operations.py").read_bytes(),
+                    (root / "adaptive_workflow.py").read_bytes()):
+            with self.subTest(source_length=len(raw)):
+                self.assertEqual(_python_symbol_observation(raw), original(raw))
+
     def test_python_source_normalization_preserves_code_changes(self):
         from readback_operations import _normalized_python_source
         self.assertEqual(_normalized_python_source(b"def f():\n    return 1\n"),
