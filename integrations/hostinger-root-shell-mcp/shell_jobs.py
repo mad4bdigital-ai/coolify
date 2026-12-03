@@ -2133,7 +2133,9 @@ def _historical_direct_request_state(job_id, data, manifest):
             for value in frontier:
                 if value.strip() and "\x00" not in value:
                     for key_name in (key, ""):
-                        identity = shell_request_identity(value, key_name, timeout, "direct")
+                        predicates = manifest.get("effect_expectations", {}).get("predicates")
+                        verification = predicates[0] if predicates else None
+                        identity = shell_request_identity(value, key_name, timeout, "direct", verification)
                         if _batch_request_digest(identity) == manifest["request_sha256"]:
                             matches.add(value)
                 try:
@@ -2163,7 +2165,20 @@ def _historical_batch_binding(job_id, data):
         manifest = _load_batch_manifest(batch_id)
         if job_id not in manifest["job_ids"]:
             return {"state": "BATCH_MEMBER_CONFLICT", "batch_id": batch_id}
+        record = manifest.get("effect_expectations")
+        predicate = record["predicates"][manifest["job_ids"].index(job_id)] if record else None
+        expectation = {}
+        if predicate is not None:
+            expectation["pre_dispatch_effect_context"] = {
+                "state": "BOUND_READBACK_EXPECTATION",
+                "expectation_source": "immutable_batch_intent",
+                "verification_operation": predicate["args"]["operation"],
+                "verification_request_sha256": _batch_request_digest(
+                    batch_request_identity("readback", [predicate["args"]])),
+                "expected_stdout_sha256": predicate["expected_stdout_sha256"],
+                "effect_verified": False, "execution_authorized": False, "automatic_retry": False}
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
+                **expectation,
                 "request_sha256": manifest["request_sha256"],
                 "member_count": len(manifest["job_ids"]),
                 "direct_request_identity_state": _historical_direct_request_state(job_id, data, manifest)}
@@ -2245,7 +2260,8 @@ def _historical_evidence_rows():
     from adaptive_workflow import historical_effect_contexts
     contexts = historical_effect_contexts(rows)
     for row in rows:
-        context = contexts.get(row["job_id"], {"state": "NO_BOUND_EXPECTATION"})
+        context = contexts.get(row["job_id"], row["historical_batch_binding"].get(
+            "pre_dispatch_effect_context", {"state": "NO_BOUND_EXPECTATION"}))
         row["historical_effect_context"] = context
         if context["state"] in ("WORKFLOW_IDENTITY_CONFLICT", "WORKFLOW_INDEX_UNAVAILABLE"):
             row["next_evidence_route"] = "record_integrity_review"
@@ -3177,7 +3193,15 @@ def _load_batch_manifest(batch_id):
     try:
         for job_id in manifest["job_ids"]:
             _path(job_id)
-    except ValueError:
+        if "effect_expectations" in manifest:
+            record = manifest["effect_expectations"]
+            if (not isinstance(record, dict)
+                    or manifest.get("request_contract") not in ("registry.direct-root-shell.v1",
+                        "registry.async-root-shell.v1", "registry.root-shell-batch.v1")
+                    or record != _effect_expectation_manifest(batch_id, manifest["request_sha256"],
+                        manifest["job_ids"], record["predicates"])):
+                raise ValueError("invalid_effect_expectation_binding")
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise BatchError("invalid_batch_manifest") from None
     return manifest
 
@@ -3280,7 +3304,30 @@ def _batch_request_digest(request):
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def shell_request_identity(command, key_name, timeout_seconds, mode="direct"):
+def _validate_effect_expectations(expectations, count):
+    """Optional per-member immutable predicates, not execution authority."""
+    if not isinstance(expectations, list) or len(expectations) != count:
+        raise ValueError("invalid_effect_expectations")
+    from readback_operations import validate_assessment_request
+    for predicate in expectations:
+        if predicate is None:
+            continue
+        if not isinstance(predicate, dict) or set(predicate) != {"args", "expected_stdout_sha256"}:
+            raise ValueError("invalid_effect_expectation")
+        digest = predicate["expected_stdout_sha256"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("invalid_expected_digest")
+        validate_assessment_request(predicate["args"])
+
+
+def _effect_expectation_manifest(batch_id, request_sha256, job_ids, expectations):
+    _validate_effect_expectations(expectations, len(job_ids))
+    record = {"contract": "registry.batch-effect-expectations.v1", "batch_id": batch_id,
+              "request_sha256": request_sha256, "job_ids": job_ids, "predicates": expectations}
+    return {**record, "binding_sha256": _batch_request_digest(record)}
+
+
+def shell_request_identity(command, key_name, timeout_seconds, mode="direct", verification=None):
     """Canonical identity shared by preflight and both single-shell entry points."""
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         raise ValueError("invalid_shell_command")
@@ -3296,16 +3343,26 @@ def shell_request_identity(command, key_name, timeout_seconds, mode="direct"):
         contract = "registry.async-root-shell.v1"
     else:
         raise ValueError("invalid_shell_request_mode")
-    return {"contract": contract, "command": command, "key_name": key_name,
-            "timeout_seconds": timeout}
+    identity = {"contract": contract, "command": command, "key_name": key_name,
+                "timeout_seconds": timeout}
+    if verification is not None:
+        _validate_effect_expectations([verification], 1)
+        identity["effect_expectations"] = [verification]
+    return identity
 
 
-def batch_request_identity(kind, items, default_key_name="", default_timeout_seconds=None):
+def batch_request_identity(kind, items, default_key_name="", default_timeout_seconds=None, effect_expectations=None):
     """Canonical persisted identities, compatible with existing v1 manifests."""
     if kind == "shell":
-        return {"contract": "registry.root-shell-batch.v1", "jobs": items,
-                "default_key_name": default_key_name,
-                "default_timeout_seconds": default_timeout_seconds}
+        identity = {"contract": "registry.root-shell-batch.v1", "jobs": items,
+                    "default_key_name": default_key_name,
+                    "default_timeout_seconds": default_timeout_seconds}
+        if effect_expectations is not None:
+            _validate_effect_expectations(effect_expectations, len(items))
+            identity["effect_expectations"] = effect_expectations
+        return identity
+    if effect_expectations is not None:
+        raise ValueError("effect_expectations_require_shell_batch")
     if kind == "readback":
         identity = {"contract": "registry.scoped-readback-batch.v1", "operations": items}
         if default_timeout_seconds is not None:
@@ -3341,9 +3398,9 @@ def _prepare_operation_identity(identity, operation_id, next_tool, recovery_tool
     return result
 
 
-def prepare_shell_request_identity(command, key_name, timeout_seconds, mode="direct", operation_id=""):
+def prepare_shell_request_identity(command, key_name, timeout_seconds, mode="direct", operation_id="", verification=None):
     """Optional pre-dispatch identity preparation. No job, reservation or SSH call."""
-    identity = shell_request_identity(command, key_name, timeout_seconds, mode)
+    identity = shell_request_identity(command, key_name, timeout_seconds, mode, verification)
     return {"contract": "registry.shell-request-preparation.v1",
             "mode": mode, "effective_timeout_seconds": identity["timeout_seconds"],
             **_prepare_operation_identity(identity, operation_id,
@@ -3358,7 +3415,7 @@ def validate_job_timeout(value):
     return value
 
 
-def prepare_batch_request_identity(kind, items, operation_id="", default_key_name="", default_timeout_seconds=None):
+def prepare_batch_request_identity(kind, items, operation_id="", default_key_name="", default_timeout_seconds=None, effect_expectations=None):
     """Prepare a root or scoped batch identifier with existing submission shape."""
     if kind not in ("shell", "readback"):
         raise ValueError("invalid_batch_request_kind")
@@ -3377,7 +3434,7 @@ def prepare_batch_request_identity(kind, items, operation_id="", default_key_nam
         raise ValueError("invalid_batch_shape")
     if default_timeout_seconds is not None:
         validate_job_timeout(default_timeout_seconds)
-    identity = batch_request_identity(kind, items, default_key_name, default_timeout_seconds)
+    identity = batch_request_identity(kind, items, default_key_name, default_timeout_seconds, effect_expectations)
     result = _prepare_operation_identity(identity, operation_id,
                  "start_shell_batch" if kind == "shell" else "start_readback_batch",
                  "get_job_batch", single=False)
@@ -3582,7 +3639,15 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
                 raise BatchConflict(manifest, identity)
             return batch_status(batch_id, limit=page_limit)
         identifiers = [uuid.uuid4().hex for _ in jobs]
+        expectation_record = {}
+        if isinstance(identity, dict) and "effect_expectations" in identity:
+            if _request_contract(identity) not in ("registry.direct-root-shell.v1",
+                    "registry.async-root-shell.v1", "registry.root-shell-batch.v1"):
+                raise ValueError("invalid_effect_expectation_contract")
+            expectation_record["effect_expectations"] = _effect_expectation_manifest(
+                batch_id, digest, identifiers, identity["effect_expectations"])
         _publish_batch_manifest(directory, {
+            **expectation_record,
             "contract": "registry.durable-job-batch.v1",
             "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,
             "request_contract": _request_contract(identity),

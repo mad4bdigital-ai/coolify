@@ -364,7 +364,8 @@ def _root_shell_argv(command, key_path):
 
 @server.tool()
 def prepare_shell_request_identity(command: str, key_name: str, timeout_seconds: int = 60,
-                                   mode: str = "direct", operation_id: str = "") -> dict:
+                                   mode: str = "direct", operation_id: str = "",
+                                   verification: dict | None = None) -> dict:
     """Prepare an optional stable request ID before a new logical shell operation.
 
     Omit operation_id for a fresh logical operation, or persist and reuse an
@@ -375,7 +376,7 @@ def prepare_shell_request_identity(command: str, key_name: str, timeout_seconds:
     """
     from shell_jobs import prepare_shell_request_identity as prepare, BatchError
     try:
-        return prepare(command, key_name, timeout_seconds, mode, operation_id)
+        return prepare(command, key_name, timeout_seconds, mode, operation_id, verification)
     except BatchError as exc:
         return {"error": str(exc), "execution_dispatched": False, "automatic_retry": False}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -385,7 +386,7 @@ def prepare_shell_request_identity(command: str, key_name: str, timeout_seconds:
 
 @server.tool()
 def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 3600,
-                    request_id: str = "") -> dict:
+                    request_id: str = "", verification: dict | None = None) -> dict:
     """Start a durable root SSH job without waiting for completion.
 
     Supply a unique 32-character lowercase hexadecimal request_id before
@@ -399,6 +400,8 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
     if "\x00" in command:
         return {"error": "invalid_shell_command"}
     if not request_id:
+        if verification is not None:
+            return {"error": "verification_requires_request_id", "automatic_retry": False}
         keys = available_keys()
         if key_name not in keys:
             return {"selection_required": True, "choices": list(keys)}
@@ -408,7 +411,7 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
         return {"error": "invalid_shell_timeout"}
     try:
-        identity = shell_request_identity(command, key_name, timeout_seconds, "async")
+        identity = shell_request_identity(command, key_name, timeout_seconds, "async", verification)
         existing = replay_batch(request_id, identity, page_limit=1)
         if existing is None:
             keys = available_keys()
@@ -430,7 +433,8 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
 @server.tool()
 def prepare_batch_request_identity(kind: str, items: list[dict[str, str | int]],
                                    operation_id: str = "", default_key_name: str = "",
-                                   default_timeout_seconds: int | None = None) -> dict:
+                                   default_timeout_seconds: int | None = None,
+                                   effect_expectations: list[dict | None] | None = None) -> dict:
     """Optional stable bulk identity for a new logical shell or scoped readback batch.
 
     Persist the token and batch ID before submission. Use identical items and
@@ -441,7 +445,7 @@ def prepare_batch_request_identity(kind: str, items: list[dict[str, str | int]],
     """
     from shell_jobs import prepare_batch_request_identity as prepare, BatchError
     try:
-        return prepare(kind, items, operation_id, default_key_name, default_timeout_seconds)
+        return prepare(kind, items, operation_id, default_key_name, default_timeout_seconds, effect_expectations)
     except BatchError as exc:
         return {"error": str(exc), "execution_dispatched": False, "automatic_retry": False}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -452,7 +456,8 @@ def prepare_batch_request_identity(kind: str, items: list[dict[str, str | int]],
 @server.tool()
 async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
                             default_key_name: str = "", default_timeout_seconds: int | None = None,
-                            page_size: int = 100) -> dict:
+                            page_size: int = 100,
+                            effect_expectations: list[dict | None] | None = None) -> dict:
     """Submit independent durable root SSH commands using existing mounted key choices.
 
     Each item has command and optional key_name and timeout_seconds. The key
@@ -478,8 +483,8 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
             validate_readback_timeout(default_timeout_seconds)
         except ValueError:
             return {"error": "invalid_readback_timeout"}
-    identity = batch_request_identity("shell", jobs, default_key_name, default_timeout_seconds)
     try:
+        identity = batch_request_identity("shell", jobs, default_key_name, default_timeout_seconds, effect_expectations)
         existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
         if existing is not None:
             return existing
@@ -1121,7 +1126,7 @@ def list_ssh_keys() -> dict:
 
 @server.tool()
 async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int = 60,
-                          request_id: str = "") -> dict:
+                          request_id: str = "", verification: dict | None = None) -> dict:
     """Execute a fresh root SSH command through the durable job engine and wait for its receipt.
 
     Commands can mutate production data. Use a unique 32-character lowercase
@@ -1145,7 +1150,7 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
     logger = logging.getLogger(__name__)
     stage = "admission"
     try:
-        identity = shell_request_identity(command, key_name, timeout, "direct")
+        identity = shell_request_identity(command, key_name, timeout, "direct", verification)
         report = await asyncio.to_thread(replay_batch, request_id, identity, page_limit=1)
         if report is None:
             keys = available_keys()

@@ -21,6 +21,47 @@ class BulkJobTests(unittest.TestCase):
             {"argv": ["ssh", "fixture", "read-two"], "timeout_seconds": 10, "key_name": "fixture"},
         ]
 
+    def test_effect_expectation_is_persisted_before_spawn_and_part_of_identity(self):
+        predicate = {"args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"},
+                     "expected_stdout_sha256": "1"*64}
+        identity = shell_jobs.batch_request_identity("shell", [{"command": "fixture"}],
+                                                      effect_expectations=[predicate])
+        def spawn(*args, **kwargs):
+            manifest = shell_jobs._load_batch_manifest(self.batch_id)
+            self.assertEqual(manifest["effect_expectations"]["predicates"], [predicate])
+            self.assertEqual(manifest["request_sha256"], shell_jobs._batch_request_digest(identity))
+            return type("Worker", (), {"pid": 123})()
+        with patch.object(shell_jobs.subprocess, "Popen", side_effect=spawn) as launch:
+            first = shell_jobs.start_batch(self.batch_id, self.jobs[:1], request_identity=identity)
+            shell_jobs.replay_batch(self.batch_id, identity)
+            changed = shell_jobs.batch_request_identity("shell", [{"command": "fixture"}],
+                effect_expectations=[{**predicate, "expected_stdout_sha256": "2"*64}])
+            with self.assertRaises(shell_jobs.BatchConflict):
+                shell_jobs.replay_batch(self.batch_id, changed)
+            launch.assert_called_once()
+        job_id = first["items"][0]["job_id"]
+        binding = shell_jobs._historical_batch_binding(job_id, {"batch_id": self.batch_id})
+        self.assertEqual(binding["pre_dispatch_effect_context"]["expectation_source"], "immutable_batch_intent")
+        self.assertFalse(binding["pre_dispatch_effect_context"]["effect_verified"])
+        manifest_path = shell_jobs._batch_path(self.batch_id) / "manifest.json"
+        corrupted = json.loads(manifest_path.read_text())
+        corrupted["effect_expectations"]["predicates"][0]["expected_stdout_sha256"] = "3"*64
+        manifest_path.write_text(json.dumps(corrupted))
+        with self.assertRaisesRegex(shell_jobs.BatchError, "invalid_batch_manifest"):
+            shell_jobs._load_batch_manifest(self.batch_id)
+
+    def test_legacy_identity_unchanged_and_predicate_shape_validated(self):
+        legacy = shell_jobs.shell_request_identity("fixture", "fixture", 60)
+        self.assertNotIn("effect_expectations", legacy)
+        predicate = {"args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"},
+                     "expected_stdout_sha256": "1"*64}
+        new = shell_jobs.shell_request_identity("fixture", "fixture", 60, verification=predicate)
+        self.assertNotEqual(shell_jobs._batch_request_digest(legacy), shell_jobs._batch_request_digest(new))
+        with self.assertRaises(ValueError):
+            shell_jobs.batch_request_identity("shell", [{"command": "fixture"}], effect_expectations=[])
+        with self.assertRaises(ValueError):
+            shell_jobs.shell_request_identity("fixture", "fixture", 60, verification={**predicate, "expected_stdout_sha256": "bad"})
+
     def test_independent_readback_assessment_is_advisory_and_exact(self):
         original, batch, verifier = "b"*32, "c"*32, "d"*32
         directory = shell_jobs.ROOT / original
