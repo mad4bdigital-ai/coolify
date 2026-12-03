@@ -1264,8 +1264,23 @@ def _capacity_job_directories(*, exclude_job_id=None):
                 continue
 
 
+def _complete_capacity_advisories(result):
+    """Attach independent diagnostics, never rescan or revise admission evidence."""
+    if "reservation_retention" not in result or "advisory_cache_telemetry" in result:
+        return result
+    from cache_budget import advisory_cache_telemetry
+    result["advisory_cache_telemetry"] = advisory_cache_telemetry(
+        result["compute"], copy.deepcopy(_discovery_cache_observation))
+    result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
+    result["evidence_paired_review"] = _evidence_paired_review.snapshot()
+    result["evidence_runtime_checkpoint"] = copy.deepcopy(_evidence_checkpoint_summary)
+    result["cache_learning_review"] = _evidence_paired_review.learning_review(
+        result["advisory_cache_telemetry"], result["evidence_runtime_checkpoint"])
+    return result
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
-                    include_compute=False, new_job_memory_bytes=None):
+                    include_compute=False, new_job_memory_bytes=None, _include_advisory=True):
     """Expose capacity metadata without reading commands, logs or credentials."""
     disk = os.statvfs(ROOT)
     free = disk.f_bavail * disk.f_frsize
@@ -1377,14 +1392,6 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "total_memory_reservation_bytes": reserved_memory,
             "remote_execution_verified": False, "release_performed": False,
             "scope": "local_capacity_scan_not_transactional"}
-        from cache_budget import advisory_cache_telemetry
-        result["advisory_cache_telemetry"] = advisory_cache_telemetry(
-            compute, copy.deepcopy(_discovery_cache_observation))
-        result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
-        result["evidence_paired_review"] = _evidence_paired_review.snapshot()
-        result["evidence_runtime_checkpoint"] = copy.deepcopy(_evidence_checkpoint_summary)
-        result["cache_learning_review"] = _evidence_paired_review.learning_review(
-            result["advisory_cache_telemetry"], result["evidence_runtime_checkpoint"])
         result["settlement_observability"] = {
             "contract": "registry.settlement-observability.v1",
             "scope": "retained_validated_local_settlement_certificates",
@@ -1410,6 +1417,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "admission_deferred": _pressure_admission_block(result) is not None,
             "active_count_scope": "queued_without_receipt_and_observed_live_workers",
             "remote_capacity_verified": False}
+        if _include_advisory:
+            _complete_capacity_advisories(result)
     return result
 
 def _path(job_id):
@@ -2990,7 +2999,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
     if capture_prefix:
         reservation = (reservation or 4 * MAX_LOG_BYTES) + 4 * DIRECT_PREFIX_BYTES
-    capacity_options = {"include_compute": True}
+    capacity_options = {"include_compute": True, "_include_advisory": False}
     if reservation is not None:
         capacity_options["new_job_reservation_bytes"] = reservation
     if inventory is not None and memory_reservation_bytes is not None:
@@ -2999,15 +3008,15 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     capacity = resource_status(**capacity_options)
     _admission_elapsed("capacity_total", started)
     if not capacity["capacity_available"]:
-        return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
+        return {"state": "rejected", "error": "insufficient_job_storage", "capacity": _complete_capacity_advisories(capacity)}
     if capacity.get("compute", {}).get("memory_capacity_available") is False:
-        return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
+        return {"state": "rejected", "error": "insufficient_job_memory", "capacity": _complete_capacity_advisories(capacity)}
     resource_block = _worker_resource_block(capacity)
     if resource_block:
-        return {"state": "rejected", "error": resource_block, "capacity": capacity}
+        return {"state": "rejected", "error": resource_block, "capacity": _complete_capacity_advisories(capacity)}
     pressure_block = _pressure_admission_block(capacity)
     if pressure_block:
-        return {"state": "rejected", "error": pressure_block, "capacity": capacity,
+        return {"state": "rejected", "error": pressure_block, "capacity": _complete_capacity_advisories(capacity),
                 "execution_dispatched": False, "automatic_retry": False}
     proof_id = None
     # Only existing asynchronous root SSH admission can opt in. Direct
