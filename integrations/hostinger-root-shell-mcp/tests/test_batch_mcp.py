@@ -19,6 +19,29 @@ def handler(name):
 
 
 class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_advisory_inspection_handlers_preserve_input_and_authority_boundary(self):
+        import native_operations
+        request = {"operation": "artifact_delivery", "target_id": "fixture",
+                   "scope_id": "fixture:site", "artifact_sha256": "1"*64,
+                   "chunk_count": 1}
+        with patch.object(native_operations, "execute") as execute, patch.object(
+                shell_jobs, "start_batch") as start, patch.object(shell_jobs, "start") as single:
+            native = handler("inspect_native_request_contract")(request)
+            shell = handler("inspect_shell_request_contract")("true", "fixture", 60)
+            bulk = handler("inspect_shell_batch_contract")([{"command": "true"}, {"command": ""}], "fixture")
+            execute.assert_not_called()
+            start.assert_not_called()
+            single.assert_not_called()
+        self.assertEqual(native["missing_parameters"], ["filename"])
+        self.assertEqual(shell["state"], "CONTRACT_VALIDATED")
+        self.assertEqual(bulk["issues"], [{"member_index": 1, "reason": "invalid_shell_command"}])
+        self.assertNotIn("filename", request)
+        for inspected in (native, shell, bulk):
+            self.assertFalse(inspected["execution_authorized"])
+            self.assertFalse(inspected["execution_performed"])
+            self.assertFalse(inspected["request_modified"])
+            self.assertFalse(inspected["automatic_retry"])
+
     async def test_remote_receipt_handler_uses_bounded_settings_and_preserves_error(self):
         from unittest.mock import call
         with patch.object(shell_jobs, "_resource_setting", side_effect=[60, 3600]) as setting, patch.object(

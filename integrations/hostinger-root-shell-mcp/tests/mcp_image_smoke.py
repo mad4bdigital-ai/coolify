@@ -39,6 +39,30 @@ async def smoke():
                             "recheck_adaptive_workflow_verifier", "reconcile_adaptive_workflow_claim", "get_root_containment_capabilities",
                             "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output", "cleanup_shell_remote_output"}
                 assert required <= tools.keys(), required - tools.keys()
+                # Exercise the advisory inspectors through the installed MCP SDK.
+                assert {"inspect_native_request_contract", "inspect_shell_request_contract",
+                        "inspect_shell_batch_contract"} <= tools.keys()
+                native_inspection = response(await session.call_tool("inspect_native_request_contract", {
+                    "request": {"operation": "artifact_delivery", "target_id": "fixture",
+                                "scope_id": "fixture:site", "artifact_sha256": "1"*64,
+                                "chunk_count": 1}}))
+                assert native_inspection["state"] == "INVALID"
+                assert native_inspection["missing_parameters"] == ["filename"]
+                shell_inspection = response(await session.call_tool("inspect_shell_request_contract", {
+                    "command": "true", "key_name": "unmounted-fixture", "timeout_seconds": 60}))
+                assert shell_inspection["state"] == "CONTRACT_VALIDATED"
+                batch_inspection = response(await session.call_tool("inspect_shell_batch_contract", {
+                    "items": [{"command": "true"}, {"command": ""}],
+                    "default_key_name": "unmounted-fixture"}))
+                assert batch_inspection["state"] == "INVALID"
+                assert batch_inspection["issues"] == [{"member_index": 1, "reason": "invalid_shell_command"}]
+                for inspected in (native_inspection, shell_inspection, batch_inspection):
+                    assert inspected["execution_performed"] is False
+                    assert inspected["execution_authorized"] is False
+                    assert inspected["request_modified"] is False
+                    assert inspected["automatic_retry"] is False
+                assert not list((Path(directory) / "jobs").glob("[0-9a-f]" * 32))
+
                 assert "assess_historical_readback" in tools
                 missing_assessment = response(await session.call_tool("assess_historical_readback", {
                     "job_id": "invalid", "verification_batch_id": "a"*32,
