@@ -1193,6 +1193,37 @@ class DurableJobTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid_resource_setting:" + name):
                     shell_jobs._resource_setting(name, 64, 1, 1024)
 
+    def test_recent_worker_pressure_uses_valid_same_context_receipts_only(self):
+        import errno
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            shell_jobs._write(job / "status.json", metadata)
+            receipt = {"state": "failed", "failure_stage": "worker_runtime",
+                       "local_worker_exit_verified": False, "finished_at":
+                       datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                       "worker_failure_observation": shell_jobs._worker_failure_observation(
+                           OSError(errno.EMFILE, "fixture"), "spawn_ssh_child", False)}
+            shell_jobs._publish_result(job, receipt)
+            with patch.dict(os.environ, {"SHELL_WORKER_PRESSURE_WINDOW_SECONDS": "120"}), \
+                 patch.object(shell_jobs.time, "time", return_value=1001):
+                report = shell_jobs.resource_status(include_compute=True)["worker_pressure"]
+                self.assertEqual(report["failure_counts"], {"file_descriptor_pressure": 1})
+                self.assertEqual(report["latest_failure_age_seconds"], 1)
+                self.assertFalse(report["recovery_verified"])
+                self.assertEqual(shell_jobs._pressure_adjusted_target(8, report), 4)
+                shell_jobs._write(job / "status.json", {**metadata, "worker_identity":
+                    {**identity, "pid_namespace": "different"}})
+                self.assertEqual(shell_jobs.resource_status(include_compute=True)["worker_pressure"]["recent_failure_count"], 0)
+                shell_jobs._write(job / "status.json", metadata)
+            with patch.dict(os.environ, {"SHELL_WORKER_PRESSURE_WINDOW_SECONDS": "120"}), \
+                 patch.object(shell_jobs.time, "time", return_value=1120):
+                self.assertEqual(shell_jobs.resource_status(include_compute=True)["worker_pressure"]["recent_failure_count"], 0)
+            self.assertNotIn("worker_pressure", shell_jobs.resource_status())
+
     def test_process_headroom_observes_tightest_cgroup_and_unknown_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

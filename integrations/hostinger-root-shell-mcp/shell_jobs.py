@@ -523,6 +523,70 @@ def local_settlement_tick(max_records, apply=False):
     return report
 
 
+def _pressure_context():
+    try:
+        return (Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                os.readlink("/proc/self/ns/pid"))
+    except OSError:
+        return None
+
+
+def _recent_worker_pressure(directory, metadata, receipt, now, horizon, context):
+    """Recognize recent local resource failures, not arbitrary command exits."""
+    if context is None or not isinstance(metadata, dict) or not isinstance(receipt, dict):
+        return None
+    try:
+        identity = metadata["worker_identity"]
+        if (metadata.get("job_id") != directory.name
+                or receipt.get("job_id", directory.name) != directory.name
+                or receipt.get("state") != "failed"
+                or (identity["boot_id"], identity["pid_namespace"]) != context
+                or (directory / "status.json").is_symlink()
+                or (directory / "result.json").is_symlink()):
+            return None
+        observation = _project_worker_failure(receipt)
+        if observation["state"] != "OBSERVED":
+            return None
+        code = observation["errno_name"]
+        stage = observation["stage"]
+        kind = None
+        if code == "EAGAIN" and stage == "spawn_ssh_child":
+            kind = "process_pressure"
+        elif code in ("EMFILE", "ENFILE"):
+            kind = "file_descriptor_pressure"
+        elif code == "ENOMEM":
+            kind = "memory_pressure"
+        elif code in ("ENOSPC", "EDQUOT") and stage in (
+                "resolve_ssh_argv", "publish_child_identity", "publish_stream_tail",
+                "publish_local_drain", "publish_direct_prefix", "publish_execution_receipt"):
+            kind = "storage_pressure"
+        if kind is None:
+            return None
+        finished = datetime.fromisoformat(receipt["finished_at"])
+        if finished.tzinfo is None:
+            return None
+        age = now - finished.timestamp()
+        if not 0 <= age < horizon:
+            return None
+        return kind, age
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def _pressure_adjusted_target(target, pressure):
+    """Dampen recent failures and recover gradually, within the current budget."""
+    if target <= 0 or not isinstance(pressure, dict):
+        return target
+    count, age, horizon = (pressure.get("recent_failure_count"),
+                           pressure.get("latest_failure_age_seconds"),
+                           pressure.get("window_seconds"))
+    if (type(count) is not int or count <= 0 or type(horizon) is not int or horizon <= 0
+            or type(age) not in (int, float) or not 0 <= age < horizon):
+        return target
+    reduced = max(1, target // (count + 1))
+    return min(target, reduced + int((target - reduced) * age / horizon))
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
@@ -540,6 +604,12 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     settled_post_child = 0
     persisted_post_child = 0
     released_post_child_bytes = 0
+    observe_pressure = include_compute or new_job_memory_bytes is not None
+    pressure_context = _pressure_context() if observe_pressure else None
+    pressure_window = _resource_setting("SHELL_WORKER_PRESSURE_WINDOW_SECONDS", 120, 1, 86400) if observe_pressure else None
+    pressure_now = time.time() if observe_pressure else None
+    pressure_counts = {}
+    pressure_age = None
     for directory in ROOT.iterdir():
         try:
             if (directory.name == exclude_job_id or directory.is_symlink()
@@ -580,6 +650,13 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         except (OSError, ValueError):
             receipt_valid = False
         if status_valid and receipt_valid:
+            if observe_pressure:
+                pressure = _recent_worker_pressure(directory, metadata, receipt,
+                                                   pressure_now, pressure_window, pressure_context)
+                if pressure is not None:
+                    kind, age = pressure
+                    pressure_counts[kind] = pressure_counts.get(kind, 0) + 1
+                    pressure_age = age if pressure_age is None else min(pressure_age, age)
             if _local_drain_evidence(directory):
                 continue
             if (receipt is not None
@@ -631,6 +708,12 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                        memory_capacity_available=(available >= required if available is not None
                                                   and new_job_memory_bytes is not None else None))
         result["compute"] = compute
+        result["worker_pressure"] = {
+            "scope": "recent_local_worker_failures_in_current_process_context",
+            "observation_state": "OBSERVED" if pressure_context is not None else "UNAVAILABLE",
+            "window_seconds": pressure_window, "recent_failure_count": sum(pressure_counts.values()),
+            "failure_counts": pressure_counts, "latest_failure_age_seconds": pressure_age,
+            "recovery_verified": False, "automatic_retry": False}
     return result
 
 def _path(job_id):

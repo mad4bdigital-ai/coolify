@@ -77,6 +77,28 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             data["compute"]["visible_cgroup_pid_headroom"] = None
             self.assertEqual(original(None)[0], 8)
 
+    def test_capacity_dampens_recent_pressure_and_recovers_within_live_budget(self):
+        data = {"capacity_available": True, "free_bytes": 1000, "required_free_bytes": 10,
+                "new_job_reservation_bytes": 10, "compute": {"effective_cpu_count": 8,
+                    "host_load_1m": 0}, "worker_pressure": {"recent_failure_count": 3,
+                    "latest_failure_age_seconds": 0, "window_seconds": 120}}
+        original = self.cap.temp_original
+        with patch.object(jobs, "resource_status", return_value=data):
+            budget, details = original(None)
+            self.assertEqual(budget, 2)
+            self.assertTrue(details["pressure_dampening_active"])
+            self.assertEqual(details["local_concurrency_target"], 2)
+            self.assertEqual(details["baseline_concurrency_target"], 8)
+            data["worker_pressure"]["latest_failure_age_seconds"] = 60
+            self.assertEqual(original(None)[0], 5)
+            data["compute"]["visible_cgroup_pid_headroom"] = 1
+            self.assertEqual(original(None)[0], 1)
+            data["compute"]["visible_cgroup_pid_headroom"] = 0
+            self.assertEqual(original(None)[0], 0)
+            data["compute"]["visible_cgroup_pid_headroom"] = None
+            data["worker_pressure"]["latest_failure_age_seconds"] = 120
+            self.assertEqual(original(None)[0], 8)
+
     async def test_deployment_observation_distinguishes_active_and_unresolved(self):
         self.create([read("a")])
         w.set_autorun(self.id, True)

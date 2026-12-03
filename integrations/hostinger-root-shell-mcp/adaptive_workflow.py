@@ -1126,6 +1126,9 @@ def _capacity(max_parallel):
     target = max(1, int(cpu - max(0, load or 0)))
     if max_parallel is not None:
         target = min(target, max_parallel)
+    baseline_target = target
+    pressure = data.get("worker_pressure", {})
+    target = jobs._pressure_adjusted_target(target, pressure)
     reserve = data.get("new_job_reservation_bytes") or 1
     free_slots = max(0, 1 + (data["free_bytes"] - data["required_free_bytes"]) // reserve)
     if not data["capacity_available"] or compute.get("memory_capacity_available") is False:
@@ -1140,8 +1143,9 @@ def _capacity(max_parallel):
         budget = min(budget, process_slots)
     if resource_block:
         budget = 0
-    return budget, {"local_concurrency_target": target, "disk_dispatch_slots": free_slots,
-                    "visible_process_slot_upper_bound": process_slots,
+    return budget, {"local_concurrency_target": target, "baseline_concurrency_target": baseline_target,
+                    "worker_pressure": pressure, "pressure_dampening_active": target < baseline_target,
+                    "disk_dispatch_slots": free_slots, "visible_process_slot_upper_bound": process_slots,
                     "local_resource_block": resource_block, "remote_capacity_verified": False}
 
 
