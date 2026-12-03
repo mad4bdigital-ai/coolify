@@ -105,7 +105,34 @@ def _python_source_observation(raw):
     return digest, tuple(sorted(imports))
 
 
-def _source_module_fingerprints(root, modules):
+@lru_cache(maxsize=64)
+def _python_symbol_observation(raw):
+    """Index unique top-level function bodies and shared module context.
+
+    Function signatures, decorators, class bodies and duplicate definitions
+    remain in shared scope. No name resolution or semantic proof is implied.
+    """
+    import ast
+    import copy
+    import hashlib
+    tree = ast.parse(raw)
+
+    def digest(node):
+        return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+    names = [node.name for node in tree.body if isinstance(node, kinds)]
+    functions = {}
+    shared = copy.deepcopy(tree)
+    for original, projected in zip(tree.body, shared.body):
+        if not isinstance(original, kinds) or names.count(original.name) != 1:
+            continue
+        functions[original.name] = digest(ast.Module(body=original.body, type_ignores=[]))
+        projected.body = [ast.Pass()]
+    return digest(shared), tuple(sorted(functions.items()))
+
+
+def _source_module_fingerprints(root, modules, *, detailed=False):
     """Walk static local imports, including lazy imports and cycles.
 
     The runtime is a flat packaged module directory. External packages,
@@ -134,7 +161,12 @@ def _source_module_fingerprints(root, modules):
         if before != identity(path):
             raise ValueError("acceptance_source_changed")
         digest, imports = _python_source_observation(raw)
-        entries[module] = digest
+        if detailed:
+            shared, functions = _python_symbol_observation(raw)
+            entries[module] = {"sha256": digest, "module_scope_sha256": shared,
+                               "functions": dict(functions)}
+        else:
+            entries[module] = digest
         observed[path] = before
         for name in imports:
             candidate = root / (name + ".py")
@@ -149,27 +181,84 @@ def _source_module_fingerprints(root, modules):
     return entries
 
 
-def implementation_fingerprint(modules, *, wordpress=False):
-    """Observe registered source scope plus transitive static local imports.
-
-    Whole-module fallback is intentionally conservative. A changed fingerprint
-    does not establish semantic incompatibility, nor authorize automatic replay.
-    """
-    import hashlib
-    import json
+def _implementation_sources(modules, *, wordpress=False, detailed=False):
     from pathlib import Path
+    import hashlib
     root = Path(__file__).resolve().parent
-    entries = _source_module_fingerprints(root, modules)
+    entries = _source_module_fingerprints(root, modules, detailed=detailed)
     if wordpress:
         from wordpress_scripts import _SCRIPTS, script_body
         for name in sorted(_SCRIPTS):
-            entries["wordpress/" + name] = hashlib.sha256(script_body(name).encode()).hexdigest()
+            digest = hashlib.sha256(script_body(name).encode()).hexdigest()
+            entries["wordpress/" + name] = {"sha256": digest} if detailed else digest
+    return entries
+
+
+def _implementation_digest(entries):
+    import hashlib
+    import json
     return hashlib.sha256(json.dumps({"contract": "registry.acceptance-source-observation.v2",
         "sources": entries}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def acceptance_implementation_fingerprint(operation):
+def implementation_fingerprint(modules, *, wordpress=False):
+    """Observe registered source scope plus transitive static local imports."""
+    return _implementation_digest(_implementation_sources(modules, wordpress=wordpress))
+
+
+def implementation_source_snapshot(modules, *, wordpress=False):
+    """Advisory symbol evidence derived from the same read as the source digest."""
+    entries = _implementation_sources(modules, wordpress=wordpress, detailed=True)
+    return {"contract": "registry.acceptance-symbol-observation.v1",
+            "implementation_sha256": _implementation_digest(
+                {name: entry["sha256"] for name, entry in entries.items()}),
+            "sources": entries}
+
+
+def classify_source_changes(before, after):
+    """Compare trusted snapshots; never authorize dispatch or migrate a claim."""
+    def entries(snapshot):
+        if snapshot.get("contract") != "registry.acceptance-symbol-observation.v1":
+            raise ValueError("unsupported_symbol_observation")
+        sources = snapshot["sources"]
+        if snapshot["implementation_sha256"] != _implementation_digest(
+                {name: item["sha256"] for name, item in sources.items()}):
+            raise ValueError("invalid_symbol_observation_digest")
+        return sources
+
+    old, new = entries(before), entries(after)
+    changes = {}
+    for name in sorted(set(old) | set(new)):
+        left, right = old.get(name), new.get(name)
+        if left is None or right is None:
+            changes[name] = {"state": "SOURCE_ADDED" if left is None else "SOURCE_REMOVED"}
+        elif left["sha256"] == right["sha256"]:
+            continue
+        elif "functions" not in left or "functions" not in right:
+            changes[name] = {"state": "OPAQUE_SOURCE_CHANGED"}
+        else:
+            a, b = left["functions"], right["functions"]
+            changed = sorted(key for key in set(a) | set(b) if a.get(key) != b.get(key))
+            shared = left["module_scope_sha256"] != right["module_scope_sha256"]
+            changes[name] = {"state": "SHARED_SCOPE_CHANGED" if shared else
+                             "FUNCTION_BODIES_CHANGED" if changed else "UNCLASSIFIED_CHANGE",
+                             "functions": changed}
+    return {"state": "REVIEW_REQUIRED" if changes else "SOURCE_MATCH",
+            "changes": changes, "semantic_equivalence_proven": False,
+            "dispatch_authorized": False, "automatic_retry": False}
+
+
+def _acceptance_source_scope(operation):
     from remote_transport import readback_operation_spec
     spec = readback_operation_spec(operation)
-    return implementation_fingerprint(("readback_operations", "remote_transport"),
-        wordpress=spec["family"] in ("wpcli", "inventory"))
+    return ("readback_operations", "remote_transport"), spec["family"] in ("wpcli", "inventory")
+
+
+def acceptance_implementation_fingerprint(operation):
+    modules, wordpress = _acceptance_source_scope(operation)
+    return implementation_fingerprint(modules, wordpress=wordpress)
+
+
+def acceptance_implementation_snapshot(operation):
+    modules, wordpress = _acceptance_source_scope(operation)
+    return implementation_source_snapshot(modules, wordpress=wordpress)

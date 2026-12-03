@@ -211,10 +211,9 @@ def acceptance_context(request):
             "acceptance_sha256": hashlib.sha256(encoded).hexdigest()}
 
 
-def acceptance_implementation_fingerprint(operation):
+def _acceptance_source_scope(operation):
     """Derive source scope from trusted registered callable modules."""
     from functools import partial
-    from readback_operations import implementation_fingerprint
     adapter = _ADAPTERS.get(operation)
     if adapter is None:
         raise ValueError("native_operation_not_registered")
@@ -234,7 +233,19 @@ def acceptance_implementation_fingerprint(operation):
         modules.update(("remote_transport", "sql_artifact_transport"))
     elif adapter["spec"]["provider"] == "registry":
         modules.update(("remote_transport", "chunk_transport"))
-    return implementation_fingerprint(modules, wordpress=application)
+    return modules, application
+
+
+def acceptance_implementation_fingerprint(operation):
+    from readback_operations import implementation_fingerprint
+    modules, wordpress = _acceptance_source_scope(operation)
+    return implementation_fingerprint(modules, wordpress=wordpress)
+
+
+def acceptance_implementation_snapshot(operation):
+    from readback_operations import implementation_source_snapshot
+    modules, wordpress = _acceptance_source_scope(operation)
+    return implementation_source_snapshot(modules, wordpress=wordpress)
 
 
 def catalog():

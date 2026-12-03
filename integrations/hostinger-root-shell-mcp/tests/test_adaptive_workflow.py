@@ -774,6 +774,42 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SyntaxError):
                 _source_module_fingerprints(root, ["a"])
 
+    def test_symbol_source_classification_is_advisory_and_localizes_body_changes(self):
+        from readback_operations import _source_module_fingerprints, _implementation_digest, classify_source_changes
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "fixture.py"
+            def snapshot(raw):
+                path.write_text(raw)
+                sources = _source_module_fingerprints(root, ["fixture"], detailed=True)
+                return {"contract": "registry.acceptance-symbol-observation.v1",
+                        "implementation_sha256": _implementation_digest(
+                            {name: item["sha256"] for name, item in sources.items()}), "sources": sources}
+            first = snapshot("VALUE = 1\ndef a():\n    return VALUE\ndef b():\n    return 1\n")
+            same = snapshot("# comment\nVALUE = 1\ndef a():\n    return VALUE\ndef b():\n    return 1\n")
+            self.assertEqual(classify_source_changes(first, same)["state"], "SOURCE_MATCH")
+            body = snapshot("VALUE = 1\ndef a():\n    return VALUE\ndef b():\n    return 2\n")
+            result = classify_source_changes(first, body)
+            self.assertEqual(result["changes"]["fixture"], {"state": "FUNCTION_BODIES_CHANGED", "functions": ["b"]})
+            self.assertFalse(result["semantic_equivalence_proven"])
+            self.assertFalse(result["dispatch_authorized"])
+            shared = snapshot("VALUE = 2\ndef a():\n    return VALUE\ndef b():\n    return 1\n")
+            self.assertEqual(classify_source_changes(first, shared)["changes"]["fixture"]["state"], "SHARED_SCOPE_CHANGED")
+            signature = snapshot("VALUE = 1\ndef a(arg=VALUE):\n    return VALUE\ndef b():\n    return 1\n")
+            self.assertEqual(classify_source_changes(first, signature)["changes"]["fixture"]["state"], "SHARED_SCOPE_CHANGED")
+            body["implementation_sha256"] = "0"*64
+            with self.assertRaisesRegex(ValueError, "invalid_symbol_observation_digest"):
+                classify_source_changes(first, body)
+
+    def test_registered_source_snapshot_preserves_fingerprint_contract(self):
+        import readback_operations as readback
+        import native_operations as native
+        for adapter, operation in ((readback, "core_version"), (native, "artifact_delivery")):
+            observed = adapter.acceptance_implementation_snapshot(operation)
+            self.assertEqual(observed["implementation_sha256"],
+                             adapter.acceptance_implementation_fingerprint(operation))
+            self.assertEqual(readback.classify_source_changes(observed, observed)["state"], "SOURCE_MATCH")
+
     async def test_acceptance_binding_defers_changed_task_without_rewriting_intent(self):
         self.create([read("a"), read("b")])
         before = w._load(w._directory(self.id))
