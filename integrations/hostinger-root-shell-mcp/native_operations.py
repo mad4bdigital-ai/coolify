@@ -197,7 +197,9 @@ def acceptance_context(request):
     adapter = _ADAPTERS[request["operation"]]
     model = adapter.get("acceptance_intent")
     base = {"operation": request["operation"], "acceptance": adapter["spec"]["acceptance"],
-            "source": "registered_native_adapter", "effect_verified": False,
+            "source": "registered_native_adapter",
+            "acceptance_contract_version": adapter.get("acceptance_contract_version", "1"),
+            "effect_verified": False,
             "execution_performed": False, "automatic_retry": False}
     if model is None:
         return {**base, "state": "ACCEPTANCE_MODEL_UNAVAILABLE"}

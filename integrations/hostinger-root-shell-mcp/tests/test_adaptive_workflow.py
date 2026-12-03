@@ -711,6 +711,37 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(self.calls[0], self.calls[1])
 
+    async def test_acceptance_binding_defers_changed_task_without_rewriting_intent(self):
+        self.create([read("a"), read("b")])
+        before = w._load(w._directory(self.id))
+        original = w._task_acceptance_contract
+        with patch.object(w, "_task_acceptance_contract", side_effect=lambda task:
+                          "0"*64 if task["id"] == "a" else original(task)):
+            report = await self.advance()
+            self.assertEqual(report["dispatch"]["deferred"]["a"], "acceptance_contract_changed")
+            self.assertEqual(report["acceptance_contract_states"]["a"], "CHANGED")
+            self.assertEqual(report["acceptance_contract_states"]["b"], "MATCH")
+            self.assertEqual(len(self.calls), 1)
+        after = w._load(w._directory(self.id))
+        self.assertEqual(after["acceptance_bindings"], before["acceptance_bindings"])
+        self.assertEqual(after["intent_sha256"], before["intent_sha256"])
+        self.assertEqual(after["nodes"]["a"]["attempts"], [])
+
+    async def test_legacy_extension_binds_only_new_tasks(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        record.pop("acceptance_bindings")
+        record.pop("acceptance_bindings_sha256")
+        w._save(directory, record)
+        report = w.extend(self.id, "b"*32, 0, [read("b")], CATALOG)
+        self.assertEqual(report["acceptance_contract_states"], {"a": "LEGACY_UNBOUND", "b": "MATCH"})
+        record = w._load(directory)
+        record["acceptance_bindings"]["b"]["acceptance_sha256"] = "0"*64
+        w._save(directory, record)
+        with self.assertRaisesRegex(ValueError, "workflow_checkpoint_invalid"):
+            w._load(directory)
+
     async def test_acceptance_plan_distinguishes_predicate_and_plain_readback(self):
         tasks = [write("a"), read("b")]
         plan = w.describe_acceptance_plan(tasks, None, 0, CATALOG)

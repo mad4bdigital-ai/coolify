@@ -68,3 +68,12 @@ def validate_assessment_request(operation, default_timeout_seconds=None):
         raise ValueError("invalid_expected_payload_bytes")
     if default_timeout_seconds is not None:
         validate_readback_timeout(default_timeout_seconds)
+
+
+def acceptance_contract_context(operation):
+    """Local registered contract descriptor, independent of timeout policy."""
+    from remote_transport import readback_operation_spec
+    spec = readback_operation_spec(operation)
+    return {"operation": operation, "family": spec["family"],
+            "parameters": sorted(spec["parameters"]),
+            "acceptance_contract_version": spec.get("acceptance_contract_version", "1")}

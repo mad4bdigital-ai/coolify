@@ -240,6 +240,20 @@ def _load(directory):
         names = [task["id"] for task in tasks]
         if len(set(names)) != len(names) or set(names) != set(nodes):
             raise ValueError
+        bindings = record.get("acceptance_bindings")
+        if bindings is not None or "acceptance_bindings_sha256" in record:
+            if (not isinstance(bindings, dict) or set(bindings) - set(names)
+                    or record.get("acceptance_bindings_sha256") != _digest(bindings)):
+                raise ValueError
+            for task in tasks:
+                if task["id"] not in bindings:
+                    continue  # a legacy task is never retroactively bound
+                binding = bindings[task["id"]]
+                if (not isinstance(binding, dict) or set(binding) != {"task_sha256", "acceptance_sha256"}
+                        or binding["task_sha256"] != _digest(task)
+                        or not isinstance(binding["acceptance_sha256"], str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", binding["acceptance_sha256"])):
+                    raise ValueError
         for task in tasks:
             name = task["id"]
             node = nodes[name]
@@ -361,6 +375,43 @@ def _validate(tasks, max_parallel, readback_retries, catalog):
         raise ValueError("dependency_cycle")
 
 
+def _task_acceptance_contract(task):
+    """Bind the planned predicate and declared adapter contract, not runtime output."""
+    from native_operations import acceptance_context
+    from readback_operations import acceptance_contract_context
+    if task["kind"] == "native":
+        context = acceptance_context({k: v for k, v in task["args"].items() if k != "timeout_seconds"})
+    else:
+        predicate = task.get("verification") if task["kind"] == "shell" else None
+        args = predicate["args"] if predicate is not None else task["args"]
+        context = {"readback_contract": acceptance_contract_context(args["operation"]),
+                   "expected_stdout_sha256": (predicate["expected_stdout_sha256"] if predicate is not None
+                                               else task.get("expected_stdout_sha256"))}
+    return _digest({"contract": "registry.workflow-acceptance-binding.v1", "task": task,
+                    "acceptance_context": context})
+
+
+def _acceptance_binding(task):
+    return {"task_sha256": _digest(task), "acceptance_sha256": _task_acceptance_contract(task)}
+
+
+def _acceptance_bindings(record, tasks, *, append=False):
+    bindings = dict(record.get("acceptance_bindings", {})) if append else {}
+    bindings.update({task["id"]: _acceptance_binding(task) for task in tasks})
+    record["acceptance_bindings"] = bindings
+    record["acceptance_bindings_sha256"] = _digest(bindings)
+
+
+def _acceptance_contract_state(record, task):
+    binding = record.get("acceptance_bindings", {}).get(task["id"])
+    if binding is None:
+        return "LEGACY_UNBOUND"
+    try:
+        return "MATCH" if binding == _acceptance_binding(task) else "CHANGED"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "UNAVAILABLE"
+
+
 def describe_acceptance_plan(tasks, max_parallel, readback_retries, catalog):
     """Explain validated acceptance coverage before any task is submitted."""
     from native_operations import acceptance_context
@@ -438,6 +489,7 @@ def create(plan_id, tasks, max_parallel, readback_retries, catalog):
                   "intent_sha256": digest, "revision": 0, "autorun": {"enabled": False, "state": "disabled"},
                   "nodes": {task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
                             for task in tasks}}
+        _acceptance_bindings(record, tasks)
         # Publish the complete checkpoint and its directory together.
         # Readers and other plans must never see an incomplete claim.
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=directory.parent) as pending:
@@ -488,6 +540,7 @@ def extend(plan_id, extension_id, expected_revision, tasks, catalog, *, infer_de
         record.setdefault("initial_intent_sha256", record["intent_sha256"])
         record["intent"] = {**record["intent"], "tasks": combined}
         record["intent_sha256"] = _digest(record["intent"])
+        _acceptance_bindings(record, new_tasks, append=True)
         record["nodes"].update({task["id"]: {"state": "pending", "phase": "execute", "attempts": []}
                                 for task in new_tasks})
         record["revision"] += 1
@@ -511,6 +564,8 @@ def _view(record):
             "closure": closure, "counts": counts, "nodes": nodes,
             "intent_sha256": record["intent_sha256"],
             "extension_count": len(record.get("extensions", {})),
+            "acceptance_contract_states": {task["id"]: _acceptance_contract_state(record, task)
+                                           for task in record["intent"]["tasks"]},
             "autorun": record.get("autorun", {"enabled": False, "state": "disabled"}),
             "application_effect_verified": False,
             "all_declared_acceptance_conditions_met": closure == "CLOSED",
@@ -687,6 +742,11 @@ def _refresh_attempt(record, task, node):
     before = _digest(node)
     attempt = node["attempts"][-1]
     if _dispatch_inflight(record, attempt):
+        return False
+    contract_state = _acceptance_contract_state(record, task)
+    if contract_state in ("CHANGED", "UNAVAILABLE"):
+        # Preserve the claim and prior receipt; do not apply a new acceptance
+        # contract to an in-flight or unknown attempt.
         return False
     state, reason = _observe(attempt, task, node["phase"])
     attempt.update(state=state, reason=reason)
@@ -1095,6 +1155,8 @@ def _observation_requests(record, submit_native, *, include_native_requests=Fals
         if node["state"] != "pending" or not all(
                 record["nodes"][dep]["state"] in SUCCESS for dep in task.get("depends_on", [])):
             continue
+        if _acceptance_contract_state(record, task) in ("CHANGED", "UNAVAILABLE"):
+            continue
         kind, args = _operation(task, node["phase"])
         if kind == "shell":
             continue
@@ -1376,6 +1438,10 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             if node["state"] != "pending":
                 continue
             if not all(record["nodes"][dep]["state"] in SUCCESS for dep in task.get("depends_on", [])):
+                continue
+            contract_state = _acceptance_contract_state(record, task)
+            if contract_state in ("CHANGED", "UNAVAILABLE"):
+                deferred[name] = "acceptance_contract_" + contract_state.lower()
                 continue
             kind, args = _operation(task, node["phase"])
             other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
