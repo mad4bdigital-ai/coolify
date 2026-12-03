@@ -1024,6 +1024,24 @@ def get_adaptive_workflow_telemetry() -> dict:
 
 
 @server.tool()
+def inspect_adaptive_workflow_evidence(recover_missing: bool = False) -> dict:
+    """Inventory shared acceptance evidence, with optional exact missing-object recovery.
+
+    Recovery uses only validated historical inline checkpoints matching the
+    required content digest. Never replaces corrupt objects, deletes evidence,
+    changes checkpoints, reconstructs history from current source or dispatches.
+    """
+    from adaptive_workflow import inspect_acceptance_evidence
+    try:
+        return inspect_acceptance_evidence(recover_missing=recover_missing)
+    except ValueError as exc:
+        return {"error": str(exc) if str(exc) in ("invalid_evidence_recovery_policy",
+                "workflow_coordinator_busy") else "acceptance_evidence_inventory_unavailable"}
+    except (OSError, KeyError, TypeError):
+        return {"error": "acceptance_evidence_inventory_unavailable"}
+
+
+@server.tool()
 def maintain_adaptive_workflow_retention(min_age_seconds: int = 86400, apply: bool = False) -> dict:
     """Preview or reclaim unlocked successful workflow dispatch fences locally.
 

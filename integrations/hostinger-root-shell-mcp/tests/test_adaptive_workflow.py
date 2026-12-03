@@ -800,6 +800,57 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             w._save(directory, record)
         self.assertTrue(path.is_symlink())
 
+    def test_evidence_inventory_recovers_exact_missing_object_from_inline_checkpoint(self):
+        self.create([read("a")])
+        other = "b"*32
+        self.create([read("b")], plan_id=other)
+        directory = w._directory(self.id)
+        original = w._load(directory)
+        other_dir = w._directory(other)
+        jobs._write(other_dir / "checkpoint.json", w._load(other_dir))
+        key = original["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        path = w._evidence_path(w._evidence_store(), key)
+        path.unlink()
+        raw = (directory / "checkpoint.json").read_bytes()
+        review = w.inspect_acceptance_evidence()
+        self.assertEqual(review["missing_referenced_objects"], [key])
+        self.assertEqual(review["recoverable_missing_objects"], [key])
+        self.assertFalse(path.exists())
+        result = w.inspect_acceptance_evidence(recover_missing=True)
+        self.assertEqual(result["restored_objects"], [key])
+        self.assertTrue(result["reference_scan_complete"])
+        self.assertEqual(w._load(directory), original)
+        self.assertEqual((directory / "checkpoint.json").read_bytes(), raw)
+        self.assertFalse(result["execution_dispatched"])
+
+    def test_evidence_inventory_never_replaces_corrupt_objects_or_guesses_orphans(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        key = record["acceptance_bindings"]["a"]["source_evidence_sha256"]
+        path = w._evidence_path(w._evidence_store(), key)
+        path.write_text("{}")
+        result = w.inspect_acceptance_evidence(recover_missing=True)
+        self.assertEqual(result["invalid_objects"], [key])
+        self.assertEqual(result["restored_objects"], [])
+        self.assertFalse(result["reference_scan_complete"])
+        self.assertEqual(result["unreferenced_candidates"], [])
+        self.assertEqual(path.read_text(), "{}")
+
+    def test_evidence_inventory_observes_unreferenced_candidates_without_deletion(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        record.pop("acceptance_bindings")
+        record.pop("acceptance_bindings_sha256")
+        record.pop("acceptance_source_evidence")
+        w._save(directory, record)
+        result = w.inspect_acceptance_evidence(recover_missing=True)
+        self.assertTrue(result["reference_scan_complete"])
+        self.assertEqual(len(result["unreferenced_candidates"]), 1)
+        self.assertFalse(result["deletion_performed"])
+        self.assertEqual(len(list(w._evidence_store().glob("*.json"))), 1)
+
     def test_source_review_preserves_original_evidence_on_drift(self):
         self.create([read("a")])
         directory = w._directory(self.id)

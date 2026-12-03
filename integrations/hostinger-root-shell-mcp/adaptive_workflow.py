@@ -281,15 +281,21 @@ def _checkpoint_for_storage(record):
     return stored
 
 
-def _hydrate_source_evidence(record):
-    """Read legacy inline checkpoints and shared-reference checkpoints alike."""
-    if "acceptance_source_evidence_refs" not in record:
-        return
-    refs = record.pop("acceptance_source_evidence_refs")
+def _source_reference_keys(record):
+    refs = record["acceptance_source_evidence_refs"]
     if ("acceptance_source_evidence" in record or not isinstance(refs, list) or not refs
             or any(not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key) for key in refs)
             or refs != sorted(set(refs))):
         raise ValueError("invalid_source_evidence_refs")
+    return refs
+
+
+def _hydrate_source_evidence(record):
+    """Read legacy inline checkpoints and shared-reference checkpoints alike."""
+    if "acceptance_source_evidence_refs" not in record:
+        return
+    refs = _source_reference_keys(record)
+    record.pop("acceptance_source_evidence_refs")
     try:
         directory = _evidence_store()
         record["acceptance_source_evidence"] = {key: _read_evidence(directory, key) for key in refs}
@@ -306,8 +312,12 @@ def _save(directory, record):
         os.close(fd)
 
 
-def _load(directory):
-    """Reject incomplete or structurally inconsistent claims, never recreate them."""
+def _load(directory, *, evidence_resolver=None):
+    """Reject incomplete or structurally inconsistent claims, never recreate them.
+
+    The optional resolver is restricted to lifecycle inventory and recovery;
+    normal workflow readers always resolve objects from the shared store.
+    """
     checkpoint = directory / "checkpoint.json"
     if directory.is_symlink() or checkpoint.is_symlink():
         raise ValueError("workflow_checkpoint_invalid")
@@ -352,7 +362,12 @@ def _load(directory):
                         or not isinstance(binding["acceptance_sha256"], str)
                         or not re.fullmatch(r"[0-9a-f]{64}", binding["acceptance_sha256"])):
                     raise ValueError
-        _hydrate_source_evidence(record)
+        if evidence_resolver is not None and "acceptance_source_evidence_refs" in record:
+            refs = _source_reference_keys(record)
+            record.pop("acceptance_source_evidence_refs")
+            record["acceptance_source_evidence"] = {key: evidence_resolver(key) for key in refs}
+        else:
+            _hydrate_source_evidence(record)
         _validate_source_evidence(record)
         for task in tasks:
             name = task["id"]
@@ -929,6 +944,103 @@ def reconcile_acceptance(plan_id, expected_revision, reviewed_proposal_sha256=No
                 "revision": record["revision"], "proposal_sha256": digest,
                 "changes": proposals, "outcomes": outcomes, "checkpoint_changed": changed,
                 "semantic_equivalence_proven": False, "execution_dispatched": False,
+                "automatic_retry": False}
+
+
+def inspect_acceptance_evidence(*, recover_missing=False):
+    """Inventory evidence and optionally restore missing objects from valid inline plans.
+
+    No checkpoint rewrite, deletion, replacement of corrupted objects, current
+    source reconstruction, remote execution or inferred historical proof.
+    """
+    if type(recover_missing) is not bool:
+        raise ValueError("invalid_evidence_recovery_policy")
+    with _lock():
+        base = jobs.ROOT / "_workflows"
+        store_path = jobs.ROOT / "_acceptance_evidence"
+        store = _evidence_store() if store_path.exists() or store_path.is_symlink() else None
+        inline, objects, references, recoverable = {}, {}, set(), set()
+        invalid, unavailable, shared = [], [], []
+        inline_count = 0
+        for directory in sorted(base.iterdir()):
+            try:
+                jobs._path(directory.name)
+            except ValueError:
+                continue
+            if directory.is_symlink() or not directory.is_dir():
+                invalid.append(directory.name)
+                continue
+            try:
+                checkpoint = directory / "checkpoint.json"
+                if checkpoint.is_symlink() or not checkpoint.is_file():
+                    raise ValueError("invalid_checkpoint")
+                raw = json.loads(checkpoint.read_text())
+                if "acceptance_source_evidence_refs" in raw:
+                    keys = _source_reference_keys(raw)
+                    references.update(keys)
+                    shared.append((directory, keys))
+                    continue
+                record = _load(directory)
+                inline_count += 1
+                for key, snapshot in record.get("acceptance_source_evidence", {}).items():
+                    inline[key] = snapshot
+                    references.add(key)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+                invalid.append(directory.name)
+        if store is not None:
+            for path in sorted(store.iterdir()):
+                if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+                    continue  # Temporary/non-object files are never reclaimed here.
+                key = path.stem
+                try:
+                    _read_evidence(store, key)
+                    objects[key] = "VALID"
+                except (OSError, ValueError, TypeError, UnicodeError):
+                    objects[key] = "INVALID"
+        missing = references - objects.keys()
+
+        def resolve(key):
+            if objects.get(key) == "VALID":
+                return _read_evidence(store, key)
+            if key in missing and key in inline:
+                return inline[key]
+            raise ValueError("source_object_unavailable")
+
+        for directory, keys in shared:
+            if any(objects.get(key) != "VALID" and key not in (missing & inline.keys()) for key in keys):
+                unavailable.append(directory.name)
+                continue
+            try:
+                _load(directory, evidence_resolver=resolve)
+                recoverable.update(set(keys) & missing & inline.keys())
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                invalid.append(directory.name)
+
+        restored = []
+        if recover_missing and recoverable:
+            if store is None:
+                store = _evidence_store(create=True)
+            for key in sorted(recoverable):
+                _publish_evidence(store, key, inline[key])
+                restored.append(key)
+        valid = {key for key, state in objects.items() if state == "VALID"} | set(restored)
+        corrupt = {key for key, state in objects.items() if state == "INVALID"}
+        # Inline-only records do not require a shared object yet.
+        shared_refs = {key for _, keys in shared for key in keys}
+        remaining = shared_refs - valid - corrupt
+        complete = not invalid and not unavailable and not remaining and not (shared_refs & corrupt)
+        return {"contract": "registry.acceptance-evidence-inventory.v1",
+                "state": "OBSERVED" if complete else "ATTENTION_REQUIRED",
+                "reference_scan_complete": complete, "inline_checkpoints": inline_count,
+                "shared_checkpoints": len(shared), "invalid_checkpoints": sorted(invalid),
+                "unavailable_checkpoints": sorted(unavailable),
+                "valid_objects": len(valid), "invalid_objects": sorted(corrupt),
+                "missing_referenced_objects": sorted(remaining),
+                "recoverable_missing_objects": sorted(recoverable - set(restored)),
+                "restored_objects": restored,
+                "unreferenced_candidates": sorted(valid - references) if complete else [],
+                "deletion_performed": False, "checkpoint_changed": False,
+                "historical_effect_verified": False, "execution_dispatched": False,
                 "automatic_retry": False}
 
 
