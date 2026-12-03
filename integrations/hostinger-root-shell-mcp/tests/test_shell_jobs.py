@@ -3074,6 +3074,33 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn("private fixture content", json.dumps(report))
             self.assertEqual({str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
 
+    def test_historical_acceptance_sources_reconcile_without_effect_inference(self):
+        batch = {"state": "BOUND_READBACK_EXPECTATION",
+                 "expectation_source": "immutable_batch_intent",
+                 "verification_operation": "core_version",
+                 "verification_request_sha256": "a"*64,
+                 "expected_stdout_sha256": "b"*64,
+                 "effect_verified": False}
+        workflow = {**batch, "expectation_source": "immutable_workflow_intent",
+                    "historical_verifier_receipt": {"state": "NO_LATER_VERIFIER_RECEIPT"}}
+        reconcile = shell_jobs._reconcile_historical_acceptance_sources
+        context, sources = reconcile(workflow, batch)
+        self.assertEqual(sources["state"], "BOUND_PREDICATES_AGREE")
+        self.assertEqual(context, workflow)
+        self.assertFalse(context["effect_verified"])
+        for field, value in (("verification_operation", "other"),
+                             ("verification_request_sha256", "c"*64),
+                             ("expected_stdout_sha256", "d"*64)):
+            context, sources = reconcile({**workflow, field: value}, batch)
+            self.assertEqual(context["state"], "ACCEPTANCE_SOURCE_CONFLICT")
+            self.assertEqual(sources["state"], "BOUND_PREDICATE_CONFLICT")
+            self.assertFalse(context["effect_verified"])
+            self.assertNotIn("expected_stdout_sha256", context)
+        self.assertEqual(reconcile({"state": "MATCHED_WORKFLOW_ATTEMPT"}, batch)[0], batch)
+        self.assertEqual(reconcile(None, None)[0]["state"], "NO_BOUND_EXPECTATION")
+        for state in ("WORKFLOW_IDENTITY_CONFLICT", "WORKFLOW_INDEX_UNAVAILABLE"):
+            self.assertEqual(reconcile({"state": state}, batch)[0]["state"], state)
+
     def test_reverse_manifest_discovery_never_infers_request_or_acceptance(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job_id = "a"*32

@@ -5002,6 +5002,35 @@ def _project_worker_failure(data):
             "remote_execution_verified": False, "automatic_retry": False}
 
 
+def _reconcile_historical_acceptance_sources(workflow, batch):
+    """Reconcile exact bound predicates without inventing a historic expectation.
+
+    Both sources have already passed their own identity checks. Agreement is
+    evidence of a predicate, not execution or effect. Never hide a conflicting
+    or incompletely scanned workflow behind a favorable batch record.
+    """
+    workflow = workflow or {}
+    batch = batch or {}
+    if workflow.get("state") in ("WORKFLOW_IDENTITY_CONFLICT", "WORKFLOW_INDEX_UNAVAILABLE"):
+        return workflow, {"state": "SOURCE_INTEGRITY_UNCONFIRMED"}
+    wb = workflow.get("state") == "BOUND_READBACK_EXPECTATION"
+    bb = batch.get("state") == "BOUND_READBACK_EXPECTATION"
+    if wb and bb:
+        fields = ("verification_operation", "verification_request_sha256", "expected_stdout_sha256")
+        if any(workflow.get(field) != batch.get(field) for field in fields):
+            return {"state": "ACCEPTANCE_SOURCE_CONFLICT", "effect_verified": False,
+                    "execution_authorized": False, "automatic_retry": False}, {
+                        "state": "BOUND_PREDICATE_CONFLICT",
+                        "sources": ["immutable_workflow_intent", "immutable_batch_intent"]}
+        return workflow, {"state": "BOUND_PREDICATES_AGREE",
+                          "sources": ["immutable_workflow_intent", "immutable_batch_intent"]}
+    if wb or bb:
+        selected = workflow if wb else batch
+        return selected, {"state": "SINGLE_BOUND_PREDICATE",
+                          "sources": [selected["expectation_source"]]}
+    return workflow or batch or {"state": "NO_BOUND_EXPECTATION"}, {"state": "NO_BOUND_PREDICATE"}
+
+
 def _historical_evidence_rows():
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -5089,10 +5118,14 @@ def _historical_evidence_rows():
             row["historical_manifest_candidates"] = candidates[row["job_id"]]
             if candidates[row["job_id"]]["state"] == "MEMBERSHIP_CONFLICT":
                 row["next_evidence_route"] = "record_integrity_review"
-        context = contexts.get(row["job_id"], row["historical_batch_binding"].get(
-            "pre_dispatch_effect_context", {"state": "NO_BOUND_EXPECTATION"}))
+        context, reconciliation = _reconcile_historical_acceptance_sources(
+            contexts.get(row["job_id"]),
+            row["historical_batch_binding"].get("pre_dispatch_effect_context"))
         row["historical_effect_context"] = context
-        if context["state"] in ("WORKFLOW_IDENTITY_CONFLICT", "WORKFLOW_INDEX_UNAVAILABLE"):
+        row["acceptance_source_reconciliation"] = {**reconciliation,
+            "historical_effect_verified": False, "automatic_retry": False}
+        if context["state"] in ("WORKFLOW_IDENTITY_CONFLICT", "WORKFLOW_INDEX_UNAVAILABLE",
+                                "ACCEPTANCE_SOURCE_CONFLICT"):
             row["next_evidence_route"] = "record_integrity_review"
         elif (context["state"] == "BOUND_READBACK_EXPECTATION"
               and row["next_evidence_route"] == "independent_effect_readback_required"):

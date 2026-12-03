@@ -471,3 +471,14 @@ The read-only assess_registry_deployment_remote_connections tool groups exact pe
 ## Transaction-bound remote inventory manifest
 
 The operator-local release_inventory_manifest helper binds one bounded manifest to a published preparation, exact fence and retained connection snapshot. Default reads never issue SSH. Explicit apply collects the next page from the existing internal observation path and appends its rows, digests and conservative page-start time. Publication rechecks preparation, local bindings and the prior manifest under the existing admission lock; other evidence writers still do not share a global lock. A stale round (300 seconds), malformed record, changed binding or failed page does not become release authority. A new transaction is required to collect a new round. Limits: 64 connections, 4 MiB record, at most four connections per call. Missing anchors and all loaded units require review; zero observed units or zero connections never proves global settlement. The existing read-only eligibility report exposes the manifest projection. No new MCP mutation, scheduler, remote state change or release authorization.
+
+
+### Historical acceptance source reconciliation
+
+The historical projection reconciles immutable batch and workflow predicates
+by exact operation, verifier request digest and expected stdout digest. A
+conflict routes to record integrity review, never to a favorable predicate.
+An incomplete workflow index cannot be bypassed by a batch expectation.
+A single valid bound predicate remains visible when the other source has no
+predicate. Agreement only establishes the retained expectation; it does not
+prove execution, current effect, causal association or release authority.
