@@ -34,6 +34,56 @@ def measure(root, jobs, repeat, mode):
             "reads": reads, "hits": hits, "checksum": checksum}
 
 
+def calibrate(samples, *, minimum_gain=0.10):
+    """Recommend a strategy only for the measured fixture and repeat count.
+
+    Compare matched runs after warmup; never promote a policy for live data.
+    """
+    modes = ("direct", "shared", "adaptive")
+    baseline = {"strategy": "direct", "state": "INSUFFICIENT_EVIDENCE",
+                "execution_authorized": False, "live_policy_changed": False}
+    if not isinstance(samples, dict) or set(samples) != set(modes):
+        return baseline
+    import math
+    lengths = [len(samples[m]) for m in modes if isinstance(samples[m], list)]
+    if len(lengths) != 3 or len(set(lengths)) != 1 or not 6 <= lengths[0] <= 64:
+        return baseline
+    checksums = set()
+    for mode in modes:
+        for sample in samples[mode]:
+            if not isinstance(sample, dict):
+                return baseline
+            elapsed = sample.get("elapsed_ms")
+            checksum = sample.get("checksum")
+            if (type(elapsed) not in (int, float) or not math.isfinite(elapsed)
+                    or elapsed <= 0 or type(checksum) is not int or checksum <= 0):
+                return baseline
+            checksums.add(checksum)
+    if len(checksums) != 1:
+        return {**baseline, "state": "RESULT_MISMATCH"}
+    direct = [s["elapsed_ms"] for s in samples["direct"]]
+    base = statistics.median(direct)
+    # Nearest-rank p95; with six measurements this is effectively the maximum.
+    def tail(values):
+        return sorted(values)[math.ceil(.95 * len(values)) - 1]
+    options = []
+    for mode in modes[1:]:
+        values = [s["elapsed_ms"] for s in samples[mode]]
+        median = statistics.median(values)
+        wins = sum(v < d for v, d in zip(values, direct))
+        gain = 1 - median / base
+        if gain >= minimum_gain and wins >= math.ceil(.8 * len(values)) and tail(values) <= tail(direct):
+            options.append((median, mode, gain, wins))
+    if not options:
+        return {**baseline, "state": "DIRECT_PREFERRED_OR_GAIN_UNCERTAIN",
+                "samples_per_strategy": len(direct)}
+    median, mode, gain, wins = min(options)
+    return {**baseline, "strategy": mode, "state": "FIXTURE_RECOMMENDATION",
+            "samples_per_strategy": len(direct), "paired_wins": wins,
+            "median_gain_fraction": round(gain, 6),
+            "baseline_median_ms": round(base, 6), "selected_median_ms": round(median, 6)}
+
+
 def main():
     jobs = 120
     modes = ("direct", "shared", "adaptive")
@@ -67,6 +117,7 @@ def main():
                                      "peak_python_bytes": peak}
                 print(json.dumps({"fixture": label, "record_bytes": len(raw.encode()),
                                   "jobs": jobs, "repeats": repeat, "strategies": summary,
+                                  "calibration": calibrate({m: v[1:] for m, v in samples.items()}),
                                   "source_sha256": hashlib.sha256((Path(__file__).resolve().parents[1] / "shell_jobs.py").read_bytes()).hexdigest(),
                                   "scope": "synthetic_local_fixture", "live_performance_verified": False}))
 
