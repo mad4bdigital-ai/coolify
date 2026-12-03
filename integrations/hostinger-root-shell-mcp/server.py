@@ -814,6 +814,20 @@ def list_unresolved_execution_evidence(after: str = "", limit: int = 100,
 
 
 @server.tool()
+def assess_historical_readback(job_id: str, verification_batch_id: str,
+                               operation: dict[str, str | int], expected_stdout_sha256: str,
+                               default_timeout_seconds: int | None = None) -> dict:
+    """Compare a retained independent scoped readback to a new explicit predicate.
+
+    Supply the exact original readback item and batch timeout. No SSH,
+    dispatch, original claim settlement or causal/current effect proof.
+    """
+    from shell_jobs import assess_independent_readback
+    return assess_independent_readback(job_id, verification_batch_id, operation,
+                                       expected_stdout_sha256, default_timeout_seconds)
+
+
+@server.tool()
 def get_registry_deployment_status() -> dict:
     """Observe local active jobs and unresolved evidence before service replacement.
 

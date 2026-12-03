@@ -2257,6 +2257,87 @@ def _historical_evidence_rows():
     return rows
 
 
+def assess_independent_readback(job_id, verification_batch_id, operation, expected_stdout_sha256,
+                                default_timeout_seconds=None):
+    """Compare existing scoped readback evidence to an explicitly new predicate.
+
+    The caller declares the association with the historical job. No original
+    acceptance criterion, causal relation, current effect or execution
+    outcome is inferred. No SSH, submission or checkpoint write.
+    """
+    base = {"contract": "registry.independent-readback-assessment.v1",
+            "job_id": job_id, "verification_batch_id": verification_batch_id,
+            "state": "UNCONFIRMED", "expectation_source": "caller_declared_new_predicate",
+            "association_source": "caller_declared", "original_execution_verified": False,
+            "current_effect_verified": False, "original_claim_released": False,
+            "execution_dispatched": False, "remote_readback_performed": False,
+            "mutation_performed": False, "automatic_retry": False}
+    try:
+        directory = _path(job_id)
+        _batch_path(verification_batch_id)
+        if (not isinstance(expected_stdout_sha256, str)
+                or len(expected_stdout_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in expected_stdout_sha256)):
+            raise ValueError("invalid_expected_digest")
+        from remote_transport import readback_operation_spec, validate_readback_timeout
+        required = {"target_id", "scope_id", "operation"}
+        if (not isinstance(operation, dict) or not required <= set(operation)
+                or any(not isinstance(operation[k], str) or not operation[k] for k in required)):
+            raise ValueError("invalid_readback_item")
+        spec = readback_operation_spec(operation["operation"])
+        allowed = required | set(spec["parameters"]) | {"timeout_seconds"}
+        if spec["family"] == "inventory":
+            allowed.add("expected_payload_bytes")
+        if set(operation) - allowed:
+            raise ValueError("invalid_readback_item")
+        if default_timeout_seconds is not None:
+            validate_readback_timeout(default_timeout_seconds)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("historical_job_unavailable")
+        source = directory / "status.json"
+        if source.is_symlink():
+            raise ValueError("historical_job_unavailable")
+        original = status(job_id, include_logs=False)
+        if original.get("job_id") != job_id or "JOB_ID_MISMATCH" in original["diagnostics"]["issues"]:
+            return {**base, "reason": "historical_job_identity_conflict"}
+        if original.get("batch_id") == verification_batch_id:
+            return {**base, "reason": "verifier_not_independent"}
+        identity = batch_request_identity("readback", [operation], default_timeout_seconds=default_timeout_seconds)
+        manifest = _load_batch_manifest(verification_batch_id)
+        digest = _batch_request_digest(identity)
+        if (manifest["request_sha256"] != digest or len(manifest["job_ids"]) != 1
+                or manifest.get("request_contract") not in (None, "registry.scoped-readback-batch.v1")):
+            return {**base, "reason": "verification_identity_conflict"}
+        verifier_job_id = manifest["job_ids"][0]
+        if verifier_job_id == job_id:
+            return {**base, "reason": "verifier_not_independent"}
+        report = replay_batch(verification_batch_id, identity, page_limit=1)
+        if (report is None or report["pagination"]["total"] != 1 or len(report["items"]) != 1
+                or report["items"][0]["job_id"] != verifier_job_id
+                or _load_batch_manifest(verification_batch_id) != manifest):
+            return {**base, "reason": "verification_identity_unconfirmed"}
+        item = report["items"][0]
+        evidence = item.get("execution_evidence") or {}
+        streams = evidence.get("complete_streams")
+        if (item["admission"]["state"] != "submitted"
+                or evidence.get("execution_state") != "COMPLETED"
+                or evidence.get("receipt_state") != "AVAILABLE"
+                or evidence.get("local_streams_drained") is not True
+                or not _valid_stream_evidence(streams)):
+            return {**base, "reason": "verification_receipt_unconfirmed"}
+        actual = streams["stdout"]["sha256"]
+        return {**base, "state": "OBSERVED_PREDICATE_MATCH" if actual == expected_stdout_sha256
+                else "OBSERVED_PREDICATE_MISMATCH",
+                "verification_job_id": verifier_job_id, "verification_request_sha256": digest,
+                "verification_operation": operation["operation"],
+                "expected_stdout_sha256": expected_stdout_sha256, "observed_stdout_sha256": actual,
+                "observation_scope": "retained_complete_stream_receipt",
+                "historical_order_verified": False, "causal_relation_verified": False,
+                "original_execution_state": original["execution_evidence"]["execution_state"]}
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return {**base, "reason": "assessment_evidence_unavailable"}
+
+
 def historical_evidence_page(after="", limit=100, snapshot=""):
     """Optimistically validate a complete projection and bind every page to it.
 

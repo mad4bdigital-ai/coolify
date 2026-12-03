@@ -39,6 +39,13 @@ async def smoke():
                             "recheck_adaptive_workflow_verifier", "reconcile_adaptive_workflow_claim", "get_root_containment_capabilities",
                             "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output", "cleanup_shell_remote_output"}
                 assert required <= tools.keys(), required - tools.keys()
+                assert "assess_historical_readback" in tools
+                missing_assessment = response(await session.call_tool("assess_historical_readback", {
+                    "job_id": "invalid", "verification_batch_id": "a"*32,
+                    "operation": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"},
+                    "expected_stdout_sha256": "0"*64}))
+                assert missing_assessment["state"] == "UNCONFIRMED"
+                assert missing_assessment["execution_dispatched"] is False
                 invalid_extension = response(await session.call_tool("extend_adaptive_workflow",
                     {"plan_id": "invalid", "extension_id": "invalid", "expected_revision": 0, "tasks": []}))
                 assert "error" in invalid_extension

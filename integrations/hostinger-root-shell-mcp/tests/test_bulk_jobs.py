@@ -21,6 +21,43 @@ class BulkJobTests(unittest.TestCase):
             {"argv": ["ssh", "fixture", "read-two"], "timeout_seconds": 10, "key_name": "fixture"},
         ]
 
+    def test_independent_readback_assessment_is_advisory_and_exact(self):
+        original, batch, verifier = "b"*32, "c"*32, "d"*32
+        directory = shell_jobs.ROOT / original
+        directory.mkdir()
+        (directory / "status.json").write_text(json.dumps({"job_id": original, "state": "recovery_required"}))
+        operation = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"}
+        identity = shell_jobs.batch_request_identity("readback", [operation])
+        manifest = {"request_sha256": shell_jobs._batch_request_digest(identity),
+                    "job_ids": [verifier], "request_contract": "registry.scoped-readback-batch.v1"}
+        evidence = {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+                    "local_streams_drained": True,
+                    "complete_streams": {"stdout": {"sha256": "1"*64, "bytes": 3},
+                                         "stderr": {"sha256": "2"*64, "bytes": 0}}}
+        report = {"pagination": {"total": 1}, "items": [{"job_id": verifier,
+                   "admission": {"state": "submitted"}, "execution_evidence": evidence}]}
+        before = (directory / "status.json").read_bytes()
+        with patch.object(shell_jobs, "_load_batch_manifest", return_value=manifest), \
+                patch.object(shell_jobs, "replay_batch", return_value=report) as replay, \
+                patch.object(shell_jobs.subprocess, "run") as ssh:
+            assess = lambda expected="1"*64, item=operation: shell_jobs.assess_independent_readback(
+                original, batch, item, expected)
+            result = assess()
+            self.assertEqual(result["state"], "OBSERVED_PREDICATE_MATCH")
+            for key in ("original_execution_verified", "current_effect_verified",
+                        "causal_relation_verified", "original_claim_released", "execution_dispatched"):
+                self.assertFalse(result[key])
+            self.assertEqual(result["original_execution_state"], "UNKNOWN")
+            self.assertEqual(assess("3"*64)["state"], "OBSERVED_PREDICATE_MISMATCH")
+            self.assertEqual(assess(item={**operation, "scope_id": "other"})["reason"],
+                             "verification_identity_conflict")
+            evidence.pop("complete_streams")
+            self.assertEqual(assess()["reason"], "verification_receipt_unconfirmed")
+            manifest["job_ids"] = [original]
+            self.assertEqual(assess()["reason"], "verifier_not_independent")
+            ssh.assert_not_called()
+        self.assertEqual(before, (directory / "status.json").read_bytes())
+
     def test_manual_receipt_recovery_shares_durable_cooldown(self):
         job_id = "e" * 32
         directory = shell_jobs.ROOT / job_id
