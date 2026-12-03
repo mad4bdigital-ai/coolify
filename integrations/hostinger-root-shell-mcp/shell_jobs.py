@@ -1081,16 +1081,24 @@ def optional_cpu_pressure_block(observation):
     return next((reason for k, limit, reason in limits if observation[k] >= limit), None)
 
 
+def _optional_maintenance_slots():
+    """Reuse the same resource gate at entry and between bounded waves."""
+    slots = optional_background_slots(local_compute_capacity())
+    if not slots:
+        return 0
+    reason = optional_cpu_pressure_block(sample_optional_cpu_pressure())
+    if reason is not None:
+        logging.getLogger(__name__).info("optional maintenance deferred reason=%s", reason)
+        return 0
+    return slots
+
+
 def _run_optional_maintenance(callback, *args, **kwargs):
     """One service-owned background cycle at a time; never wait for the lock."""
     if not _optional_maintenance_lock.acquire(blocking=False):
         return None
     try:
-        if not optional_background_slots(local_compute_capacity()):
-            return None
-        reason = optional_cpu_pressure_block(sample_optional_cpu_pressure())
-        if reason is not None:
-            logging.getLogger(__name__).info("optional maintenance deferred reason=%s", reason)
+        if not _optional_maintenance_slots():
             return None
         return callback(*args, **kwargs)
     finally:
@@ -2250,11 +2258,21 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
     workers = min(max_reads, optional_background_slots(capacity.get("compute") or {}), len(candidates))
     if workers == 0:
         return []
-    # The operator budget bounds total reads, not just simultaneous reads.
-    # Reuse the available worker slots for the remaining budget in this tick.
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        reports = list(pool.map(lambda item: _recover_receipt_once(item[1], now, base_delay, max_delay),
-                                candidates[:max_reads]))
+    # The operator budget bounds total reads. Never enqueue the entire
+    # batch: complete one wave, then recheck pressure before submitting more.
+    pending = candidates[:max_reads]
+    offset = 0
+    reports = []
+    while offset < len(pending):
+        if offset:
+            workers = min(workers, _optional_maintenance_slots())
+            if not workers:
+                break
+        wave = pending[offset:offset + workers]
+        with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+            reports.extend(pool.map(lambda item: _recover_receipt_once(item[1], now, base_delay, max_delay),
+                                    wave))
+        offset += len(wave)
     return [report for report in reports if report is not None]
 
 

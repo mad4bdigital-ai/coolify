@@ -964,9 +964,36 @@ class DurableJobTests(unittest.TestCase):
         candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
         with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
              patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_optional_maintenance_slots", return_value=1), \
              patch.object(shell_jobs, "_recover_receipt_once", return_value={"state": "RECOVERED"}) as read:
             self.assertEqual(len(shell_jobs.receipt_recovery_tick(4)), 4)
             self.assertEqual([c.args[0] for c in read.call_args_list], [item[1] for item in candidates[:4]])
+
+    def test_receipt_recovery_stops_between_waves_under_pressure(self):
+        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+                    "host_load_1m": 2, "available_memory_bytes": 1024**3}}
+        candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_optional_maintenance_slots", return_value=0) as slots, \
+             patch.object(shell_jobs, "_recover_receipt_once", return_value={"state": "RECOVERED"}) as read:
+            self.assertEqual(len(shell_jobs.receipt_recovery_tick(6)), 2)
+            slots.assert_called_once()
+            self.assertCountEqual([c.args[0] for c in read.call_args_list],
+                                  [item[1] for item in candidates[:2]])
+
+    def test_receipt_recovery_reduces_wave_size_without_replaying(self):
+        capacity = {"capacity_available": True, "compute": {"effective_cpu_count": 4,
+                    "host_load_1m": 2, "available_memory_bytes": 1024**3}}
+        candidates = [(i, format(i+1, "032x"), 0) for i in range(6)]
+        with patch.object(shell_jobs, "_receipt_recovery_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "resource_status", return_value=capacity), \
+             patch.object(shell_jobs, "_optional_maintenance_slots", side_effect=[1, 3, 0]) as slots, \
+             patch.object(shell_jobs, "_recover_receipt_once", return_value={"state": "RECOVERED"}) as read:
+            self.assertEqual(len(shell_jobs.receipt_recovery_tick(6)), 4)
+            self.assertEqual(slots.call_count, 3)
+            self.assertCountEqual([c.args[0] for c in read.call_args_list],
+                                  [item[1] for item in candidates[:4]])
 
     def test_receipt_recovery_prefers_unknown_without_starving_older_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
