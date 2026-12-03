@@ -62,6 +62,21 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    def test_capacity_respects_visible_process_headroom_without_fixed_limit(self):
+        data = {"capacity_available": True, "free_bytes": 100, "required_free_bytes": 10,
+                "new_job_reservation_bytes": 10, "compute": {"effective_cpu_count": 8,
+                    "host_load_1m": 0, "visible_cgroup_pid_headroom": 2}}
+        with patch.object(jobs, "resource_status", return_value=data):
+            # The test fixture normally patches _capacity; use the original.
+            original = self.cap.temp_original
+            budget, details = original(None)
+            self.assertEqual(budget, 2)
+            self.assertEqual(details["visible_process_slot_upper_bound"], 2)
+            data["compute"]["visible_cgroup_pid_headroom"] = 0
+            self.assertEqual(original(None)[0], 0)
+            data["compute"]["visible_cgroup_pid_headroom"] = None
+            self.assertEqual(original(None)[0], 8)
+
     async def test_deployment_observation_distinguishes_active_and_unresolved(self):
         self.create([read("a")])
         w.set_autorun(self.id, True)

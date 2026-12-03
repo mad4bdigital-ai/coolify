@@ -1179,6 +1179,36 @@ class DurableJobTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid_resource_setting:" + name):
                     shell_jobs._resource_setting(name, 64, 1, 1024)
 
+    def test_process_headroom_observes_tightest_cgroup_and_unknown_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent, child = root / "parent", root / "child"
+            parent.mkdir()
+            child.mkdir()
+            for group, maximum, current in ((parent, "20", "18"), (child, "max", "5")):
+                (group / "pids.max").write_text(maximum)
+                (group / "pids.current").write_text(current)
+            with patch.object(shell_jobs.resource, "getrlimit", return_value=(10, 10)), \
+                 patch.object(shell_jobs.os, "listdir", return_value=["0", "1", "2"]):
+                observed = shell_jobs._local_process_headroom([parent, child])
+            self.assertEqual(observed["visible_cgroup_pid_headroom"], 2)
+            self.assertEqual(observed["process_fd_headroom"], 7)
+            self.assertIsNone(shell_jobs._local_process_headroom([child])["visible_cgroup_pid_headroom"])
+
+    def test_exhausted_worker_resources_reject_before_spawn(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for field, reason in (("visible_cgroup_pid_headroom", "insufficient_job_processes"),
+                                  ("process_fd_headroom", "insufficient_job_file_descriptors"),
+                                  ("available_memory_bytes", "insufficient_job_memory")):
+                capacity = {"capacity_available": True, "compute": {field: 0}}
+                with patch.object(shell_jobs, "resource_status", return_value=capacity), \
+                     patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                    result = shell_jobs.start(["fixture"], 5, "fixture")
+                self.assertEqual(result["error"], reason)
+                spawn.assert_not_called()
+            self.assertEqual(shell_jobs._worker_resource_block({"available_inodes": 0}), "insufficient_job_inodes")
+            self.assertIsNone(shell_jobs._worker_resource_block({"compute": {"visible_cgroup_pid_headroom": None}}))
+
     def test_resource_status_accounts_for_replacement_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 100, "f_frsize": 4096})()):

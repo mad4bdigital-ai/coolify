@@ -24,7 +24,8 @@ CONTRACT = "registry.adaptive-workflow.v1"
 SUCCESS = {"completed", "verified"}
 ACTIVE = {"dispatching", "running", "unknown"}
 TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
-RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict"}
+RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict",
+                       "insufficient_job_processes", "insufficient_job_file_descriptors", "insufficient_job_inodes"}
 
 
 # Bounded, process-local diagnostics. Never use task names, arguments,
@@ -1129,8 +1130,19 @@ def _capacity(max_parallel):
     free_slots = max(0, 1 + (data["free_bytes"] - data["required_free_bytes"]) // reserve)
     if not data["capacity_available"] or compute.get("memory_capacity_available") is False:
         free_slots = 0
-    return min(target, free_slots), {"local_concurrency_target": target, "disk_dispatch_slots": free_slots,
-                                    "remote_capacity_verified": False}
+    resource_block = jobs._worker_resource_block(data)
+    pid_headroom = compute.get("visible_cgroup_pid_headroom")
+    # Each new local worker needs at least one process. This is an upper
+    # bound, not a reservation or a guarantee that SSH can spawn later.
+    process_slots = pid_headroom if type(pid_headroom) is int and pid_headroom >= 0 else None
+    budget = min(target, free_slots)
+    if process_slots is not None:
+        budget = min(budget, process_slots)
+    if resource_block:
+        budget = 0
+    return budget, {"local_concurrency_target": target, "disk_dispatch_slots": free_slots,
+                    "visible_process_slot_upper_bound": process_slots,
+                    "local_resource_block": resource_block, "remote_capacity_verified": False}
 
 
 def _operation(task, phase):

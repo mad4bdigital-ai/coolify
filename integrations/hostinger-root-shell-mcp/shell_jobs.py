@@ -164,6 +164,54 @@ def _local_drain_evidence(directory):
     return evidence
 
 
+def _local_process_headroom(groups):
+    """Observe visible limits only; absent/unlimited limits remain unknown."""
+    headrooms = []
+    for group in groups:
+        try:
+            maximum = (group / "pids.max").read_text().strip()
+            current = int((group / "pids.current").read_text())
+            if maximum != "max" and int(maximum) >= 0 and current >= 0:
+                headrooms.append(max(0, int(maximum) - current))
+        except (OSError, ValueError):
+            pass
+    fd_headroom = None
+    try:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft >= 0:
+            # scandir/listdir can include its own directory descriptor.
+            # Count that transient descriptor conservatively.
+            opened = len(os.listdir("/proc/self/fd"))
+            fd_headroom = max(0, soft - opened)
+    except (OSError, ValueError, AttributeError):
+        pass
+    file_table_headroom = None
+    try:
+        allocated, unused, maximum = map(int, Path("/proc/sys/fs/file-nr").read_text().split())
+        if maximum > 0 and allocated >= unused >= 0:
+            file_table_headroom = max(0, maximum - (allocated - unused))
+    except (OSError, ValueError):
+        pass
+    return {"visible_cgroup_pid_headroom": min(headrooms, default=None),
+            "process_fd_headroom": fd_headroom,
+            "visible_kernel_file_table_headroom": file_table_headroom,
+            "process_limits_scope": "current_process_and_visible_cgroup_ancestors"}
+
+
+def _worker_resource_block(capacity):
+    """Only observed exhaustion blocks; missing observations grant no guarantee."""
+    compute = capacity.get("compute", {})
+    if compute.get("visible_cgroup_pid_headroom") == 0:
+        return "insufficient_job_processes"
+    if compute.get("process_fd_headroom") == 0 or compute.get("visible_kernel_file_table_headroom") == 0:
+        return "insufficient_job_file_descriptors"
+    if capacity.get("available_inodes") == 0:
+        return "insufficient_job_inodes"
+    if compute.get("available_memory_bytes") == 0:
+        return "insufficient_job_memory"
+    return None
+
+
 def local_compute_capacity():
     """Observe visible local Linux resources, not remote host capacity."""
     available = None
@@ -215,7 +263,8 @@ def local_compute_capacity():
             "host_available_memory_bytes": available,
             "visible_cgroup_memory_headroom_bytes": min(headrooms, default=None),
             "effective_cpu_count": effective, "host_load_1m": load,
-            "scope": "local_visible_linux_resources", "cpu_admission_enforced": False}
+            "scope": "local_visible_linux_resources", "cpu_admission_enforced": False,
+            **_local_process_headroom(dict.fromkeys(groups))}
 
 
 def estimate_inventory_memory(observations, expected_payload_bytes):
@@ -297,6 +346,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     needed = MIN_FREE_BYTES + reserved + requested
     result = {
         "free_bytes": free,
+        "available_inodes": (disk.f_favail if getattr(disk, "f_files", 0) > 0
+                             and getattr(disk, "f_favail", -1) >= 0 else None),
         "required_free_bytes": needed,
         "pending_reservation_count": pending,
         "reserved_bytes": reserved,
@@ -1674,7 +1725,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
     if capture_prefix:
         reservation = (reservation or 4 * MAX_LOG_BYTES) + 4 * DIRECT_PREFIX_BYTES
-    capacity_options = {}
+    capacity_options = {"include_compute": True}
     if reservation is not None:
         capacity_options["new_job_reservation_bytes"] = reservation
     if inventory is not None and memory_reservation_bytes is not None:
@@ -1684,6 +1735,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     if capacity.get("compute", {}).get("memory_capacity_available") is False:
         return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
+    resource_block = _worker_resource_block(capacity)
+    if resource_block:
+        return {"state": "rejected", "error": resource_block, "capacity": capacity}
     proof_id = None
     # Only existing asynchronous root SSH admission can opt in. Direct
     # requests (including readiness probes) and scoped/non-SSH jobs retain
