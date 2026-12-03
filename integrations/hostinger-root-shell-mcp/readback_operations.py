@@ -300,9 +300,36 @@ def _implementation_digest(entries):
         "sources": entries}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+# Restricted to a synchronous advisory view. Dispatch and reconciliation
+# continue to observe source independently outside this context.
+_advisory_source_scope = ContextVar("advisory_source_scope", default=None)
+
+
+@contextmanager
+def advisory_source_observation():
+    """Share successful fingerprints only within one advisory report."""
+    token = _advisory_source_scope.set({})
+    try:
+        yield
+    finally:
+        _advisory_source_scope.reset(token)
+
+
 def implementation_fingerprint(modules, *, wordpress=False):
     """Observe registered source scope plus transitive static local imports."""
-    return _implementation_digest(_implementation_sources(modules, wordpress=wordpress))
+    scope = _advisory_source_scope.get()
+    if scope is None:
+        return _implementation_digest(_implementation_sources(modules, wordpress=wordpress))
+    key = (tuple(sorted(set(modules))), bool(wordpress))
+    if key in scope:
+        return scope[key]
+    value = _implementation_digest(_implementation_sources(key[0], wordpress=wordpress))
+    if len(scope) < 128:
+        scope[key] = value
+    return value
 
 
 def _candidate_function_graph(entries, roots):
