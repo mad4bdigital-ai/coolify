@@ -132,3 +132,8 @@ already-qualified ingress changes. Future release-bearing pushes should
 omit deployment-skip markers after qualification; test-only work may
 still explicitly defer deployment. A successful CI run or webhook
 admission does not by itself establish live OAuth or MCP continuity.
+
+
+## Independent Coolify MCP runtime diagnostics
+
+Five application-scoped tools are registered in the branch-native Coolify MCP catalog: `get_container_inventory`, `get_container_networks`, `get_container_routing`, `get_container_health`, and `get_proxy_diagnostics`. They reuse the application's existing destination SSH connection and the existing read:sensitive/team ownership checks; no Registry dependency, caller-provided shell commands, raw inspect, environment, credential or healthcheck logs. Only exact owned application container identities are accepted. The initial standalone Docker observation has a 64-container limit and compares inventory before and after inspection; drift fails closed. Proxy diagnostics compares network identities, not HTTP connectivity or proven 502 causation. CI includes mocked transport and team/ability boundary tests. Installed Coolify MCP differs from the branch catalog, so compatibility/backport, controlled Coolify release, Refresh tools, and live acceptance remain pending. No Registry restart or proxy mutation is requested.

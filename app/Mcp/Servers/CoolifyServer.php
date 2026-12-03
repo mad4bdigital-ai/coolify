@@ -18,6 +18,11 @@ use App\Mcp\Tools\GetDestination;
 use App\Mcp\Tools\GetEnvironment;
 use App\Mcp\Tools\GetInfrastructureOverview;
 use App\Mcp\Tools\GetLogs;
+use App\Mcp\Tools\GetContainerInventory;
+use App\Mcp\Tools\GetContainerNetworks;
+use App\Mcp\Tools\GetContainerRouting;
+use App\Mcp\Tools\GetContainerHealth;
+use App\Mcp\Tools\GetProxyDiagnostics;
 use App\Mcp\Tools\GetProject;
 use App\Mcp\Tools\GetServer;
 use App\Mcp\Tools\GetServerDomains;
@@ -123,6 +128,11 @@ MD;
         ListDeployments::class,
         GetDeployment::class,
         GetLogs::class,
+        GetContainerInventory::class,
+        GetContainerNetworks::class,
+        GetContainerRouting::class,
+        GetContainerHealth::class,
+        GetProxyDiagnostics::class,
         ListEnvKeys::class,
         ListSharedEnvKeys::class,
         ListStorages::class,

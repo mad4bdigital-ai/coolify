@@ -11,6 +11,9 @@ on:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
       - 'tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php'
+      - 'tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php'
+      - 'app/Mcp/**'
+      - 'app/Services/ApplicationRuntimeDiagnostics.php'
       - 'bootstrap/helpers/**'
       - 'app/Models/**'
       - 'database/**'
@@ -23,6 +26,9 @@ on:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
       - 'tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php'
+      - 'tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php'
+      - 'app/Mcp/**'
+      - 'app/Services/ApplicationRuntimeDiagnostics.php'
       - 'bootstrap/helpers/**'
       - 'app/Models/**'
       - 'database/**'
@@ -161,6 +167,8 @@ jobs:
         run: composer install --no-interaction --prefer-dist --no-progress
       - name: Run native Parser integration on disposable SQLite
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Verify native MCP Docker runtime diagnostics
+        run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
       - name: Checkout exact upstream Coolify compatibility target
         uses: actions/checkout@v4
         with:
