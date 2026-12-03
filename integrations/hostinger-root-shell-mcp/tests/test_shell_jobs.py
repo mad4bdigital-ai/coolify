@@ -1588,6 +1588,37 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["outcome"]["category"], "WORKER_FAILURE")
             self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
+    def test_pre_child_reservation_releases_only_after_exact_local_worker_retirement(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            shell_jobs._write(job / "status.json", metadata)
+            receipt = {"state": "failed", "failure_stage": "worker_runtime",
+                       "local_worker_exit_verified": False,
+                       "worker_failure_observation": shell_jobs._worker_failure_observation(
+                           OSError(errno.EMFILE, "fixture"), "spawn_ssh_child", False)}
+            shell_jobs._publish_result(job, receipt)
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_NOT_MATCHED"}):
+                capacity = shell_jobs.resource_status()
+                self.assertEqual(capacity["pending_reservation_count"], 0)
+                self.assertEqual(capacity["pre_child_reservation_release_count"], 1)
+                report = shell_jobs.status(job.name)
+                self.assertEqual(report["execution_evidence"]["execution_state"], "UNKNOWN")
+                self.assertFalse(report["local_reservation_observation"]["automatic_retry"])
+                self.assertFalse(report["local_streams_drained"] if "local_streams_drained" in report else
+                                 report["execution_evidence"]["local_streams_drained"])
+                self.assertFalse((job / "local-drain.json").exists())
+                (job / "child.pid").write_text("123")
+                self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+                (job / "child.pid").unlink()
+                metadata["worker_identity"] = {**identity, "pid_namespace": "different"}
+                shell_jobs._write(job / "status.json", metadata)
+                self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
     def test_worker_failure_projection_does_not_invent_legacy_detail(self):
         self.assertEqual(shell_jobs._project_worker_failure({"failure_stage": "worker_runtime"}),
                          {"state": "HISTORICAL_DETAIL_UNAVAILABLE"})

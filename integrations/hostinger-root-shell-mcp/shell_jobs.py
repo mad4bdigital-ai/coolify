@@ -281,6 +281,54 @@ def estimate_inventory_memory(observations, expected_payload_bytes):
     return max(estimates, default=None)
 
 
+def _observe_failed_worker_reservation(directory, metadata, receipt):
+    """Assess future local write budget only, never settle execution.
+
+    A pre-child failure plus a positively identified retired worker can
+    establish no future local writes by that worker. Older opaque failures,
+    post-spawn failures, different namespaces and ambiguous identity retain
+    their reservations. Existing bytes remain accounted for by statvfs.
+    """
+    base = {"state": "RETAINED", "remote_execution_verified": False,
+            "local_streams_drained": False, "automatic_retry": False}
+    if (not isinstance(metadata, dict) or not isinstance(receipt, dict)
+            or metadata.get("job_id") != directory.name
+            or receipt.get("job_id", directory.name) != directory.name
+            or receipt.get("state") != "failed"
+            or receipt.get("local_worker_exit_verified") is not False
+            or receipt.get("failure_stage") != "worker_runtime"):
+        return base
+    observed = _project_worker_failure(receipt)
+    if (observed["state"] != "OBSERVED" or observed["child_started"]
+            or observed["stage"] not in ("resolve_ssh_argv", "spawn_ssh_child")):
+        return base
+    # Popen errors outside these recognized resource/exec failures are
+    # ambiguous; a missing child marker alone cannot prove non-creation.
+    if observed["stage"] == "spawn_ssh_child" and observed["errno_name"] not in (
+            "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC"):
+        return base
+    try:
+        for name in ("status.json", "result.json", "child.pid", "worker.pid"):
+            if (directory / name).is_symlink():
+                return base
+        if (directory / "child.pid").exists():
+            return base
+        identity = _observe_local_worker(directory, metadata)
+        if identity["state"] not in ("RECORDED_WORKER_NOT_OBSERVED", "IDENTITY_NOT_MATCHED", "MATCHED_ZOMBIE"):
+            return base
+        # Reconfirm the observation context explicitly; do not treat missing
+        # procfs context files as a missing worker.
+        recorded = metadata["worker_identity"]
+        if (recorded["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                or recorded["pid_namespace"] != os.readlink("/proc/self/ns/pid")):
+            return base
+        return {**base, "state": "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
+                "worker_observation": identity["state"],
+                "failure_stage": observed["stage"], "errno_name": observed["errno_name"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return base
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
@@ -292,6 +340,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     reserved = 0
     reserved_memory = 0
     pending = 0
+    settled_pre_child = 0
+    released_pre_child_bytes = 0
     for directory in ROOT.iterdir():
         try:
             if (directory.name == exclude_job_id or directory.is_symlink()
@@ -338,6 +388,10 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
                     and receipt.get("local_worker_exit_verified") is not False):
                 continue
+            if _observe_failed_worker_reservation(directory, metadata, receipt)["state"] == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+                settled_pre_child += 1
+                released_pre_child_bytes += budget
+                continue
         # Missing or contradictory evidence retains a conservative budget.
         # This does not establish that the remote operation is still running.
         reserved += budget
@@ -350,6 +404,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                              and getattr(disk, "f_favail", -1) >= 0 else None),
         "required_free_bytes": needed,
         "pending_reservation_count": pending,
+        "pre_child_reservation_release_count": settled_pre_child,
+        "pre_child_reservation_release_bytes": released_pre_child_bytes,
         "reserved_bytes": reserved,
         "new_job_reservation_bytes": requested,
         "capacity_available": free >= needed,
@@ -2423,6 +2479,7 @@ def _historical_evidence_rows():
                      "remote_receipt_capable": receipt_capable,
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                      "worker_failure_observation": _project_worker_failure(data),
+                     "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
                      "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
                      "tracked_process_observation": tracking,
@@ -2764,6 +2821,8 @@ def status(job_id, *, include_logs=True):
     # execution outcome, release storage or infer descendant termination.
     if not receipt_present or (data.get("local_worker_exit_verified") is False and not data["local_drain"]):
         data["local_worker_observation"] = _observe_local_worker(directory, data)
+    if data.get("failure_stage") == "worker_runtime":
+        data["local_reservation_observation"] = _observe_failed_worker_reservation(directory, data, data)
     try:
         observation = json.loads((directory / "cancel-observation.json").read_text())
         code = observation.get("remote_exit_code")
