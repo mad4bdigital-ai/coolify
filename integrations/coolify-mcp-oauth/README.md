@@ -82,3 +82,18 @@ before granting its tools; no root credentials, grants, route changes or new
 public domain are introduced by this source change. This contract currently
 supports bounded JSON MCP responses, not streaming or paginated catalogs.
 Existing management and upload contracts remain in place.
+
+### Private gateway identity hop
+
+The unified OAuth gateway uses the `registry-identity-ingress` alias on the
+internal `registry-identity` network. Only the gateway and dispatcher join
+that network in the source Compose declaration. The dispatcher resolves the
+gateway's private `registry-identity-gateway` alias when checking the peer
+that asserts the authenticated subject. Legacy routes and external domains
+are unchanged. Missing DNS or mismatched source addresses fail closed for
+independent-provider identity; they do not confer provider authority.
+
+This is defense in depth, not a substitute for independent provider
+authorization or authenticated transport. Source Compose topology must
+be checked against actual rendered network membership and routing before
+activation. No Shell grant, credential or provider registration is included.

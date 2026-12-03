@@ -28,7 +28,7 @@ services:
       OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:?Google OAuth web client ID required}"
       OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:?Google OAuth web client secret required}"
       PROXY_BASE_URL: "${PROXY_BASE_URL:?Dedicated HTTPS adapter URL required}"
-      UPSTREAM_MCP_URL: "http://mcp-provider-registry:8080/mcp"
+      UPSTREAM_MCP_URL: "http://registry-identity-ingress:8080/mcp"
       UPSTREAM_AUTHORIZATION_HEADER: "${UPSTREAM_AUTHORIZATION_HEADER:?Read-only Coolify Bearer required}"
       TOKEN_SIGNING_SECRET: "${TOKEN_SIGNING_SECRET:?Unique strong signing key required}"
       REDIS_URL: "redis://oauth-redis:6379/0"
@@ -41,9 +41,11 @@ services:
       retries: 5
       start_period: 20s
     networks:
-      - default
-      - oauth-state
-      - coolify-internal
+      default: {}
+      oauth-state: {}
+      coolify-internal: {}
+      registry-identity:
+        aliases: [registry-identity-gateway]
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -124,6 +126,7 @@ services:
     environment:
       UPLOAD_SIGNING_SECRET: "${UPLOAD_SIGNING_SECRET:?Internal signing secret required}"
       COOLIFY_SOURCE_MCP_URL: "http://coolify:8080/mcp"
+      REGISTRY_TRUSTED_PROXY_HOST: "registry-identity-gateway"
       COOLIFY_SOURCE_AUTHORIZATION: "${UPSTREAM_AUTHORIZATION_HEADER:?Existing Coolify bearer required}"
     labels:
       - 'traefik.docker.network=coolify'
@@ -150,8 +153,10 @@ services:
     expose:
       - "8080"
     networks:
-      - default
-      - coolify-internal
+      default: {}
+      coolify-internal: {}
+      registry-identity:
+        aliases: [registry-identity-ingress]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
       interval: 30s
@@ -187,6 +192,8 @@ networks:
     external: true
     name: coolify
   oauth-state:
+    internal: true
+  registry-identity:
     internal: true
 volumes:
   upload-quarantine: {}

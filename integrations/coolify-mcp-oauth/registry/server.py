@@ -81,7 +81,7 @@ def verified_proxy_subject(handler):
     peer=getattr(handler,"client_address",(None,))[0]
     if peer is None:return None
     try:
-        trusted={row[4][0] for row in socket.getaddrinfo("coolify-mcp-oauth",None,type=socket.SOCK_STREAM)}
+        trusted={row[4][0] for row in socket.getaddrinfo(os.environ.get("REGISTRY_TRUSTED_PROXY_HOST","coolify-mcp-oauth"),None,type=socket.SOCK_STREAM)}
     except socket.gaierror:return None
     return subject if peer in trusted else None
 

@@ -242,4 +242,24 @@ class RegistryTests(unittest.TestCase):
             server.discover("Bearer fixture","coolify","fixture-subject")
         optional.assert_called_once()
 
+
+    def test_private_identity_gateway_is_used_when_configured(self):
+        import socket
+        req=server.Handler.__new__(server.Handler)
+        req.headers={"X-User-Sub":"fixture-subject"}
+        req.client_address=("192.0.2.2",12345)
+        with patch.dict(server.os.environ,{"REGISTRY_TRUSTED_PROXY_HOST":"registry-identity-gateway"}), \
+             patch.object(server.socket,"getaddrinfo",return_value=[
+                 (socket.AF_INET,socket.SOCK_STREAM,6,"",("192.0.2.2",0))]) as lookup:
+            self.assertEqual(server.verified_proxy_subject(req),"fixture-subject")
+            lookup.assert_called_once_with("registry-identity-gateway",None,type=socket.SOCK_STREAM)
+
+    def test_private_identity_dns_failure_is_closed(self):
+        req=server.Handler.__new__(server.Handler)
+        req.headers={"X-User-Sub":"fixture-subject"}
+        req.client_address=("192.0.2.2",12345)
+        with patch.dict(server.os.environ,{"REGISTRY_TRUSTED_PROXY_HOST":"registry-identity-gateway"}), \
+             patch.object(server.socket,"getaddrinfo",side_effect=server.socket.gaierror("unavailable")):
+            self.assertIsNone(server.verified_proxy_subject(req))
+
 if __name__=="__main__":unittest.main()
