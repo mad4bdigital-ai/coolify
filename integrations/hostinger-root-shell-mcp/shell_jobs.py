@@ -2997,13 +2997,18 @@ def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, bat
         fcntl.flock(fd, fcntl.LOCK_EX)
         _admission_elapsed("lock_wait", started)
         locked = _admission_clock()
-        return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
+        result = _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
     finally:
         if "locked" in locals():
             _admission_elapsed("locked_total", locked)
         os.close(fd)
         _admission_profile.reset(token)
         _publish_admission_profile(profile)
+    # Rejection diagnostics are advisory, not part of the volume-wide
+    # admission transaction. Preserve the observed capacity snapshot.
+    if result.get("state") == "rejected" and isinstance(result.get("capacity"), dict):
+        _complete_capacity_advisories(result["capacity"])
+    return result
 
 
 def _effect_admission_context(job_id, batch_id, *, registered_readback=False, native=False):
@@ -3070,15 +3075,15 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     capacity = resource_status(**capacity_options)
     _admission_elapsed("capacity_total", started)
     if not capacity["capacity_available"]:
-        return {"state": "rejected", "error": "insufficient_job_storage", "capacity": _complete_capacity_advisories(capacity)}
+        return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     if capacity.get("compute", {}).get("memory_capacity_available") is False:
-        return {"state": "rejected", "error": "insufficient_job_memory", "capacity": _complete_capacity_advisories(capacity)}
+        return {"state": "rejected", "error": "insufficient_job_memory", "capacity": capacity}
     resource_block = _worker_resource_block(capacity)
     if resource_block:
-        return {"state": "rejected", "error": resource_block, "capacity": _complete_capacity_advisories(capacity)}
+        return {"state": "rejected", "error": resource_block, "capacity": capacity}
     pressure_block = _pressure_admission_block(capacity)
     if pressure_block:
-        return {"state": "rejected", "error": pressure_block, "capacity": _complete_capacity_advisories(capacity),
+        return {"state": "rejected", "error": pressure_block, "capacity": capacity,
                 "execution_dispatched": False, "automatic_retry": False}
     proof_id = None
     # Only existing asynchronous root SSH admission can opt in. Direct
