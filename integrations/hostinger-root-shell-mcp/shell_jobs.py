@@ -555,11 +555,16 @@ class EvidenceRuntimeMetrics:
     RECORDS = ("status.json", "result.json")
     BOUNDS_US = (10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 50000)
     SAMPLE_EVERY = 16
+    MAINTENANCE_ROUTES = ("receipt_recovery_tick", "local_settlement_tick",
+                          "local_compaction_tick", "remote_retention_tick",
+                          "persist_evidence_runtime_checkpoint")
+    MAINTENANCE_STATES = ("COMPLETED", "RESOURCE_DEFERRED", "LOCK_BUSY", "STOPPING", "ERROR")
 
     def __init__(self):
         self.lock = threading.Lock()
         self.scopes = {}
         self.series = {}
+        self.maintenance = {}
 
     def sample_scope(self, route):
         if route not in self.ROUTES:
@@ -579,9 +584,31 @@ class EvidenceRuntimeMetrics:
             counts = self.series.setdefault((route, record, mode), [0] * (len(self.BOUNDS_US) + 1))
             counts[bucket] += 1
 
+    def record_maintenance(self, route, state, wall_ns, thread_cpu_ns, discovery, attempted):
+        if route not in self.MAINTENANCE_ROUTES or state not in self.MAINTENANCE_STATES:
+            return
+        with self.lock:
+            row = self.maintenance.setdefault(route, {
+                "cycles": 0, "states": {}, "wall_ns": 0, "coordinator_thread_cpu_ns": 0,
+                "directories_enumerated": 0, "directories_visited": 0,
+                "partial_discovery_cycles": 0, "reported_units": 0})
+            row["cycles"] += 1
+            row["states"][state] = row["states"].get(state, 0) + 1
+            row["wall_ns"] += max(0, wall_ns)
+            row["coordinator_thread_cpu_ns"] += max(0, thread_cpu_ns)
+            row["reported_units"] += attempted
+            if discovery is not None:
+                row["directories_enumerated"] += discovery.enumerated
+                row["directories_visited"] += discovery.visited
+                row["partial_discovery_cycles"] += int(discovery.partial)
+
     def snapshot(self):
         with self.lock:
             return {"contract": "registry.evidence-runtime-metrics.v1",
+                    "maintenance_cycles": copy.deepcopy(self.maintenance),
+                    "maintenance_scope": "current_process_background_cycles",
+                    "maintenance_thread_cpu_excludes_child_threads_and_remote": True,
+                    "maintenance_reported_units_not_completion_proof": True,
                     "scope": "sampled_current_process_advisory_reads",
                     "sample_every_scopes": self.SAMPLE_EVERY,
                     "scopes_observed": dict(self.scopes),
@@ -611,7 +638,7 @@ def persist_evidence_runtime_checkpoint():
     global _evidence_checkpoint_baseline, _evidence_checkpoint_root, _evidence_checkpoint_summary
     with _evidence_checkpoint_lock:
         metrics = _evidence_runtime_metrics.snapshot()
-        if not metrics["series"]:
+        if not metrics["series"] and not metrics["maintenance_cycles"]:
             return None
         path = ROOT / "_evidence-runtime-checkpoint.json"
         if _evidence_checkpoint_root != ROOT:
@@ -642,6 +669,7 @@ def persist_evidence_runtime_checkpoint():
             ("checkpoint_sha256", "observed_at", "comparison_state", "comparisons",
              "paired_performance_comparison", "live_policy_changed", "execution_authorized",
              "cache_learning_review")}
+        _evidence_checkpoint_summary["maintenance_cycles"] = copy.deepcopy(metrics["maintenance_cycles"])
         return copy.deepcopy(_evidence_checkpoint_summary)
 
 
@@ -796,12 +824,17 @@ class MaintenanceDiscoveryCursor:
     def __init__(self):
         self.root_identity = None
         self.after = ""
+        self.reset_observation()
+
+    def reset_observation(self):
         self.partial = False
+        self.enumerated = 0
+        self.visited = 0
 
     def directories(self, max_units, stop_event=None):
         import heapq
 
-        self.partial = False
+        self.reset_observation()
         if stop_event is not None and stop_event.is_set():
             self.partial = True
             return
@@ -818,6 +851,7 @@ class MaintenanceDiscoveryCursor:
             with os.scandir(ROOT) as entries:
                 def names():
                     for entry in entries:
+                        self.enumerated += 1
                         if stop_event is not None and stop_event.is_set():
                             self.partial = True
                             return
@@ -837,6 +871,7 @@ class MaintenanceDiscoveryCursor:
                 self.partial = True
                 break
             self.after = name
+            self.visited += 1
             yield ROOT / name
 
 
@@ -1151,6 +1186,39 @@ def _optional_maintenance_slots():
 
 
 def _run_optional_maintenance(callback, *args, _cycle=None, _shutdown=None, **kwargs):
+    """Observe a bounded set of maintenance routes without influencing admission."""
+    route = getattr(callback, "__name__", None)
+    if route not in EvidenceRuntimeMetrics.MAINTENANCE_ROUTES:
+        return _execute_optional_maintenance(callback, *args, _cycle=_cycle,
+                                             _shutdown=_shutdown, **kwargs)
+    cycle = {} if _cycle is None else _cycle
+    discovery = kwargs.get("_discovery")
+    # Do not read stale counts when a cycle is rejected before discovery.
+    if discovery is not None:
+        discovery.reset_observation()
+    started, cpu_started = time.monotonic_ns(), time.thread_time_ns()
+    result = None
+    try:
+        result = _execute_optional_maintenance(callback, *args, _cycle=cycle,
+                                               _shutdown=_shutdown, **kwargs)
+        if isinstance(result, dict) and result.get("resource_deferred") is True:
+            cycle["state"] = "RESOURCE_DEFERRED"
+        return result
+    except BaseException:
+        cycle["state"] = "ERROR"
+        raise
+    finally:
+        if _shutdown is not None and _shutdown.is_set() and cycle.get("state") != "ERROR":
+            cycle["state"] = "STOPPING"
+        attempted = (len(result) if isinstance(result, list) else
+                     result.get("attempted_streams", result.get("persisted", 0))
+                     if isinstance(result, dict) else 0)
+        _evidence_runtime_metrics.record_maintenance(
+            route, cycle.get("state", "ERROR"), time.monotonic_ns() - started,
+            time.thread_time_ns() - cpu_started, discovery, attempted)
+
+
+def _execute_optional_maintenance(callback, *args, _cycle=None, _shutdown=None, **kwargs):
     """One service-owned background cycle at a time; never wait for the lock."""
     if _shutdown is not None and _shutdown.is_set():
         if _cycle is not None:

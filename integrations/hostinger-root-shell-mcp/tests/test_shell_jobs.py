@@ -333,6 +333,41 @@ class DurableJobTests(unittest.TestCase):
         self.assertEqual(shell_jobs.settlement_schedule(300, 600, report, compute),
                          (300, "DISCOVERY_PARTIAL"))
 
+    def test_maintenance_runtime_metrics_are_bounded_advisory_counts(self):
+        metrics = shell_jobs.EvidenceRuntimeMetrics()
+        cursor = shell_jobs.MaintenanceDiscoveryCursor()
+        cursor.enumerated, cursor.visited, cursor.partial = 50, 4, True
+        metrics.record_maintenance("receipt_recovery_tick", "COMPLETED", 100, 20, cursor, 2)
+        metrics.record_maintenance("receipt_recovery_tick", "RESOURCE_DEFERRED", 50, 10, None, 0)
+        metrics.record_maintenance("arbitrary", "COMPLETED", 1, 1, cursor, 99)
+        report = metrics.snapshot()
+        row = report["maintenance_cycles"]["receipt_recovery_tick"]
+        self.assertEqual(row["cycles"], 2)
+        self.assertEqual(row["states"], {"COMPLETED": 1, "RESOURCE_DEFERRED": 1})
+        self.assertEqual(row["directories_enumerated"], 50)
+        self.assertEqual(row["directories_visited"], 4)
+        self.assertEqual(row["partial_discovery_cycles"], 1)
+        self.assertEqual(row["wall_ns"], 150)
+        self.assertEqual(row["coordinator_thread_cpu_ns"], 30)
+        self.assertEqual(row["reported_units"], 2)
+        self.assertEqual(len(report["maintenance_cycles"]), 1)
+        self.assertFalse(report["execution_authorized"])
+        row["states"]["COMPLETED"] = 99
+        self.assertEqual(metrics.snapshot()["maintenance_cycles"]["receipt_recovery_tick"]["states"]["COMPLETED"], 1)
+
+    def test_maintenance_runtime_metrics_observe_rejected_cycles(self):
+        metrics = shell_jobs.EvidenceRuntimeMetrics()
+        cursor = shell_jobs.MaintenanceDiscoveryCursor()
+        cursor.visited = 10
+        with patch.object(shell_jobs, "_evidence_runtime_metrics", metrics), \
+             patch.object(shell_jobs, "_optional_maintenance_slots", return_value=0):
+            self.assertIsNone(shell_jobs._run_optional_maintenance(
+                shell_jobs.receipt_recovery_tick, 4, _discovery=cursor))
+        row = metrics.snapshot()["maintenance_cycles"]["receipt_recovery_tick"]
+        self.assertEqual(row["states"], {"RESOURCE_DEFERRED": 1})
+        self.assertEqual(row["directories_visited"], 0)
+        self.assertEqual(row["reported_units"], 0)
+
     def test_maintenance_pressure_backoff_is_bounded_and_resets(self):
         for base, previous, state, expected in (
             (300, 300, "RESOURCE_DEFERRED", 600),
