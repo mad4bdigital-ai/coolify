@@ -69,6 +69,14 @@ def prepare(source, target):
     # Preserve all unrelated target helpers and install only the native methods.
     insert = "    /**\n     * Gives each Compose service its env files"
     target_job = replace_once(target_job, insert, ingress + volume + insert)
+    metadata_anchor = "    protected function generate_coolify_env_variables(bool $forBuildTime = false): Collection\n    {\n        $coolify_envs = collect([]);"
+    metadata_end = "        $local_branch = "
+    if native.count(metadata_anchor) != 1:
+        raise ValueError("deployment_metadata_anchor_mismatch")
+    start = native.index(metadata_anchor)
+    end = native.index(metadata_end, start + len(metadata_anchor))
+    metadata = native[start:end]
+    target_job = replace_once(target_job, metadata_anchor + "\n", metadata)
     changes[JOB] = target_job
     proxy = target / PROXY
     if proxy.is_symlink() or blob(proxy.read_bytes()) != PROXY_BASELINE:

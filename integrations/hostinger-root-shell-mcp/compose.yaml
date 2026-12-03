@@ -102,6 +102,7 @@ services:
       PROD_MODE: "true"
       LISTEN_ADDR: ":8080"
       METRICS_ADDR: "127.0.0.1:9090"
+      REGISTRY_GATEWAY_EVIDENCE: "1"
       # Non-expiring DCR client_id for long-lived ChatGPT MCP connections.
       # Does not change access/refresh token lifetimes or the OIDC identity gate.
       CLIENT_REGISTRATION_TTL: "0"
@@ -112,6 +113,8 @@ services:
       UPSTREAM_MCP_URL: "http://shell-mcp:8000/mcp"
       TOKEN_SIGNING_SECRET: "${SHELL_TOKEN_SIGNING_SECRET:?Strong signing secret required}"
       REDIS_URL: "redis://oauth-redis:6379/0"
+    volumes:
+      - gateway-evidence:/var/lib/registry-gateway-evidence
     expose:
       - "8080"
     healthcheck:
@@ -149,6 +152,7 @@ services:
     cap_drop: [ALL]
 
 volumes:
+  gateway-evidence:
   migration-chunks:
   # Explicitly reuse the protected state volume; never replace live OAuth data
   # with a freshly generated project-prefixed volume.

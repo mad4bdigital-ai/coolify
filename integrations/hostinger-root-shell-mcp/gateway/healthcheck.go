@@ -33,7 +33,23 @@ func ready(c *http.Client, endpoints []string) bool {
 }
 
 func main() {
-	if !ready(client(), []string{"http://127.0.0.1:8080/healthz", "http://127.0.0.1:9090/readyz"}) {
+	if len(os.Args) == 2 && os.Args[1] == "--report" {
+		if err := printEvidence(evidenceDir); err != nil {
+			fmt.Fprintln(os.Stderr, "Gateway evidence unavailable")
+			os.Exit(1)
+		}
+		return
+	}
+	ok := ready(client(), []string{"http://127.0.0.1:8080/healthz", "http://127.0.0.1:9090/readyz"})
+	// Preserve the existing readiness verdict; the extra probe is bounded.
+	if os.Getenv("REGISTRY_GATEWAY_EVIDENCE") == "1" {
+		c := client()
+		c.Timeout = 400 * time.Millisecond
+		if err := saveObservation(evidenceDir, collectEvidence(c, ok)); err != nil {
+			fmt.Fprintln(os.Stderr, "Gateway evidence unavailable")
+		}
+	}
+	if !ok {
 		fmt.Fprintln(os.Stderr, "OAuth gateway or replay store is not ready")
 		os.Exit(1)
 	}

@@ -98,6 +98,26 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private", reopened.path.read_text())
             self.assertEqual(reopened.report()["retained_count"], 2)
 
+    async def test_runtime_metadata_and_legacy_rows_are_compatible(self):
+        import hashlib
+        from shell_jobs import _write
+        with tempfile.TemporaryDirectory() as directory:
+            journal = PersistentTransportEvidence(directory, _write)
+            with patch.dict("os.environ", {"SOURCE_COMMIT": "b" * 40,
+                    "COOLIFY_DEPLOYMENT_UUID": "fixture-deployment",
+                    "COOLIFY_CONTAINER_NAME": "fixture-container",
+                    "COOLIFY_RESOURCE_UUID": "fixture-resource"}, clear=True):
+                self.assertTrue(journal.append({"event": "service_started"}))
+            row = journal.report()["records"][0]
+            self.assertEqual(row["source_commit_hint"], "b" * 40)
+            self.assertEqual(row["deployment_id_sha256"], hashlib.sha256(b"fixture-deployment").hexdigest())
+            self.assertEqual(row["container_name_sha256"], hashlib.sha256(b"fixture-container").hexdigest())
+            row.pop("container_name_sha256")
+            row.pop("resource_uuid_sha256")
+            _write(journal.path, {"records": [row], "evicted": 0})
+            self.assertEqual(journal.report()["retained_count"], 1)
+            self.assertTrue(journal.append({"event": "service_shutdown_observed"}))
+
     async def test_bounded_retention_and_corrupt_store_fail_closed(self):
         from shell_jobs import _write
         with tempfile.TemporaryDirectory() as directory:

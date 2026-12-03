@@ -334,3 +334,22 @@ An operator may configure `COOLIFY_API_TOKEN` on the existing Registry applicati
 ## CLI discovery for absent Coolify provider binding
 
 When the read-only MCP provider is unconfigured because the endpoint or dedicated API credential is missing, and no persisted provider admission block is active, the existing discovery response may advertise the separate explicit `get_root_coolify_application_inventory` tool. The hint covers application inventory only, not general MCP operations. It does not dispatch a job, infer root authorization, read a signing secret, select an SSH key, supply a CLI token, or establish CLI readiness. The caller must independently invoke the existing authorized root tool with a durable request identity; its configured CLI context and receipt checks remain unchanged. Invalid credentials, denied access, backpressure, malformed binding, ambiguous failures and persisted blocks never trigger this hint. OAuth ingress authentication is unchanged; the gateway signing secret is not a Coolify credential. No new service, credential, or deployment is introduced.
+
+
+### Runtime identity and sampled gateway evidence
+
+Backend records use the actual Coolify SOURCE_COMMIT when an explicit Registry
+hint is absent. Deployment UUID is used only when available; container and
+resource name digests are separate correlation hints, not deployment IDs.
+Native and exact 4.7.10 candidates expose a runtime-only deployment UUID;
+installation of that control-plane change is required for the generated hint.
+Legacy backend records remain readable. The gateway readiness binary samples
+its existing loopback metrics allowlist (RPC batch failures, IdP throttling
+and process start time) and retains transitions in a separate bounded
+128-record volume. No auth state or job data is mounted into the gateway.
+Existing proxy binary, networks, OIDC and Redis configuration remain unchanged.
+Read with registry-gateway-health --report inside the gateway. Sampled
+observations are not individual request traces and can miss failures between
+probes or before metrics become available. No proof of execution or automated
+replay. The separate nonroot gateway volume requires live initialization and
+ownership verification. Full cross-layer request correlation remains separate.

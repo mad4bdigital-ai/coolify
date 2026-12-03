@@ -68,12 +68,18 @@ def observe_batch_reference(batch_id):
 
 
 def _metadata():
-    source = os.environ.get("REGISTRY_SOURCE_COMMIT", "")
-    deployment = os.environ.get("REGISTRY_DEPLOYMENT_ID", "")
+    source = os.environ.get("REGISTRY_SOURCE_COMMIT", "") or os.environ.get("SOURCE_COMMIT", "")
+    deployment = (os.environ.get("REGISTRY_DEPLOYMENT_ID", "") or
+                  os.environ.get("COOLIFY_DEPLOYMENT_UUID", "") or
+                  os.environ.get("COOLIFY_DEPLOYMENT_ID", ""))
+    container = os.environ.get("COOLIFY_CONTAINER_NAME", "")
+    resource = os.environ.get("COOLIFY_RESOURCE_UUID", "")
     return {"instance_id": _INSTANCE,
             "source_commit_hint": source if re.fullmatch(r"[0-9a-f]{40,64}", source) else None,
             "deployment_id_sha256": hashlib.sha256(deployment.encode()).hexdigest() if 0 < len(deployment) <= 128 else None,
-            "transport_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+            "transport_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "container_name_sha256": hashlib.sha256(container.encode()).hexdigest() if 0 < len(container) <= 128 else None,
+            "resource_uuid_sha256": hashlib.sha256(resource.encode()).hexdigest() if 0 < len(resource) <= 128 else None}
 
 
 def _valid(row):
@@ -84,11 +90,14 @@ def _valid(row):
     extra = {"trace_id", "upstream_request_sha256", "category", "http_status", "headers_ms",
              "elapsed_ms", "response_complete", "disconnect_before_completion_observed",
              "exception_type", "observed_batch_ids", "batch_references_truncated"}
-    if set(row) != (common | extra if row["event"] == "transport_failure" else common):
+    required = common | extra if row["event"] == "transport_failure" else common
+    optional = {"container_name_sha256", "resource_uuid_sha256"}
+    if not required <= set(row) or set(row) - required - optional:
         return False
     if not isinstance(row["instance_id"], str) or not _ID.fullmatch(row["instance_id"]):
         return False
-    for field in ("deployment_id_sha256", "transport_source_sha256", "upstream_request_sha256"):
+    for field in ("deployment_id_sha256", "transport_source_sha256", "upstream_request_sha256",
+                  "container_name_sha256", "resource_uuid_sha256"):
         value = row.get(field)
         if value is not None and (not isinstance(value, str) or not _SHA.fullmatch(value)):
             return False

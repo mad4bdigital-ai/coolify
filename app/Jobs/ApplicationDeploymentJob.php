@@ -4159,6 +4159,15 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
     protected function generate_coolify_env_variables(bool $forBuildTime = false): Collection
     {
         $coolify_envs = collect([]);
+        // Runtime correlation only: never add a deployment identifier to build args.
+        if (! $forBuildTime) {
+            $configured = $this->pull_request_id !== 0
+                ? $this->application->environment_variables_preview
+                : $this->application->environment_variables;
+            if ($configured->where('key', 'COOLIFY_DEPLOYMENT_UUID')->isEmpty()) {
+                $coolify_envs->put('COOLIFY_DEPLOYMENT_UUID', $this->deployment_uuid);
+            }
+        }
         $local_branch = $this->branch;
         if ($this->pull_request_id !== 0) {
             // Only add SOURCE_COMMIT for runtime OR when explicitly enabled for build-time
