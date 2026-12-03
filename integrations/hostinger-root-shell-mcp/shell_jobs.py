@@ -570,6 +570,49 @@ class EvidenceRuntimeMetrics:
 
 _evidence_runtime_metrics = EvidenceRuntimeMetrics()
 
+_evidence_runtime_epoch = uuid.uuid4().hex
+_evidence_checkpoint_lock = threading.Lock()
+_evidence_checkpoint_baseline = None
+_evidence_checkpoint_root = None
+_evidence_checkpoint_summary = None
+
+
+def persist_evidence_runtime_checkpoint():
+    """Checkpoint sampled metrics from the existing service owner only."""
+    from evidence_runtime_checkpoint import checkpoint, load_checkpoint, persist_checkpoint
+    import evidence_runtime_checkpoint
+    global _evidence_checkpoint_baseline, _evidence_checkpoint_root, _evidence_checkpoint_summary
+    with _evidence_checkpoint_lock:
+        metrics = _evidence_runtime_metrics.snapshot()
+        if not metrics["series"]:
+            return None
+        path = ROOT / "_evidence-runtime-checkpoint.json"
+        if _evidence_checkpoint_root != ROOT:
+            _evidence_checkpoint_baseline = load_checkpoint(path)
+            _evidence_checkpoint_root = ROOT
+        compute = local_compute_capacity()
+        cpu = compute.get("effective_cpu_count")
+        memory = compute.get("available_memory_bytes")
+        load = compute.get("host_load_1m")
+        context = {
+            "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "checkpoint_source_sha256": hashlib.sha256(Path(evidence_runtime_checkpoint.__file__).read_bytes()).hexdigest(),
+            "runtime": sys.version,
+            "cpu_count": cpu,
+            "memory_band": ("unknown" if memory is None else "low" if memory < 512 * 1024**2
+                            else "medium" if memory < 4 * 1024**3 else "high"),
+            "load_band": ("unknown" if load is None or not cpu else "light" if load / cpu < .5
+                          else "moderate" if load / cpu < 1 else "high")}
+        report = checkpoint(metrics, context, _evidence_runtime_epoch, EvidenceRuntimeMetrics,
+                            previous=_evidence_checkpoint_baseline)
+        persist_checkpoint(path, report)
+        _evidence_checkpoint_summary = {key: report[key] for key in
+            ("checkpoint_sha256", "observed_at", "comparison_state", "comparisons",
+             "paired_performance_comparison", "live_policy_changed", "execution_authorized")}
+        return copy.deepcopy(_evidence_checkpoint_summary)
+
+
+
 
 class EvidenceReadScope:
     """Reuse unchanged JSON records within one advisory job projection only."""
@@ -1126,6 +1169,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "remote_execution_verified": False, "release_performed": False,
             "scope": "local_capacity_scan_not_transactional"}
         result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
+        result["evidence_runtime_checkpoint"] = copy.deepcopy(_evidence_checkpoint_summary)
         result["settlement_observability"] = {
             "contract": "registry.settlement-observability.v1",
             "scope": "retained_validated_local_settlement_certificates",
@@ -2358,6 +2402,10 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                                                     report["logical_duplicate_bytes_reclaimed"])
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logging.getLogger(__name__).warning("local compaction deferred exception_type=%s", type(exc).__name__)
+            try:
+                await asyncio.to_thread(persist_evidence_runtime_checkpoint)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                logging.getLogger(__name__).warning("evidence runtime checkpoint deferred exception_type=%s", type(exc).__name__)
             next_compaction = time.monotonic() + interval
 
 
