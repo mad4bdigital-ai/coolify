@@ -995,6 +995,49 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(parsed["remote_command_exit_code"], code)
                 self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
 
+    def test_recent_worker_hints_share_existing_recovery_budget(self):
+        from collections import deque
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "_recent_receipt_hints", deque(maxlen=256)):
+            for char in "abcd":
+                job = Path(tmp) / (char*32)
+                job.mkdir()
+                identity = {"legacy_receipt_invocation": "1"*32,
+                            "remote_intent_sha256": "e"*64,
+                            "legacy_receipt_store": "private_home"}
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+                shell_jobs._publish_result(job, {"state": "completed", "exit_code": 0})
+            for char in "bcd":
+                shell_jobs._remember_receipt_hint(char*32)
+            discovery = Mock()
+            discovery.directories.return_value = [Path(tmp) / ("a"*32), Path(tmp) / ("b"*32)]
+            capacity = {"capacity_available": True, "local_active_worker_count": 0,
+                        "compute": {"effective_cpu_count": 4, "host_load_1m": 0,
+                                    "available_memory_bytes": 1024**3}}
+            with patch.object(shell_jobs, "resource_status", return_value=capacity), \
+                 patch.object(shell_jobs, "_receipt_recovery_slots", return_value=3), \
+                 patch.object(shell_jobs, "_recover_receipt_once", side_effect=lambda job_id, *args: {"job_id": job_id}) as recover:
+                result = shell_jobs.receipt_recovery_tick(3, _discovery=discovery)
+            ids = [row["job_id"] for row in result]
+            self.assertEqual(len(ids), 3)
+            self.assertIn("a"*32, ids)
+            self.assertEqual(len(set(ids)), 3)
+            self.assertEqual(recover.call_count, 3)
+            self.assertEqual(len(shell_jobs._take_receipt_hints(256)), 1)
+
+    def test_recent_receipt_hints_are_bounded_and_invalid_ids_are_ignored(self):
+        from collections import deque
+        with patch.object(shell_jobs, "_recent_receipt_hints", deque(maxlen=256)):
+            shell_jobs._remember_receipt_hint("../invalid")
+            for i in range(300):
+                shell_jobs._remember_receipt_hint(f"{i:032x}")
+            selected = shell_jobs._take_receipt_hints(300)
+            self.assertEqual(len(selected), 256)
+            self.assertEqual(selected[0], f"{44:032x}")
+            self.assertEqual(selected[-1], f"{299:032x}")
+            self.assertEqual(shell_jobs._take_receipt_hints(1), [])
+
     def test_receipt_recovery_tick_persists_backoff_and_skips_legacy_without_identity(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             for char, identity in (("a", {"legacy_receipt_invocation": "1"*32,

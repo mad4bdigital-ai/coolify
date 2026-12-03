@@ -442,3 +442,17 @@ The read-only `assess_registry_release_eligibility` tool requires a published ex
 ## Persistent known settlement coverage gaps
 
 A private bounded first-writer marker is retained before deleting prunable job history or clearing a normally returned direct-call lifecycle marker. No commands, credentials or output are retained, only the first affected identity per gap class. Failure to persist a valid marker retains the original record rather than silently dropping coverage. Candidate assessment and release eligibility expose the observed marker states and compare them twice. This is not an admission ledger, does not reconstruct earlier pruned or direct history, and does not detect escaped or external processes. Missing markers never prove completeness. Existing retained-job snapshot tokens are unchanged; coverage is an additional advisory observation, not part of their pagination identity. The native interlock remains hold-only.
+
+
+### Recent worker receipt discovery
+
+The existing owned-worker reaper supplies a bounded volatile ring of up to 256
+job identity hints to the existing receipt recovery cycle. Recent and historical
+candidates share the same operator read budget, resource checks, wave limits,
+identity validation, per-job lock and cooldown. When at least two reads are
+allowed, the discovery order reserves a historical candidate if one exists.
+The ring is advisory only: restart, overflow or missed notifications fall back
+to the existing historical cursor. No new scheduler, persistent queue, extra
+per-job SSH dispatch, or execution retry is introduced. This accelerates
+candidate discovery; it does not guarantee immediate remote receipt availability
+under saturation or establish application effects.

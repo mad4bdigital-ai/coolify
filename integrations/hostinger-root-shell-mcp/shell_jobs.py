@@ -23,6 +23,7 @@ import time
 import threading
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from collections import deque
 
 # Retain only children actually spawned by this process. A single lazy
 # reaper collects their exit status without waiting in the admission path.
@@ -32,6 +33,28 @@ _owned_workers = set()
 _owned_worker_jobs = {}
 _worker_condition = threading.Condition()
 _worker_reaper = None
+# Volatile discovery hints only. The periodic cursor remains authoritative
+# for discovery after restart, overflow, or a missed worker notification.
+_recent_receipt_hints = deque(maxlen=256)
+
+
+def _remember_receipt_hint(job_id):
+    try:
+        _path(job_id)
+    except ValueError:
+        return
+    with _worker_condition:
+        _recent_receipt_hints.append((ROOT, job_id))
+
+
+def _take_receipt_hints(limit):
+    selected = []
+    with _worker_condition:
+        while _recent_receipt_hints and len(selected) < limit:
+            root, job_id = _recent_receipt_hints.popleft()
+            if root == ROOT and job_id not in selected:
+                selected.append(job_id)
+    return selected
 
 
 def _reap_owned_workers():
@@ -56,6 +79,8 @@ def _reap_owned_workers():
                 logging.getLogger(__name__).warning(
                     "registry_worker_settlement_deferred exception_type=%s", type(exc).__name__)
             finally:
+                if job_id is not None:
+                    _remember_receipt_hint(job_id)
                 with _worker_condition:
                     _owned_worker_jobs.pop(worker, None)
                     _owned_workers.discard(worker)
@@ -3019,11 +3044,29 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observat
     now = time.time()
     candidates = (_receipt_recovery_candidates(now) if _discovery is None else
                   _receipt_recovery_candidates(now, directories=_discovery.directories(max_reads, _stop_event)))
+    recent = []
+    if _discovery is not None and not stopping():
+        hints = _take_receipt_hints(max_reads)
+        recent = _receipt_recovery_candidates(now, directories=(_path(job_id) for job_id in hints))
+        # Preserve a share of the existing read budget for historical work.
+        # A hint never establishes eligibility; the same discovery checks and
+        # per-job recovery lock validate both routes.
+        recent_ids = {item[1] for item in recent}
+        historical = [item for item in candidates if item[1] not in recent_ids]
+        if max_reads == 1:
+            candidates = sorted(recent + historical)
+        else:
+            preferred = recent[:max_reads - 1]
+            candidates = preferred + historical[:max_reads - len(preferred)]
+            chosen = {item[1] for item in candidates}
+            candidates += [item for item in recent if item[1] not in chosen]
     if stopping() or not candidates:
         return []
     capacity = resource_status(include_compute=True, _include_advisory=False)
     workers = min(max_reads, _receipt_recovery_slots(capacity), len(candidates))
     if workers == 0:
+        for item in recent:
+            _remember_receipt_hint(item[1])
         if _observation is not None:
             _observation['state'] = 'RESOURCE_DEFERRED'
         return []
@@ -3054,7 +3097,14 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observat
         with ThreadPoolExecutor(max_workers=len(wave)) as pool:
             reports.extend(pool.map(recover, wave))
         offset += len(wave)
-    stopping()
+    # Do not lose unvisited recent candidates on pressure or budget limits.
+    # Entries already attempted are handled by the retained cooldown and
+    # the historical cursor, not a second immediate read.
+    attempted = {item[1] for item in pending[:offset]}
+    if not stopping():
+        for item in recent:
+            if item[1] not in attempted:
+                _remember_receipt_hint(item[1])
     return [report for report in reports if report is not None]
 
 
