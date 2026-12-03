@@ -146,3 +146,20 @@ This is configuration-scope and image-identity evidence only, not a tested
 rollback, completed applicationParser integration, proof of zero downtime,
 or release authorization. An approved disposable database integration test
 and an authorized operational cutover remain outstanding.
+
+## Accelerated release: startup dependency observation — 2026-12-03 UTC
+
+The running target's s6 startup hooks invoke start:migration and start:seeder.
+Inspection of the installed command implementations confirmed that, when
+enabled, these call migrate with force/isolated and ProductionSeeder with
+force respectively. A read-only Laravel configuration projection returned
+migration_enabled=true and seeder_enabled=true. No credentials were emitted.
+
+Consequently a service replacement is not merely a parser-file update, and
+an image rollback alone cannot guarantee restoration of database state.
+The previously rejected isolated database migration was not retried, and
+neither startup flag was changed. A target-compatible approved database
+qualification and database recovery assessment remain necessary before
+cutover. Extended performance testing, optional diagnostics, and historical
+evidence reconciliation may be tracked separately; unresolved historical
+evidence is not marked settled. No live service was replaced.
