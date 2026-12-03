@@ -1,0 +1,18 @@
+# Registry unified closure plan — PR #8
+
+## Baseline
+Observed on 2026-12-03, before this change: 2,001 jobs, 2 active jobs, 34 unknown executions, 27 evidence gaps. The consistent optimistic unresolved projection contains 35 records: 31 independent effect readbacks required, 3 existing remote receipt readbacks, 1 evidence gap review. All 35 have no bound historical effect expectation. Two newly unsettled worker-failure records were queried once for their existing receipts; both returned UNCONFIRMED. No command replay. No proof of remote tree termination or application effect. These are snapshots, not transactional guarantees.
+
+| Track | Current evidence and remaining closure | Acceptance |
+| --- | --- | --- |
+| P0 Execution evidence | classify historical records; exact receipt recovery; independent effect readbacks with documented expectations; local settlement and worker failure | report original execution, current effect and remaining unknowns separately; no invented success or repeat execution |
+| P0 Native SSH reliability | verify cancellation, descendant state, timeout and lost transport; preserve request identity | isolated failure fixtures and bounded live readbacks; no arbitrary replay |
+| P1 Request coordination | progress backoff, single-flight, provider gate implemented; review manual/scheduled receipt overlap and MCP discovery | no duplicate concurrent reads for exact identity; preserve access denials and Retry-After; no assertion about external ChatGPT security cause |
+| P1 Deployment continuity | current Redis AOF enabled; external volume identity configured; parser changes not live | tested host-version-compatible release; protect actual OAuth volume; verified effective networks; independent backend deployment; authentication continuity |
+| P1 Adaptive bulk orchestration | existing DAG, claims, checkpoints, adaptive capacity and scoped dependency observations | fixture and live validation of failure recovery, dependency changes, selective retries and cross-plan admission |
+| P2 Infrastructure discovery | Docker optimistic paired projections and native provider inventory | exact managed identities, changes detected, no absence proof inferred from incomplete observations |
+| P2 Storage lifecycle | cleanup deferred while execution and dependency evidence incomplete | per-resource ownership and dependencies verified; preserve protected OAuth storage, live jobs and dirty worktrees; explicit effect readback |
+| P3 Release | verify current HEAD CI, review concurrent changes, isolated integration and live preconditions | record remaining historical unknowns honestly, no unsafe deployment; publish and verify intended release only after admission conditions met |
+
+## Checkpoint protocol
+Record immutable HEAD, CI result, scope, observed time, counts, changed files, exact verification results, unresolved blockers and next eligible action. Do not treat a clean CI result as a live deployment or use an unavailable receipt as authority to repeat a command. Respect provider and platform access restrictions. Maintain one existing Registry execution architecture; do not create parallel execution services. Review deployment status separately before any cutover.

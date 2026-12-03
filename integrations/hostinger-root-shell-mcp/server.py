@@ -630,9 +630,11 @@ async def read_shell_remote_output(job_id: str, stream: str = "stdout", offset: 
 @server.tool()
 async def get_shell_remote_receipt(job_id: str) -> dict:
     """Read a recorded remote normal command exit; never replay the command."""
-    from shell_jobs import recover_remote_receipt
+    from shell_jobs import recover_remote_receipt_coordinated
     try:
-        return await asyncio.to_thread(recover_remote_receipt, job_id)
+        delay = _resource_setting("SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS", 60, 1, 86400)
+        maximum = _resource_setting("SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS", 3600, delay, 31536000)
+        return await asyncio.to_thread(recover_remote_receipt_coordinated, job_id, delay, maximum)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"error": "remote_receipt_unavailable", "job_id": job_id, "automatic_retry": False}
 

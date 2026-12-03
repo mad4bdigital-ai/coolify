@@ -756,3 +756,7 @@ The standalone `client_tools/checkpoint_writer.py` accepts exact JSON object byt
 ### Deployment continuity baseline
 
 See [deployment continuity evidence and phased design](DEPLOYMENT-CONTINUITY.md). The Compose stop-first sequence and Redis recreation are distinct from execution receipt recovery. The isolated Redis smoke proves synthetic key/TTL behavior; no production auth state, routing or deployment settings are changed.
+
+### Unified closure program
+
+See [the eight-track closure plan](CLOSURE-PLAN.md). Manual receipt recovery now participates in the same per-job recovery lock and durable cooldown as scheduled recovery. A deferred observation is not an execution failure and does not justify replay. Existing validated remote receipts are reused without another SSH request.

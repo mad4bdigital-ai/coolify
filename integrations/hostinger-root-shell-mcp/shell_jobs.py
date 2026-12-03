@@ -993,7 +993,7 @@ def _receipt_recovery_candidates(now):
     return sorted(candidates)
 
 
-def _recover_receipt_once(job_id, now, base_delay, max_delay):
+def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt=False):
     """A per-job process lock prevents duplicate concurrent recovery reads."""
     directory = _path(job_id)
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
@@ -1050,11 +1050,35 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay):
             state = "DEFERRED"
         record["state"] = state
         _write(marker, record)
-        return {"job_id": job_id, "state": state}
+        return result if include_receipt else {"job_id": job_id, "state": state}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
     finally:
         os.close(fd)
+
+
+def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
+    """Manual and scheduled recovery share one durable gate; no replay."""
+    directory = _path(job_id)
+    base = {"contract": "registry.remote-command-receipt.v1", "job_id": job_id,
+            "state": "UNCONFIRMED", "automatic_retry": False,
+            "remote_process_tree_verified": False, "application_effect_verified": False}
+    if type(base_delay) is not int or type(max_delay) is not int or not 1 <= base_delay <= max_delay:
+        raise ValueError("invalid_receipt_recovery_settings")
+    receipt = directory / "remote-receipt.json"
+    if receipt.exists() or receipt.is_symlink():
+        if receipt.is_symlink():
+            return {**base, "reason": "remote_receipt_integrity"}
+        data = status(job_id, include_logs=False)
+        if data.get("execution_evidence", {}).get("remote_receipt_state") != "AVAILABLE":
+            return {**base, "reason": "remote_receipt_integrity"}
+        return json.loads(receipt.read_text())
+    result = _recover_receipt_once(job_id, time.time(), base_delay, max_delay, include_receipt=True)
+    if result is not None:
+        return {**base, **result}
+    # A competing read, cooldown, invalid marker or identity conflict is not
+    # evidence of remote failure. Do not issue another SSH request here.
+    return {**base, "reason": "receipt_recovery_deferred"}
 
 
 def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):

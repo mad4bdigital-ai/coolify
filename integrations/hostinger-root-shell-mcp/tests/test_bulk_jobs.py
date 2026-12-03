@@ -21,6 +21,37 @@ class BulkJobTests(unittest.TestCase):
             {"argv": ["ssh", "fixture", "read-two"], "timeout_seconds": 10, "key_name": "fixture"},
         ]
 
+    def test_manual_receipt_recovery_shares_durable_cooldown(self):
+        job_id = "e" * 32
+        directory = shell_jobs.ROOT / job_id
+        directory.mkdir()
+        unavailable = {"state": "UNCONFIRMED", "reason": "remote_receipt_unavailable"}
+        with patch.object(shell_jobs, "recover_remote_receipt", return_value=unavailable) as read, \
+                patch.object(shell_jobs.time, "time", return_value=1000):
+            first = shell_jobs.recover_remote_receipt_coordinated(job_id)
+            self.assertEqual(first["reason"], "remote_receipt_unavailable")
+            self.assertIsNone(shell_jobs._recover_receipt_once(job_id, 1000, 60, 3600))
+            second = shell_jobs.recover_remote_receipt_coordinated(job_id)
+            self.assertEqual(second["reason"], "receipt_recovery_deferred")
+            self.assertFalse(second["automatic_retry"])
+            read.assert_called_once_with(job_id)
+
+    def test_manual_receipt_recovery_shares_inflight_lock(self):
+        import fcntl
+        import os
+        job_id = "f" * 32
+        directory = shell_jobs.ROOT / job_id
+        directory.mkdir()
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with patch.object(shell_jobs, "recover_remote_receipt") as read:
+                report = shell_jobs.recover_remote_receipt_coordinated(job_id)
+                self.assertEqual(report["reason"], "receipt_recovery_deferred")
+                read.assert_not_called()
+        finally:
+            os.close(fd)
+
     def test_batch_uses_independent_durable_job_ids_and_replays_without_spawn(self):
         with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
             first = shell_jobs.start_batch(self.batch_id, self.jobs)
