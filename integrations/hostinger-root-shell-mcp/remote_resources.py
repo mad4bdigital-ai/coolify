@@ -270,6 +270,27 @@ import time
 started = time.time_ns()
 first = observe()
 second = observe()
+# Resolve only missing source paths, with one native volume-list read.
+# Metadata is separately observed, not a replacement for container evidence.
+missing = {mount["Name"] for row in first + second for mount in row["Mounts"]
+           if mount["Type"] == "volume" and mount["Source"] == "" and isinstance(mount.get("Name"), str)}
+volume_metadata = {"state": "NOT_NEEDED", "items": []}
+if missing:
+    volume_metadata = {"state": "UNAVAILABLE", "items": []}
+    try:
+        raw = subprocess.check_output([
+            "curl", "--silent", "--show-error", "--fail", "--max-time", "2",
+            "--max-filesize", "1048576", "--unix-socket", "/var/run/docker.sock",
+            "http://localhost/volumes"])
+        response = json.loads(raw)
+        volumes = response["Volumes"]
+        if not isinstance(volumes, list) or response.get("Warnings"):
+            raise ValueError("incomplete_volume_metadata")
+        volume_metadata = {"state": "OBSERVED", "items": [
+            {key: volume[key] for key in ("Name", "Driver", "Mountpoint")}
+            for volume in volumes if volume["Name"] in missing]}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
 finished = time.time_ns()
 # Historical events are advisory only: daemon retention, clock changes and
 # missing history cannot establish that no resource changed.
@@ -297,7 +318,8 @@ try:
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
     pass
 print(json.dumps({"contract": "registry.docker-projection-pair.v1",
-                  "first": first, "second": second, "events": events}, separators=(",", ":")))
+                  "first": first, "second": second, "events": events,
+                  "volume_metadata": volume_metadata}, separators=(",", ":")))
 """)
 
 def parse_docker_inventory(raw):
@@ -471,6 +493,36 @@ def _docker_event_hints(events, first, second):
         return base
 
 
+def _volume_metadata_observation(metadata, missing_names):
+    """Keep native mountpoint hints separate from attachment/path proof."""
+    base = {"state": "UNAVAILABLE", "items": [], "unresolved_names": sorted(missing_names),
+            "attachment_paths_verified": False}
+    if not missing_names:
+        return {**base, "state": "NOT_NEEDED"}
+    if not isinstance(metadata, dict) or metadata.get("state") != "OBSERVED":
+        return base
+    try:
+        rows = metadata["items"]
+        if not isinstance(rows, list):
+            raise ValueError("invalid_volume_metadata")
+        known = {}
+        for row in rows:
+            name, driver, mountpoint = (row[key] for key in ("Name", "Driver", "Mountpoint"))
+            if (not isinstance(name, str) or name not in missing_names or name in known
+                    or not isinstance(driver, str) or not driver.strip()
+                    or not isinstance(mountpoint, str) or "\\x00" in mountpoint
+                    or (mountpoint and not mountpoint.startswith("/"))):
+                raise ValueError("invalid_volume_metadata")
+            known[name] = {"name": name, "driver": driver, "mountpoint": mountpoint,
+                           "mountpoint_observed": bool(mountpoint)}
+        unresolved = sorted(set(missing_names) - {name for name, row in known.items()
+                                                  if row["mountpoint_observed"]})
+        return {**base, "state": "PARTIAL" if unresolved else "OBSERVED",
+                "items": [known[name] for name in sorted(known)], "unresolved_names": unresolved}
+    except (ValueError, TypeError, KeyError):
+        return base
+
+
 def _parse_docker_projection_pair(raw, base, paths, volume_names):
     import json
     try:
@@ -489,6 +541,8 @@ def _parse_docker_projection_pair(raw, base, paths, volume_names):
                                         if mount["type"] == "volume" and mount["source"] == ""})
     base["unresolved_volume_sources"] = unresolved_volume_sources
     base["volume_source_paths_complete"] = not unresolved_volume_sources
+    base["volume_metadata_observation"] = _volume_metadata_observation(
+        pair.get("volume_metadata"), unresolved_volume_sources)
     if paths or volume_names:
         base["dependency_observations"] = docker_dependency_observations(first, containers, paths, volume_names)
         for row in base["dependency_observations"]:
