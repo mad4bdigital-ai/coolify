@@ -281,6 +281,69 @@ def estimate_inventory_memory(observations, expected_payload_bytes):
     return max(estimates, default=None)
 
 
+def _pre_child_settlement_binding(directory, metadata, receipt):
+    """Exact immutable inputs to a local-only settlement observation."""
+    if (not isinstance(metadata, dict) or not isinstance(receipt, dict)
+            or metadata.get("job_id") != directory.name
+            or receipt.get("job_id", directory.name) != directory.name
+            or receipt.get("state") != "failed"
+            or receipt.get("local_worker_exit_verified") is not False
+            or receipt.get("failure_stage") != "worker_runtime"):
+        return None
+    observation = _project_worker_failure(receipt)
+    if (observation["state"] != "OBSERVED" or observation["child_started"]
+            or observation["stage"] not in ("resolve_ssh_argv", "spawn_ssh_child")):
+        return None
+    if observation["stage"] == "spawn_ssh_child" and observation["errno_name"] not in (
+            "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC"):
+        return None
+    try:
+        for name in ("status.json", "result.json", "child.pid", "worker.pid", "local-settlement.json"):
+            if (directory / name).is_symlink():
+                return None
+        if directory.is_symlink() or (directory / "child.pid").exists():
+            return None
+        identity = metadata["worker_identity"]
+        if (not isinstance(identity, dict) or type(identity.get("pid")) is not int
+                or identity["pid"] <= 1 or type(identity.get("start_ticks")) is not int
+                or identity["start_ticks"] < 0 or not identity.get("boot_id")
+                or not identity.get("pid_namespace")
+                or not isinstance(identity["boot_id"], str)
+                or not isinstance(identity["pid_namespace"], str)):
+            return None
+        marker = directory / "worker.pid"
+        if marker.exists() and int(marker.read_text()) != identity["pid"]:
+            return None
+        return {"job_id": directory.name, "status_sha256": _batch_request_digest(metadata),
+                "receipt_sha256": _batch_request_digest(receipt),
+                "failure_stage": observation["stage"], "errno_name": observation["errno_name"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _read_pre_child_settlement(directory, binding):
+    path = directory / "local-settlement.json"
+    try:
+        if path.is_symlink():
+            raise ValueError("invalid_settlement")
+        record = json.loads(path.read_text())
+        body = {key: value for key, value in record.items() if key != "evidence_sha256"}
+        if (binding is None or body.get("contract") != "registry.local-pre-child-settlement.v1"
+                or body.get("binding") != binding
+                or body.get("worker_observation") not in ("RECORDED_WORKER_NOT_OBSERVED",
+                    "IDENTITY_NOT_MATCHED", "MATCHED_ZOMBIE")
+                or body.get("local_streams_drained") is not False
+                or body.get("remote_execution_verified") is not False
+                or body.get("automatic_retry") is not False
+                or record.get("evidence_sha256") != _batch_request_digest(body)):
+            raise ValueError("invalid_settlement")
+        return record
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def _observe_failed_worker_reservation(directory, metadata, receipt):
     """Assess future local write budget only, never settle execution.
 
@@ -291,28 +354,18 @@ def _observe_failed_worker_reservation(directory, metadata, receipt):
     """
     base = {"state": "RETAINED", "remote_execution_verified": False,
             "local_streams_drained": False, "automatic_retry": False}
-    if (not isinstance(metadata, dict) or not isinstance(receipt, dict)
-            or metadata.get("job_id") != directory.name
-            or receipt.get("job_id", directory.name) != directory.name
-            or receipt.get("state") != "failed"
-            or receipt.get("local_worker_exit_verified") is not False
-            or receipt.get("failure_stage") != "worker_runtime"):
+    binding = _pre_child_settlement_binding(directory, metadata, receipt)
+    if binding is None:
         return base
-    observed = _project_worker_failure(receipt)
-    if (observed["state"] != "OBSERVED" or observed["child_started"]
-            or observed["stage"] not in ("resolve_ssh_argv", "spawn_ssh_child")):
-        return base
-    # Popen errors outside these recognized resource/exec failures are
-    # ambiguous; a missing child marker alone cannot prove non-creation.
-    if observed["stage"] == "spawn_ssh_child" and observed["errno_name"] not in (
-            "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC"):
-        return base
+    retained = _read_pre_child_settlement(directory, binding)
+    if retained is False:
+        return {**base, "settlement_evidence_state": "INVALID"}
+    if retained is not None:
+        return {**base, "state": "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
+                "worker_observation": retained["worker_observation"],
+                "failure_stage": binding["failure_stage"], "errno_name": binding["errno_name"],
+                "settlement_evidence_state": "PERSISTED"}
     try:
-        for name in ("status.json", "result.json", "child.pid", "worker.pid"):
-            if (directory / name).is_symlink():
-                return base
-        if (directory / "child.pid").exists():
-            return base
         identity = _observe_local_worker(directory, metadata)
         if identity["state"] not in ("RECORDED_WORKER_NOT_OBSERVED", "IDENTITY_NOT_MATCHED", "MATCHED_ZOMBIE"):
             return base
@@ -324,9 +377,77 @@ def _observe_failed_worker_reservation(directory, metadata, receipt):
             return base
         return {**base, "state": "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
                 "worker_observation": identity["state"],
-                "failure_stage": observed["stage"], "errno_name": observed["errno_name"]}
+                "failure_stage": binding["failure_stage"], "errno_name": binding["errno_name"],
+                "settlement_evidence_state": "LIVE_OBSERVATION"}
     except (OSError, ValueError, KeyError, TypeError):
         return base
+
+
+def _local_settlement_inputs(directory):
+    for name in ("status.json", "result.json"):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("local_settlement_input_unavailable")
+    return tuple(json.loads((directory / name).read_text()) for name in ("status.json", "result.json"))
+
+
+def local_settlement_tick(max_records, apply=False):
+    """Bound publication, reuse existing observations and never rewrite receipts."""
+    if type(max_records) is not int or max_records < 1 or type(apply) is not bool:
+        raise ValueError("invalid_local_settlement_policy")
+    report = {"contract": "registry.local-settlement-cycle.v1", "eligible": 0,
+              "persisted": 0, "already_persisted": 0, "invalid": 0,
+              "remote_execution_verified": False, "automatic_retry": False}
+    if not ROOT.is_dir():
+        return report
+    for directory in sorted(ROOT.iterdir()):
+        try:
+            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+                continue
+            metadata, receipt = _local_settlement_inputs(directory)
+            observed = _observe_failed_worker_reservation(directory, metadata, receipt)
+            state = observed.get("settlement_evidence_state")
+            if state == "PERSISTED":
+                report["already_persisted"] += 1
+            elif state == "INVALID":
+                report["invalid"] += 1
+            elif state == "LIVE_OBSERVATION":
+                report["eligible"] += 1
+                if not apply or report["persisted"] >= max_records:
+                    continue
+                # Recheck the exact source inputs and live observation before
+                # first-writer publication. Never replace another certificate.
+                if _local_settlement_inputs(directory) != (metadata, receipt):
+                    continue
+                confirmed = _observe_failed_worker_reservation(directory, metadata, receipt)
+                if confirmed.get("settlement_evidence_state") != "LIVE_OBSERVATION":
+                    continue
+                binding = _pre_child_settlement_binding(directory, metadata, receipt)
+                if binding is None:
+                    continue
+                body = {"contract": "registry.local-pre-child-settlement.v1", "binding": binding,
+                        "worker_observation": confirmed["worker_observation"],
+                        "local_streams_drained": False, "remote_execution_verified": False,
+                        "automatic_retry": False}
+                record = {**body, "evidence_sha256": _batch_request_digest(body)}
+                temp = _prepare_json_record(directory, record)
+                try:
+                    try:
+                        os.link(temp, directory / "local-settlement.json")
+                    except FileExistsError:
+                        continue
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    if _read_pre_child_settlement(directory, binding) == record:
+                        report["persisted"] += 1
+                finally:
+                    temp.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return report
 
 
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
@@ -341,6 +462,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     reserved_memory = 0
     pending = 0
     settled_pre_child = 0
+    persisted_pre_child = 0
     released_pre_child_bytes = 0
     for directory in ROOT.iterdir():
         try:
@@ -388,7 +510,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     and receipt.get("state") in ("completed", "failed", "timed_out", "cancelled")
                     and receipt.get("local_worker_exit_verified") is not False):
                 continue
-            if _observe_failed_worker_reservation(directory, metadata, receipt)["state"] == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+            settlement = _observe_failed_worker_reservation(directory, metadata, receipt)
+            if settlement["state"] == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE":
+                persisted_pre_child += settlement.get("settlement_evidence_state") == "PERSISTED"
                 settled_pre_child += 1
                 released_pre_child_bytes += budget
                 continue
@@ -405,6 +529,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         "required_free_bytes": needed,
         "pending_reservation_count": pending,
         "pre_child_reservation_release_count": settled_pre_child,
+        "persisted_pre_child_reservation_release_count": persisted_pre_child,
         "pre_child_reservation_release_bytes": released_pre_child_bytes,
         "reserved_bytes": reserved,
         "new_job_reservation_bytes": requested,
@@ -1568,6 +1693,9 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
     while True:
         await asyncio.sleep(interval)
         try:
+            settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True)
+            if settlement["persisted"]:
+                logging.getLogger(__name__).info("local settlement records=%s", settlement["persisted"])
             report = await asyncio.to_thread(local_compaction_tick, min_age_seconds, max_streams, True)
             if report["attempted_streams"]:
                 logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
@@ -2822,7 +2950,11 @@ def status(job_id, *, include_logs=True):
     if not receipt_present or (data.get("local_worker_exit_verified") is False and not data["local_drain"]):
         data["local_worker_observation"] = _observe_local_worker(directory, data)
     if data.get("failure_stage") == "worker_runtime":
-        data["local_reservation_observation"] = _observe_failed_worker_reservation(directory, data, data)
+        try:
+            metadata, receipt = _local_settlement_inputs(directory)
+            data["local_reservation_observation"] = _observe_failed_worker_reservation(directory, metadata, receipt)
+        except (OSError, ValueError, TypeError):
+            data["local_reservation_observation"] = {"state": "RETAINED"}
     try:
         observation = json.loads((directory / "cancel-observation.json").read_text())
         code = observation.get("remote_exit_code")

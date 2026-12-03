@@ -1619,6 +1619,39 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", metadata)
                 self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
+    def test_persisted_pre_child_settlement_survives_context_change_and_rejects_tampering(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            shell_jobs._write(job / "status.json", metadata)
+            shell_jobs._publish_result(job, {"state": "failed", "failure_stage": "worker_runtime",
+                "local_worker_exit_verified": False, "worker_failure_observation":
+                shell_jobs._worker_failure_observation(OSError(errno.EMFILE, "fixture"),
+                                                       "spawn_ssh_child", False)})
+            original = (job / "result.json").read_bytes()
+            path = job / "local-settlement.json"
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_NOT_MATCHED"}):
+                self.assertEqual(shell_jobs.local_settlement_tick(1)["eligible"], 1)
+                self.assertFalse(path.exists())
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True)["persisted"], 1)
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "DIFFERENT_PROCESS_CONTEXT"}):
+                self.assertEqual(shell_jobs.resource_status()["persisted_pre_child_reservation_release_count"], 1)
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True)["already_persisted"], 1)
+                self.assertEqual(shell_jobs.status(job.name)["execution_evidence"]["execution_state"], "UNKNOWN")
+                self.assertEqual((job / "result.json").read_bytes(), original)
+                saved = path.read_bytes()
+                path.write_text("{}")
+                self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True)["invalid"], 1)
+                self.assertEqual(path.read_text(), "{}")
+                path.write_bytes(saved)
+                shell_jobs._write(job / "status.json", {**metadata, "storage_reservation_bytes": 1024})
+                self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+            self.assertFalse((job / "local-drain.json").exists())
+
     def test_worker_failure_projection_does_not_invent_legacy_detail(self):
         self.assertEqual(shell_jobs._project_worker_failure({"failure_stage": "worker_runtime"}),
                          {"state": "HISTORICAL_DETAIL_UNAVAILABLE"})

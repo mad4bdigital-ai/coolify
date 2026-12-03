@@ -802,6 +802,19 @@ def get_bulk_resource_capacity() -> dict:
 
 
 @server.tool()
+def maintain_local_worker_settlement(max_records: int = 16, apply: bool = False) -> dict:
+    """Preview or persist exact pre-child local worker retirement evidence.
+
+    No remote commands, receipt replacement, stream completion claim or retry.
+    """
+    from shell_jobs import local_settlement_tick
+    try:
+        return local_settlement_tick(max_records, apply)
+    except (OSError, ValueError, TypeError):
+        return {"error": "local_settlement_unavailable"}
+
+
+@server.tool()
 def list_unresolved_execution_evidence(after: str = "", limit: int = 100,
                                        snapshot: str = "") -> dict:
     """Read a validated unresolved projection; reuse snapshot on later pages.
