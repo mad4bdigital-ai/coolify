@@ -91,10 +91,18 @@ def inspect_readback_request_contract(request, default_timeout_seconds=None):
                 "inventory_cursor_validated": True,
                 "inventory_cursor_defaulted_by_existing_contract": "post_id" not in request,
             }
+        elif context["family"] == "wpcli":
+            from remote_transport import _validate_wpcli_readback
+            _validate_wpcli_readback(request["operation"], request.get("post_id", 0))
+            cursor_observation = {"wpcli_local_parameters_validated": True}
+        elif context["family"] == "simple" and "filename" in context["parameters"]:
+            from remote_transport import validate_readback_filename
+            validate_readback_filename(request.get("filename", ""))
+            cursor_observation = {"readback_filename_validated": True}
     except ValueError as exc:
         allowed = {"invalid_readback_item", "operation_not_allowed",
                    "invalid_readback_timeout", "invalid_expected_payload_bytes",
-                   "invalid_cursor"}
+                   "invalid_cursor", "invalid_filename", "invalid_post_id"}
         reason = str(exc) if str(exc) in allowed else "readback_shape_validation_failed"
         return {**base, "state": "INVALID", "reason": reason}
     except (TypeError, KeyError):

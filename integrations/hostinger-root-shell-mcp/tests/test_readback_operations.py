@@ -117,6 +117,39 @@ class ReadbackAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result["inventory_cursor_defaulted_by_existing_contract"])
                 self.assertEqual(request["post_id"], cursor)
 
+    def test_inspector_matches_existing_wpcli_identifier_contract(self):
+        from remote_transport import _validate_wpcli_readback
+        base = {"target_id": "fixture", "scope_id": "fixture:site",
+                "operation": "template_meta_sha256"}
+        for post_id in (1, 2147483647, 0, -1, 2147483648, "1"):
+            with self.subTest(post_id=post_id):
+                result = adapter.inspect_readback_request_contract({**base, "post_id": post_id})
+                try:
+                    _validate_wpcli_readback(base["operation"], post_id)
+                except ValueError:
+                    self.assertEqual(result["reason"], "invalid_post_id")
+                    self.assertEqual(result["state"], "INVALID")
+                else:
+                    self.assertTrue(result["wpcli_local_parameters_validated"])
+        self.assertEqual(adapter.inspect_readback_request_contract(base)["reason"], "invalid_post_id")
+
+    def test_inspector_matches_existing_filename_contract_without_scope_lookup(self):
+        from remote_transport import validate_readback_filename
+        base = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "file_sha256"}
+        with patch("remote_transport.scope_for") as scope:
+            for filename in ("fixture.zip", "", "fixture.txt", "folder/fixture.zip"):
+                result = adapter.inspect_readback_request_contract({**base, "filename": filename})
+                try:
+                    validate_readback_filename(filename)
+                except ValueError:
+                    self.assertEqual(result["reason"], "invalid_filename")
+                else:
+                    self.assertTrue(result["readback_filename_validated"])
+                self.assertFalse(result["provider_validation_performed"])
+                self.assertFalse(result["request_modified"])
+            self.assertEqual(adapter.inspect_readback_request_contract(base)["reason"], "invalid_filename")
+            scope.assert_not_called()
+
     def test_legacy_classification_uses_registered_catalog(self):
         self.assertTrue(adapter.is_registered_durable_readback("core_version"))
         self.assertFalse(adapter.is_registered_durable_readback("unknown"))

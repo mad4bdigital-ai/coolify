@@ -248,10 +248,15 @@ def _wp_cli_version_command(scope, root, filename):
     return "wp --version"
 
 
+def validate_readback_filename(filename):
+    """Validate the existing readback filename contract without scope I/O."""
+    if not isinstance(filename, str) or not FILENAME.fullmatch(filename):
+        raise ValueError("invalid_filename")
+
+
 @register_readback("file_sha256", "simple", ("filename",))
 def _file_sha256_command(scope, root, filename):
-    if not FILENAME.fullmatch(filename):
-        raise ValueError("invalid_filename")
+    validate_readback_filename(filename)
     return "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename)
 
 
