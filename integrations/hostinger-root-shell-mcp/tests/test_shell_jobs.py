@@ -1425,25 +1425,45 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(result["stderr_response_truncated"])
 
     def test_streaming_tail_keeps_latest_bytes(self):
-        # Exercise the worker locally; wrapping Python -c as remote shell text is invalid.
+        # Real worker, real pipe overflow, and explicit observation of the
+        # first streamed output before the second write is permitted.
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
+            release = Path(tmp) / "fixture-stream-release"
             script = (
-                "import sys,time;"
-                "sys.stdout.buffer.write(b'A'*2300000);sys.stdout.flush();"
-                "time.sleep(.4);"
-                "sys.stdout.buffer.write(b'END_MARKER');sys.stdout.flush()"
+                "import sys,time; from pathlib import Path\n"
+                "sys.stdout.buffer.write(b'A'*2300000);sys.stdout.flush()\n"
+                "release = Path(sys.argv[1]); deadline = time.monotonic() + 8\n"
+                "while not release.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(.02)\n"
+                "if not release.exists(): raise SystemExit(9)\n"
+                "sys.stdout.buffer.write(b'END_MARKER');sys.stdout.flush()\n"
             )
-            job = shell_jobs.start([sys.executable, "-c", script], 10, "test-key")
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                result = shell_jobs.status(job["job_id"])
-                if result["state"] == "completed":
-                    break
-                time.sleep(.1)
+            job = shell_jobs.start([sys.executable, "-c", script, str(release)], 12, "test-key")
+            directory = Path(tmp) / job["job_id"]
+            try:
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    result = shell_jobs.status(job["job_id"])
+                    if result.get("stdout_retained_bytes", 0) > 0 and "A" in result.get("stdout", ""):
+                        break
+                    if result["state"] in ("completed", "failed", "timed_out", "cancelled"):
+                        break
+                    time.sleep(.02)
+                self.assertEqual(result["state"], "running")
+                self.assertIn("A", result["stdout"])
+                self.assertNotIn("END_MARKER", result["stdout"])
+            finally:
+                release.touch()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    result = shell_jobs.status(job["job_id"])
+                    if result["state"] in ("completed", "failed", "timed_out", "cancelled"):
+                        break
+                    time.sleep(.05)
             self.assertEqual(result["state"], "completed")
             self.assertIn("END_MARKER", result["stdout"])
-            self.assertLessEqual((Path(tmp) / job["job_id"] / "stdout.log").stat().st_size, shell_jobs.MAX_LOG_BYTES)
+            self.assertLessEqual((directory / "stdout.log").stat().st_size, shell_jobs.MAX_LOG_BYTES)
 
     def test_restart_preserves_running_worker_across_fresh_interpreter(self):
         import subprocess
