@@ -43,3 +43,18 @@ jobs:
         if: ${{ hashFiles('integrations/coolify-mcp-oauth/registry/test_independent_providers.py') != '' }}
         working-directory: integrations/coolify-mcp-oauth/registry
         run: python -m unittest discover -p 'test_*.py' -v
+
+      - name: Qualify normalized Compose identity topology
+        if: ${{ hashFiles('integrations/coolify-mcp-oauth/tests/validate_identity_topology.py') != '' }}
+        working-directory: integrations/coolify-mcp-oauth
+        env:
+          OIDC_CLIENT_ID: fixture-client
+          OIDC_CLIENT_SECRET: fixture-secret-not-live
+          PROXY_BASE_URL: https://fixture.example.invalid
+          UPSTREAM_AUTHORIZATION_HEADER: Bearer fixture-not-live
+          TOKEN_SIGNING_SECRET: fixture-only-not-live-signing-secret
+          UPLOAD_SIGNING_SECRET: fixture-only-not-live-upload-secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose --file compose.yaml config --format json | python tests/validate_identity_topology.py
