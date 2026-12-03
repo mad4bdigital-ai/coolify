@@ -39,6 +39,11 @@ async def smoke():
                             "recheck_adaptive_workflow_verifier", "reconcile_adaptive_workflow_claim", "get_root_containment_capabilities",
                             "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output", "cleanup_shell_remote_output"}
                 assert required <= tools.keys(), required - tools.keys()
+                # Test uninitialized storage before calls that can publish admission markers.
+                capacity = response(await session.call_tool("get_bulk_resource_capacity", {}))
+                assert capacity["storage_state"] == "not_initialized"
+                assert "compute" in capacity
+                assert not (Path(directory) / "jobs").exists()
                 evidence = response(await session.call_tool("get_transport_evidence", {}))
                 assert evidence["contract"] == "registry.persistent-transport-evidence.v1"
                 assert not evidence["application_execution_verified"] and not evidence["automatic_retry"]
@@ -92,9 +97,6 @@ async def smoke():
                 assert retention["contract"] == "registry.workflow-retention.v1"
                 assert retention["apply"] is False and retention["counts"]["removed"] == 0
                 assert retention["execution_dispatched"] is False
-                capacity = response(await session.call_tool("get_bulk_resource_capacity", {}))
-                assert capacity["storage_state"] == "not_initialized"
-                assert "compute" in capacity
                 cleanup = response(await session.call_tool("cleanup_shell_remote_output", {"job_id": "invalid"}))
                 assert cleanup["error"] == "remote_cleanup_unavailable"
                 output = response(await session.call_tool("read_shell_remote_output",

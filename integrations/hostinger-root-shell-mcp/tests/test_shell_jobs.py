@@ -1332,14 +1332,18 @@ class DurableJobTests(unittest.TestCase):
 
     def test_optional_background_gate_defers_and_reuses_existing_cycle(self):
         compute = {"effective_cpu_count": 8, "host_load_1m": 8, "available_memory_bytes": 1024**3}
-        with patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(shell_jobs, "ROOT", Path(tmp) / "jobs"), \
+             patch.object(shell_jobs, "local_compute_capacity", return_value=compute), \
              patch.object(shell_jobs, "sample_optional_cpu_pressure", return_value={"host_cpu_pct": 10, "cpu_steal_pct": 0, "cpu_psi_some_avg10": 1}), \
              patch.object(shell_jobs, "local_compaction_tick", return_value={"attempted_streams": 0}) as tick:
             self.assertIsNone(shell_jobs._run_optional_maintenance(tick, 60, 2, True))
             tick.assert_not_called()
+            self.assertFalse(shell_jobs.ROOT.exists())
             compute["host_load_1m"] = 1
             self.assertEqual(shell_jobs._run_optional_maintenance(tick, 60, 2, True), {"attempted_streams": 0})
             tick.assert_called_once_with(60, 2, True)
+            self.assertEqual(shell_jobs.direct_execution_observation()["state"], "NO_MARKERS_OBSERVED")
 
     def test_cpu_pressure_delta_excludes_idle_iowait_and_guest(self):
         before = (100, 100, 100, 100, 100, 100, 100, 100)
