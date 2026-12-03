@@ -1292,6 +1292,54 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs._worker_resource_block({"available_inodes": 0}), "insufficient_job_inodes")
             self.assertIsNone(shell_jobs._worker_resource_block({"compute": {"visible_cgroup_pid_headroom": None}}))
 
+    def test_reservation_retention_reasons_reconcile_exact_totals_without_release(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            def record(name, state, receipt=None):
+                job = Path(tmp) / (name*32)
+                job.mkdir()
+                shell_jobs._write(job / "status.json", {"job_id": job.name, "state": state})
+                if receipt is not None:
+                    shell_jobs._write(job / "result.json", receipt)
+                return job
+            record("a", "queued")
+            record("b", "running")
+            record("c", "running", {"state": "failed", "failure_stage": "worker_runtime",
+                                     "local_worker_exit_verified": False})
+            record("d", "running", {"state": "cancelled", "local_worker_exit_verified": False})
+            invalid = record("e", "running")
+            (invalid / "result.json").write_text("{}")
+            record("f", "running", {"state": "completed", "exit_code": 0})
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_UNAVAILABLE"}):
+                data = shell_jobs.resource_status(include_compute=True)
+            report = data["reservation_retention"]
+            self.assertEqual(report["total_count"], 5)
+            self.assertEqual(data["pending_reservation_count"], 5)
+            self.assertEqual(report["total_storage_reservation_bytes"], data["reserved_bytes"])
+            self.assertEqual(sum(row["storage_reservation_bytes"] for row in report["reasons"].values()), data["reserved_bytes"])
+            self.assertEqual({key: row["count"] for key, row in report["reasons"].items()}, {
+                "ACTIVE_OR_QUEUED_LOCAL_WORKER": 1, "LOCAL_FINAL_RECEIPT_MISSING": 1,
+                "HISTORICAL_WORKER_FAILURE_DETAIL_UNAVAILABLE": 1, "LOCAL_WORKER_EXIT_UNVERIFIED": 1,
+                "RECEIPT_INVALID_OR_CONFLICTING": 1})
+            self.assertFalse(report["release_performed"])
+            self.assertNotIn("reservation_retention", shell_jobs.resource_status())
+
+    def test_reservation_does_not_trust_symlinked_receipt_or_drain(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running"})
+            receipt = job / "other-receipt.json"
+            shell_jobs._write(receipt, {"state": "completed", "exit_code": 0})
+            (job / "result.json").symlink_to(receipt)
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+            (job / "result.json").unlink()
+            drain = job / "other-drain.json"
+            shell_jobs._write(drain, {"contract": "registry.shell-job-local-drain.v1",
+                "job_id": job.name, "local_streams_drained": True, "local_process_exit_code": 0,
+                "remote_process_tree_verified": False})
+            (job / "local-drain.json").symlink_to(drain)
+            self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
     def test_resource_status_accounts_for_replacement_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs.os, "statvfs", return_value=type("Disk", (), {"f_bavail": 100, "f_frsize": 4096})()):

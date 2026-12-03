@@ -150,7 +150,10 @@ def _valid_stream_evidence(streams):
 def _local_drain_evidence(directory):
     """Read evidence written by the worker after waiting and flushing both streams."""
     try:
-        evidence = json.loads((directory / "local-drain.json").read_text())
+        path = directory / "local-drain.json"
+        if path.is_symlink():
+            return None
+        evidence = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
     if (not isinstance(evidence, dict)
@@ -619,6 +622,32 @@ def _pressure_admission_block(capacity):
     return None
 
 
+def _retained_reservation_reason(directory, metadata, receipt, status_valid, receipt_valid, settlement):
+    """Classify the existing retention decision, never authorize release."""
+    if not status_valid:
+        return "STATUS_INVALID_OR_UNAVAILABLE"
+    if not receipt_valid:
+        return "RECEIPT_INVALID_OR_CONFLICTING"
+    if settlement.get("settlement_evidence_state") == "INVALID":
+        return "SETTLEMENT_EVIDENCE_INVALID"
+    if _local_worker_admission_activity(directory, metadata, receipt):
+        return "ACTIVE_OR_QUEUED_LOCAL_WORKER"
+    if receipt is None:
+        return "LOCAL_FINAL_RECEIPT_MISSING"
+    if receipt.get("failure_stage") == "worker_runtime":
+        observed = _project_worker_failure(receipt)
+        if observed["state"] != "OBSERVED":
+            return "HISTORICAL_WORKER_FAILURE_DETAIL_UNAVAILABLE"
+        if observed["child_started"] and _read_child_cleanup(directory, metadata, receipt) is None:
+            return "OWNED_CHILD_CLEANUP_UNVERIFIED"
+        if _local_settlement_binding(directory, metadata, receipt) is not None:
+            return "WORKER_RETIREMENT_UNVERIFIED"
+        return "LOCAL_FAILURE_SETTLEMENT_UNAVAILABLE"
+    if receipt.get("local_worker_exit_verified") is False:
+        return "LOCAL_WORKER_EXIT_UNVERIFIED"
+    return "LOCAL_SETTLEMENT_UNVERIFIED"
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
@@ -643,6 +672,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     pressure_counts = {}
     pressure_age = None
     active_workers = 0
+    retention_reasons = {}
     for directory in ROOT.iterdir():
         try:
             if (directory.name == exclude_job_id or directory.is_symlink()
@@ -654,7 +684,11 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         # be treated as a settled reservation.
         budget = per_job
         memory_budget = 0
+        metadata = {}
+        settlement = {}
         try:
+            if (directory / "status.json").is_symlink():
+                raise ValueError("invalid_status")
             metadata = json.loads((directory / "status.json").read_text())
             if not isinstance(metadata, dict):
                 raise ValueError("invalid_status")
@@ -670,6 +704,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         receipt_valid = True
         receipt = None
         try:
+            if (directory / "result.json").is_symlink():
+                raise ValueError("invalid_receipt")
             receipt = json.loads((directory / "result.json").read_text())
             receipt_valid = (isinstance(receipt, dict)
                              and receipt.get("job_id", directory.name) == directory.name
@@ -714,6 +750,13 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         reserved += budget
         reserved_memory += memory_budget
         pending += 1
+        if observe_pressure:
+            reason = _retained_reservation_reason(directory, metadata, receipt, status_valid, receipt_valid, settlement)
+            bucket = retention_reasons.setdefault(reason, {"count": 0, "storage_reservation_bytes": 0,
+                                                           "memory_reservation_bytes": 0})
+            bucket["count"] += 1
+            bucket["storage_reservation_bytes"] += budget
+            bucket["memory_reservation_bytes"] += memory_budget
     needed = MIN_FREE_BYTES + reserved + requested
     result = {
         "free_bytes": free,
@@ -744,6 +787,13 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                                                   and new_job_memory_bytes is not None else None))
         result["compute"] = compute
         result["local_active_worker_count"] = active_workers
+        result["reservation_retention"] = {
+            "contract": "registry.local-reservation-retention.v1",
+            "reasons": retention_reasons, "total_count": pending,
+            "total_storage_reservation_bytes": reserved,
+            "total_memory_reservation_bytes": reserved_memory,
+            "remote_execution_verified": False, "release_performed": False,
+            "scope": "local_capacity_scan_not_transactional"}
         result["worker_pressure"] = {
             "scope": "recent_local_worker_failures_in_current_process_context",
             "observation_state": "OBSERVED" if pressure_context is not None else "UNAVAILABLE",
