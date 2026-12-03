@@ -229,7 +229,7 @@ final class ComposeExternalVolumePreflight
     /** Replace only the unresolved declaration, not an operator choice. */
     public static function bindMountedRegistryState(array $compose, string $name): array
     {
-        $expected = ' . '{REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}';
+        $expected = '${REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}';
         if (($compose['volumes']['oauth-state']['external'] ?? false) !== true
             || ($compose['volumes']['oauth-state']['name'] ?? null) !== $expected
             || ! preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9_.-]+\z/D', $name)
