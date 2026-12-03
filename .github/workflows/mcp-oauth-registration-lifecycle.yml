@@ -39,7 +39,7 @@ jobs:
           done
           test "$tested" -ge 1
 
-      - name: Verify independent provider grant contract
+      - name: Verify full provider registry and independent grants
         if: ${{ hashFiles('integrations/coolify-mcp-oauth/registry/test_independent_providers.py') != '' }}
         working-directory: integrations/coolify-mcp-oauth/registry
-        run: python -m unittest test_independent_providers -v
+        run: python -m unittest discover -p 'test_*.py' -v

@@ -56,7 +56,7 @@ class RegistryTests(unittest.TestCase):
         from io import BytesIO
         payloads=[]
         def provider(url,request,token):
-            self.assertEqual(token,"Bearer valid-identity")
+            self.assertEqual(token,"Bearer fixture-upload-grant" if request["method"]=="tools/call" else "Bearer valid-identity")
             payloads.append(request)
             if request["method"]=="tools/list":
                 return {"jsonrpc":"2.0","id":"registry","result":{"tools":[{"name":"upload_server_file","inputSchema":{"type":"object"}}]}}
@@ -71,7 +71,7 @@ class RegistryTests(unittest.TestCase):
             request.respond=lambda code,data: received.append((code,data))
             request.do_POST()
             return received[0]
-        with patch.object(server,"authorize_identity",return_value="upload_oauth"),patch.object(server,"call_provider",side_effect=provider):
+        with patch.object(server,"authorize_identity",return_value="upload_oauth"),patch.object(server,"call_provider",side_effect=provider),patch.object(server,"verified_proxy_subject",return_value="fixture-subject"),patch.object(server,"grant_upload_subject",return_value="Bearer fixture-upload-grant"):
             code,response=post({"jsonrpc":"2.0","id":1,"method":"tools/list"})
             self.assertEqual(code,200)
             self.assertEqual(response["result"]["tools"][0]["name"],"upload__upload_server_file")
@@ -172,4 +172,44 @@ class RegistryTests(unittest.TestCase):
         with patch.object(server,"call_provider",return_value={"result":{"tools":[{"name":""}]}}):
             with self.assertRaisesRegex(ValueError,"invalid_tool_name"):
                 server.discover("Bearer session")
+
+    def test_independent_provider_uses_verified_subject_and_not_core_bearer(self):
+        import io, json, time
+        from independent_providers import IndependentRoute
+        route=IndependentRoute("diagnostics","https://provider.example.invalid/mcp",
+                               "status","Bearer fixture-provider",int(time.time())+60)
+        req=server.Handler.__new__(server.Handler)
+        raw=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"diagnostics__status","arguments":{}}}).encode()
+        req.path="/mcp";req.headers={"Authorization":"Bearer fixture-core","Content-Length":str(len(raw))}
+        req.rfile=io.BytesIO(raw)
+        seen=[];req.respond=lambda status,data:seen.append((status,data))
+        with patch.object(server,"authorize_identity",return_value="coolify"), \
+             patch.object(server,"verified_proxy_subject",return_value="fixture-subject"), \
+             patch.object(server,"discover",return_value=([],{"diagnostics__status":route})) as discovery, \
+             patch("independent_providers.call_independent",return_value={"jsonrpc":"2.0","id":1,"result":{"content":[]}}) as upstream:
+            req.do_POST()
+        self.assertEqual(seen[0][0],200)
+        discovery.assert_called_once_with("Bearer fixture-core","coolify","fixture-subject")
+        self.assertEqual(upstream.call_args.args[2],"Bearer fixture-provider")
+        self.assertEqual(upstream.call_args.args[1]["params"]["name"],"status")
+
+    def test_untrusted_subject_header_is_not_a_provider_grant(self):
+        import socket
+        req=server.Handler.__new__(server.Handler)
+        req.headers={"X-User-Sub":"fixture-subject"}
+        req.client_address=("192.0.2.1",12345)
+        with patch.object(server.socket,"getaddrinfo",return_value=[
+            (socket.AF_INET,socket.SOCK_STREAM,6,"",("192.0.2.2",0))]):
+            self.assertIsNone(server.verified_proxy_subject(req))
+
+    def test_independent_unavailable_keeps_core_tools(self):
+        fixture={"coolify":{"url":"http://core:8080/mcp","prefix":""}}
+        with patch.dict(server.PROVIDERS,fixture,clear=True), \
+             patch.object(server,"call_provider",return_value={"result":{"tools":[{"name":"coolify_help"}]}}), \
+             patch("independent_providers.load_catalog",side_effect=OSError("fixture failure")):
+            tools,routes=server.discover("Bearer fixture-core","coolify","fixture-subject")
+        self.assertEqual([x["name"] for x in tools],["coolify_help"])
+        self.assertEqual(list(routes),["coolify_help"])
+
 if __name__=="__main__":unittest.main()
