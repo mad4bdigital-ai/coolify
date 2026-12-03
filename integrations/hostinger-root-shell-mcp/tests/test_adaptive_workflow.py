@@ -711,6 +711,34 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(self.calls[0], self.calls[1])
 
+    async def test_implementation_drift_defers_only_affected_pending_task(self):
+        self.create([read("a"), read("b")])
+        original = w._task_implementation_fingerprint
+        with patch.object(w, "_task_implementation_fingerprint", side_effect=lambda task:
+                          "0"*64 if task["id"] == "a" else original(task)):
+            result = await self.advance()
+            self.assertEqual(result["acceptance_contract_states"]["a"], "CHANGED")
+            self.assertEqual(result["dispatch"]["deferred"]["a"], "acceptance_contract_changed")
+            self.assertEqual(result["acceptance_contract_states"]["b"], "MATCH")
+            self.assertEqual(len(self.calls), 1)
+
+    async def test_older_declared_binding_does_not_fabricate_source_baseline(self):
+        self.create([read("a")])
+        directory = w._directory(self.id)
+        record = w._load(directory)
+        record["acceptance_bindings"]["a"].pop("implementation_sha256")
+        record["acceptance_bindings_sha256"] = w._digest(record["acceptance_bindings"])
+        w._save(directory, record)
+        self.assertEqual(w.inspect(self.id)["acceptance_contract_states"]["a"], "MATCH_DECLARED_ONLY")
+        self.assertNotIn("implementation_sha256", w._load(directory)["acceptance_bindings"]["a"])
+
+    def test_python_source_normalization_preserves_code_changes(self):
+        from readback_operations import _normalized_python_source
+        self.assertEqual(_normalized_python_source(b"def f():\n    return 1\n"),
+                         _normalized_python_source(b"# note\ndef f():\n    return   1 # note\n"))
+        self.assertNotEqual(_normalized_python_source(b"def f():\n    return 1\n"),
+                            _normalized_python_source(b"def f():\n    return 2\n"))
+
     async def test_acceptance_binding_defers_changed_task_without_rewriting_intent(self):
         self.create([read("a"), read("b")])
         before = w._load(w._directory(self.id))

@@ -211,6 +211,32 @@ def acceptance_context(request):
             "acceptance_sha256": hashlib.sha256(encoded).hexdigest()}
 
 
+def acceptance_implementation_fingerprint(operation):
+    """Derive source scope from trusted registered callable modules."""
+    from functools import partial
+    from readback_operations import implementation_fingerprint
+    adapter = _ADAPTERS.get(operation)
+    if adapter is None:
+        raise ValueError("native_operation_not_registered")
+    modules = {"native_operations", "readback_operations"}
+    for field in ("validate", "execute", "verify", "acceptance_intent"):
+        fn = adapter.get(field)
+        if fn is None:
+            continue
+        while isinstance(fn, partial):
+            fn = fn.func
+        module = getattr(fn, "__module__", None)
+        if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module):
+            raise ValueError("acceptance_source_unavailable")
+        modules.add(module)
+    application = "application_operations" in modules
+    if application:
+        modules.update(("remote_transport", "sql_artifact_transport"))
+    elif adapter["spec"]["provider"] == "registry":
+        modules.update(("remote_transport", "chunk_transport"))
+    return implementation_fingerprint(modules, wordpress=application)
+
+
 def catalog():
     return {name: {**adapter["spec"], "effect_model": (
                 "registered" if "effect_model" in adapter else "opaque"),

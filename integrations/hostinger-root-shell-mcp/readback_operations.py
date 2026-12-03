@@ -77,3 +77,46 @@ def acceptance_contract_context(operation):
     return {"operation": operation, "family": spec["family"],
             "parameters": sorted(spec["parameters"]),
             "acceptance_contract_version": spec.get("acceptance_contract_version", "1")}
+
+
+def _normalized_python_source(raw):
+    """Ignore Python formatting and comments, not code or literal changes."""
+    import ast
+    return ast.dump(ast.parse(raw), annotate_fields=True, include_attributes=False)
+
+
+def implementation_fingerprint(modules, *, wordpress=False):
+    """Observe trusted packaged sources, not a proof of semantic equivalence.
+
+    Module names are supplied exclusively by registered adapter code. Hash
+    whole shared modules conservatively; indirect dependencies outside this
+    declared source scope and runtime configuration are not attested.
+    """
+    import hashlib
+    import json
+    from pathlib import Path
+    root = Path(__file__).resolve().parent
+    entries = {}
+    for module in sorted(set(modules)):
+        path = root / (module + ".py")
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("acceptance_source_unavailable")
+        before = path.stat()
+        raw = path.read_bytes()
+        after = path.stat()
+        if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError("acceptance_source_changed")
+        entries[module] = hashlib.sha256(_normalized_python_source(raw).encode()).hexdigest()
+    if wordpress:
+        from wordpress_scripts import _SCRIPTS, script_body
+        for name in sorted(_SCRIPTS):
+            entries["wordpress/" + name] = hashlib.sha256(script_body(name).encode()).hexdigest()
+    return hashlib.sha256(json.dumps({"contract": "registry.acceptance-source-observation.v1",
+        "sources": entries}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def acceptance_implementation_fingerprint(operation):
+    from remote_transport import readback_operation_spec
+    spec = readback_operation_spec(operation)
+    return implementation_fingerprint(("readback_operations", "remote_transport"),
+        wordpress=spec["family"] in ("wpcli", "inventory"))

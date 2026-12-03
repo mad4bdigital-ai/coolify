@@ -249,7 +249,12 @@ def _load(directory):
                 if task["id"] not in bindings:
                     continue  # a legacy task is never retroactively bound
                 binding = bindings[task["id"]]
-                if (not isinstance(binding, dict) or set(binding) != {"task_sha256", "acceptance_sha256"}
+                if (not isinstance(binding, dict) or set(binding) not in (
+                        {"task_sha256", "acceptance_sha256"},
+                        {"task_sha256", "acceptance_sha256", "implementation_sha256"})
+                        or ("implementation_sha256" in binding and
+                            (not isinstance(binding["implementation_sha256"], str)
+                             or not re.fullmatch(r"[0-9a-f]{64}", binding["implementation_sha256"])))
                         or binding["task_sha256"] != _digest(task)
                         or not isinstance(binding["acceptance_sha256"], str)
                         or not re.fullmatch(r"[0-9a-f]{64}", binding["acceptance_sha256"])):
@@ -391,8 +396,18 @@ def _task_acceptance_contract(task):
                     "acceptance_context": context})
 
 
+def _task_implementation_fingerprint(task):
+    if task["kind"] == "native":
+        from native_operations import acceptance_implementation_fingerprint
+        return acceptance_implementation_fingerprint(task["args"]["operation"])
+    from readback_operations import acceptance_implementation_fingerprint
+    args = task["verification"]["args"] if task["kind"] == "shell" else task["args"]
+    return acceptance_implementation_fingerprint(args["operation"])
+
+
 def _acceptance_binding(task):
-    return {"task_sha256": _digest(task), "acceptance_sha256": _task_acceptance_contract(task)}
+    return {"task_sha256": _digest(task), "acceptance_sha256": _task_acceptance_contract(task),
+            "implementation_sha256": _task_implementation_fingerprint(task)}
 
 
 def _acceptance_bindings(record, tasks, *, append=False):
@@ -407,8 +422,12 @@ def _acceptance_contract_state(record, task):
     if binding is None:
         return "LEGACY_UNBOUND"
     try:
-        return "MATCH" if binding == _acceptance_binding(task) else "CHANGED"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        if binding["task_sha256"] != _digest(task) or binding["acceptance_sha256"] != _task_acceptance_contract(task):
+            return "CHANGED"
+        if "implementation_sha256" not in binding:
+            return "MATCH_DECLARED_ONLY"
+        return "MATCH" if binding["implementation_sha256"] == _task_implementation_fingerprint(task) else "CHANGED"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError):
         return "UNAVAILABLE"
 
 
