@@ -193,3 +193,46 @@ test('registry public gateway resolves the declared upstream port without routin
     'exact Traefik labels' => [true],
     'combined proxy labels' => [false],
 ]);
+
+test('registry gateway keeps explicit shared ingress selection with or without destination auto attachment', function (bool $autoAttach) {
+    $server = $this->destination->server;
+    $server->proxy->set('type', 'TRAEFIK');
+    $server->save();
+    Server::flushIdentityMap();
+
+    $network = $this->destination->network;
+    $compose = registryFixtureCompose();
+    $compose['networks'][$network] = ['external' => true, 'name' => $network];
+    $compose['services']['gateway']['networks'][] = $network;
+    $compose['services']['gateway']['labels'] = ['traefik.docker.network='.$network];
+    $compose['services']['gateway']['expose'] = ['8080'];
+    $application = registryFixtureApplication($compose, [
+        'gateway' => ['domain' => 'https://registry.example.invalid'],
+    ]);
+    $application->settings()->update(['connect_to_docker_network' => $autoAttach]);
+    applicationParser($application->fresh());
+
+    $rendered = Yaml::parse($application->fresh()->docker_compose);
+    $services = $rendered['services'];
+    $labels = collect($services['gateway']['labels']);
+    $networkLabels = $labels->filter(fn ($label) => is_string($label)
+        && str_starts_with($label, 'traefik.docker.network='))->values()->all();
+    expect($networkLabels)->toBe(['traefik.docker.network='.$network])
+        ->and(registryFixtureNetworkNames($services['gateway']))->toContain($network)
+        ->and($rendered['networks'][$network]['name'])->toBe($network)
+        ->and($rendered['networks'][$network]['external'])->toBeTrue()
+        ->and($labels->contains(fn ($label) => is_string($label)
+            && str_contains($label, '.loadbalancer.server.port=8080')))->toBeTrue()
+        ->and(registryFixtureNetworkNames($services['redis']))->toBe(['oauth-private']);
+
+    if (! $autoAttach) {
+        expect(registryFixtureNetworkNames($services['backend']))->not->toContain($network);
+    }
+    foreach (['redis', 'backend'] as $private) {
+        expect(collect($services[$private]['labels'] ?? [])->contains('traefik.enable=true'))->toBeFalse()
+            ->and($services[$private]['ports'] ?? [])->toBeEmpty();
+    }
+})->with([
+    'automatic destination attachment enabled' => [true],
+    'automatic destination attachment disabled' => [false],
+]);

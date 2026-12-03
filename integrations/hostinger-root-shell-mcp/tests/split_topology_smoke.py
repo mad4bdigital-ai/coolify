@@ -83,6 +83,19 @@ def main():
         assert network["external"] is True and network["name"] == env["REGISTRY_PRIVATE_NETWORK"]
         assert all(not service.get("ports") for service in project["services"].values())
     assert oauth["image"] == old["shell-oauth"]["image"]
+    for project in (original, gateway):
+        services = project["services"]
+        gateway_service = services["shell-oauth"]
+        network_name = gateway_service["labels"]["traefik.docker.network"]
+        ingress = project["networks"][network_name]
+        assert ingress["external"] is True and ingress["name"] == network_name
+        assert network_name in gateway_service["networks"]
+        assert gateway_service["expose"] == ["8080"]
+        assert not gateway_service.get("ports")
+        for name, service in services.items():
+            if name != "shell-oauth":
+                assert network_name not in service.get("networks", {})
+                assert "traefik.docker.network" not in service.get("labels", {})
     assert {k: v for k, v in oauth["environment"].items() if k != "UPSTREAM_MCP_URL"} == {
         k: v for k, v in old["shell-oauth"]["environment"].items() if k != "UPSTREAM_MCP_URL"}
     assert oauth["environment"]["UPSTREAM_MCP_URL"] == "http://registry-backend-active:8000/mcp"

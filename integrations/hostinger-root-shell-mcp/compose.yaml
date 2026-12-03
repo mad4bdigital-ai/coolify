@@ -108,7 +108,12 @@ services:
       REDIS_URL: "redis://oauth-redis:6379/0"
     expose:
       - "8080"
-    networks: [default, shell-private, oauth-private]
+    # Share the existing Coolify ingress network explicitly, even when
+    # the application-specific network is not attached to Traefik.
+    # Only the authenticated gateway receives this explicit membership.
+    labels:
+      - "traefik.docker.network=coolify"
+    networks: [default, shell-private, oauth-private, coolify]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
 
@@ -142,6 +147,11 @@ volumes:
     name: "${REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}"
 
 networks:
+  # Use the destination network key itself so Coolify's automatic
+  # destination insertion cannot create a second alias for this network.
+  coolify:
+    external: true
+    name: coolify
   shell-private:
     internal: true
   oauth-private:

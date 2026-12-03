@@ -86,3 +86,33 @@ container-specific application log selector or native shell operation.
 Do not emulate shell through scheduled tasks. Actual backend logs, live
 network memberships and an authenticated MCP request are still needed to
 settle this incident.
+
+
+### Explicit shared ingress candidate
+
+The live management API's proxy configuration declares the existing external
+`coolify` network; the sole server destination also names `coolify`.
+The gateway now explicitly joins that network and declares the matching
+`traefik.docker.network` label. Use the destination network key itself
+rather than a second alias of the same external network. This prevents
+dependency on implicit proxy membership of the application-specific network.
+Only the authenticated gateway has new explicit ingress membership; existing
+parser-managed memberships, private network declarations, port exposure,
+OAuth policies, credentials and protected volumes are otherwise unchanged.
+No new host port or route to Redis or the MCP backend is introduced.
+
+The standard name is literal in both Compose declarations because the
+observed Coolify parser can escape dollar signs in user labels. Installations
+with a different ingress network must adapt the network key, name, membership
+and label together. Existing Compose and parser CI now test the explicit
+binding as well as the normal generated-route path.
+
+This is a source-level recovery candidate, not proof of the live 502 root
+cause. Effective container labels and memberships were unavailable through
+the management connector. The proxy image is distroless: do not add a
+shell/curl healthcheck that cannot execute there. After a controlled release,
+check the public gateway /healthz and /.well-known/oauth-authorization-server
+and verify that unauthenticated MCP remains protected, then confirm
+authenticated MCP discovery and retained job/OAuth state. CI, container
+startup and a successful deployment status do not establish route recovery.
+No automatic redeployment is requested by this change.
