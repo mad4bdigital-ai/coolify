@@ -1055,6 +1055,15 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             throw new DeploymentException('Compose preflight failed: unable to resolve and validate external volume declarations. Existing containers have not been stopped by this deployment.');
         }
 
+        // Reuse the final rendered configuration, after protected state binding.
+        if (! $this->use_build_server && ! $this->preserveRepository
+            && ! $this->is_this_additional_server && $this->pull_request_id === 0
+            && ! $this->mainServer->isSwarm()
+            && ! $this->application->settings->is_raw_compose_deployment_enabled
+            && ! $this->docker_compose_custom_start_command && ! $this->docker_compose_custom_build_command) {
+            $this->validate_compose_network_migration_before_stop($resolved);
+        }
+
         if ($names === []) {
             return;
         }
@@ -1076,6 +1085,59 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         $this->application_deployment_queue->addLogEntry('External Compose volumes verified on the deployment destination.');
+    }
+
+    /**
+     * Detect observed network configuration drift before the current containers
+     * stop. Do not log resolved Compose or raw Docker inspection output.
+     */
+    private function validate_compose_network_migration_before_stop(string $resolved): void
+    {
+        try {
+            $candidates = \App\Support\ComposeNetworkMigrationPreflight::candidates($resolved);
+            if ($candidates === []) {
+                return;
+            }
+            $listCommand = "docker network ls --no-trunc --format '{{.ID}} {{.Name}}'";
+            $raw = instant_remote_process([$listCommand], $this->mainServer, timeout: 15);
+            if (! is_string($raw) || trim($raw) === '') {
+                throw new \RuntimeException('network_inventory_unavailable');
+            }
+            $inventory = \App\Support\ComposeNetworkMigrationPreflight::inventory($raw);
+            $blocked = [];
+            foreach ($candidates as $name => $definition) {
+                if (! isset($inventory[$name])) {
+                    continue;
+                }
+                $id = $inventory[$name];
+                $format = '{"id":{{json .Id}},"name":{{json .Name}},"internal":{{json .Internal}},"attachable":{{json .Attachable}},"driver":{{json .Driver}},"enable_ipv6":{{json .EnableIPv6}},"labels":{{json .Labels}},"options":{{json .Options}},"endpoints":{{len .Containers}}}';
+                $output = instant_remote_process(['docker network inspect --format '.escapeshellarg($format).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+                if (! is_string($output) || strlen($output) > 65536) {
+                    throw new \RuntimeException('network_inspection_unavailable');
+                }
+                $actual = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+                $result = \App\Support\ComposeNetworkMigrationPreflight::assess($definition, $actual, $id);
+                if ($result['blocked']) {
+                    $blocked[] = $name.' ('.implode(', ', $result['changed']).'; attached endpoints: '.$result['endpoints'].')';
+                }
+            }
+            $again = instant_remote_process([$listCommand], $this->mainServer, timeout: 15);
+            if (! is_string($again) || trim($again) === '') {
+                throw new \RuntimeException('network_inventory_unavailable');
+            }
+            $latest = \App\Support\ComposeNetworkMigrationPreflight::inventory($again);
+            foreach ($candidates as $name => $definition) {
+                if (($inventory[$name] ?? null) !== ($latest[$name] ?? null)) {
+                    throw new \RuntimeException('network_identity_changed');
+                }
+            }
+        } catch (\Throwable) {
+            throw new DeploymentException('Compose network preflight could not verify current network identities. Existing containers have not been stopped by this deployment.');
+        }
+        if ($blocked !== []) {
+            throw new DeploymentException('Compose network migration requires a controlled handoff before stopping existing containers: '.implode('; ', $blocked).'. No network endpoints were detached.');
+        }
+        $this->application_deployment_queue->addLogEntry('Compose network preflight: no observed supported-attribute drift with attached endpoints. This is not proof of all Compose network hash inputs.');
     }
 
     /**

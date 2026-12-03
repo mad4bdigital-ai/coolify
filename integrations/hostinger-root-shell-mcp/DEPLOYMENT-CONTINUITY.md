@@ -283,3 +283,18 @@ replacement. Source restoration alone does not attest service recovery.
 ## Unified authentication boundary (capability observation)
 
 The current Coolify `routes/ai.php` applies `mcp.enabled`, `auth:sanctum`, `api.token.team` and `mcp.team.enabled`. The Registry gateway's existing signing secret is only for its ingress audience, not a Coolify API credential. Registry does not presently receive an independently verifiable delegated Coolify principal or implement a trusted token exchange. The existing provider discovery returns an additive authentication contract that reports these limitations even when a service credential successfully discovers tools. A service credential must not be described as per-user delegation. Keep the provider file binding and the explicit separately authorized native CLI route unchanged; do not switch routes after access denial. No signing secret propagation, new middleware, token minting, permission grants or autonomous fallback is introduced. Genuine identity delegation requires a supported issuer/audience validation and token-exchange contract, exact subject-to-Coolify-user/team mapping, current policy/revocation checks and a separately reviewed durable workflow identity lifecycle. Until those prerequisites are met, use an authorized dedicated Coolify read credential, not the OAuth signing secret.
+
+
+### Network migration preflight before container stop
+
+The existing resolved Compose preflight now inspects exact network names and
+identities on the ordinary managed standalone single-server path. For existing
+non-external networks it blocks observed label or supported property drift when
+any attached endpoint remains, including shared proxy endpoints. It never
+detaches endpoints, removes networks or prints raw configuration. Existing
+network identity is rechecked; unobservable metadata stops the scoped preflight.
+No claim of exhaustive Compose hash parity, IPAM/implicit option comparison,
+atomic protection against concurrent endpoint changes, or coverage of custom,
+raw, preview, build-server, additional-server or Swarm deployments. A controlled
+handoff remains necessary for actual network migrations. The exact 4.7.10
+candidate carries the same preflight and tests. Live installation is separate.

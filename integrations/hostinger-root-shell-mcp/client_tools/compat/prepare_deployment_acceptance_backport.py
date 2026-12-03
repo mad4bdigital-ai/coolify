@@ -13,6 +13,8 @@ PROXY_BASELINE = "9f4a9528a0f403060f6976af7ac160b6c764a749"
 NEW = (
     "app/Services/ProxyRouteAcceptance.php",
     "app/Support/ComposeExternalVolumePreflight.php",
+    "app/Support/ComposeNetworkMigrationPreflight.php",
+    "tests/Unit/ComposeNetworkMigrationPreflightTest.php",
     "tests/Unit/ProxyRouteAcceptanceTest.php",
     "tests/Unit/ProxyPrivateNetworkPolicyTest.php",
     "tests/Unit/ComposeExternalVolumePreflightTest.php",
