@@ -202,3 +202,62 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
         self.assertEqual(report["snapshot_total"], 0)
         self.assertFalse(report["deployment_authorized"])
         self.assertFalse(report["remote_settlement_verified"])
+
+    def test_scope_sample_only_accepts_exact_incarnation_and_terminal_empty_scope(self):
+        invocation = "1"*32
+        boot = "12345678-1234-1234-1234-123456789abc"
+        def raw(populated, active):
+            return f"MAD4B_CGROUP_SAMPLE_V1 {invocation} {boot} {populated} {active}\n".encode()
+        self.assertEqual(jobs._parse_systemd_scope_sample(raw(0, "inactive"), invocation)["state"],
+                         "SCOPE_EMPTY_OBSERVED")
+        self.assertEqual(jobs._parse_systemd_scope_sample(raw(1, "failed"), invocation)["state"],
+                         "SCOPE_ACTIVITY_OBSERVED")
+        self.assertEqual(jobs._parse_systemd_scope_sample(raw(0, "active"), invocation)["state"],
+                         "SCOPE_ACTIVITY_OBSERVED")
+        self.assertEqual(jobs._parse_systemd_scope_sample(raw(0, "inactive"), "2"*32)["state"],
+                         "UNCONFIRMED")
+        self.assertEqual(jobs._parse_systemd_scope_sample(b"", invocation)["state"], "UNCONFIRMED")
+
+    def test_scope_sample_requires_exact_paused_candidate_and_receipt(self):
+        from unittest.mock import Mock
+        job_id = "1"*32
+        (self.root / job_id).mkdir()
+        with patch.object(jobs.subprocess, "run") as run:
+            self.assertEqual(jobs.observe_deployment_job_scope(self.sha, job_id)["reason"],
+                             "deployment_fence_required_or_mismatch")
+            self.change("pause")
+            with patch.object(jobs, "status", return_value={"job_id": job_id, "diagnostics": {"issues": []},
+                                                            "execution_evidence": {}}):
+                self.assertEqual(jobs.observe_deployment_job_scope(self.sha, job_id)["reason"],
+                                 "exact_systemd_receipt_required")
+            run.assert_not_called()
+
+    def test_scope_sample_rechecks_fence_and_never_authorizes_release(self):
+        from unittest.mock import Mock
+        job_id, invocation, digest = "1"*32, "2"*32, "3"*64
+        directory = self.root / job_id
+        directory.mkdir()
+        payload = {"argv": ["ssh", "root@fixture", "fixture-command"],
+                   "containment_backend": "systemd", "remote_intent_sha256": digest}
+        (directory / "input.json").write_text(json.dumps(payload))
+        data = {"job_id": job_id, "containment_backend": "systemd", "remote_intent_sha256": digest,
+                "diagnostics": {"issues": []}, "execution_evidence": {
+                    "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+                    "remote_receipt_state": "AVAILABLE", "remote_invocation_id": invocation}}
+        boot = "12345678-1234-1234-1234-123456789abc"
+        result = Mock(returncode=0, stdout=f"MAD4B_CGROUP_SAMPLE_V1 {invocation} {boot} 0 inactive\n".encode())
+        self.change("pause")
+        with patch.object(jobs, "status", return_value=data), patch.object(jobs.subprocess, "run", return_value=result) as run:
+            report = jobs.observe_deployment_job_scope(self.sha, job_id)
+            self.assertEqual(report["state"], "SCOPE_EMPTY_OBSERVED")
+            self.assertFalse(report["remote_settlement_verified"])
+            self.assertFalse(report["deployment_authorized"])
+            self.assertNotIn("fixture-command", run.call_args.args[0][-1])
+            self.assertIn("cgroup.events", run.call_args.args[0][-1])
+            self.assertNotIn("systemctl stop", run.call_args.args[0][-1])
+            def changed(*args, **kwargs):
+                self.change("resume")
+                return result
+            run.side_effect = changed
+            self.assertEqual(jobs.observe_deployment_job_scope(self.sha, job_id)["reason"],
+                             "observation_binding_changed")

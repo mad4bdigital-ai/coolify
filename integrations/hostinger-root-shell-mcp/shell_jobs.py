@@ -2224,6 +2224,123 @@ def observe_remote_job(job_id):
     return result
 
 
+def _systemd_scope_sample_argv(argv, job_id, invocation):
+    """Fixed, read-only sample of the exact still-observable systemd scope."""
+    unit = _systemd_unit(job_id)
+    if not _valid_fence_identity(invocation, 32) or invocation == "0"*32:
+        raise ValueError("invalid_scope_invocation")
+    script = (
+        "set -eu; unit=" + shlex.quote(unit) + "; expected=" + shlex.quote(invocation) + "; "
+        'cg="/system.slice/$unit"; events="/sys/fs/cgroup$cg/cgroup.events"; '
+        'prop() { systemctl show --property="$1" --value -- "$unit"; }; '
+        'matches() { [[ "$(prop Id)" = "$unit" && "$(prop LoadState)" = loaded '
+        '&& "$(prop Description)" = ' + shlex.quote("MAD4B durable job " + job_id)
+        + ' && "$(prop Transient)" = yes && "$(prop KillMode)" = control-group '
+        '&& "$(prop InvocationID)" = "$expected" && "$(prop ControlGroup)" = "$cg" ]]; }; '
+        'matches || exit 7; '
+        '[[ "$(stat -f -c %T /sys/fs/cgroup)" = cgroup2fs '
+        '&& -f "$events" && ! -L "$events" ]] || exit 7; '
+        'exec 9< "$events"; pinned="/proc/$/fd/9"; '
+        'identity=$(stat -Lc "%d:%i" "$pinned"); '
+        'same() { [[ "$(stat -Lc "%d:%i" "$events")" = "$identity" ]]; }; '
+        'sample() { local contents; contents=$(cat -- "$pinned") || return 7; '
+        'if grep -qx "populated 0" <<< "$contents" && ! grep -qx "populated 1" <<< "$contents"; then printf 0; '
+        'elif grep -qx "populated 1" <<< "$contents" && ! grep -qx "populated 0" <<< "$contents"; then printf 1; '
+        'else return 7; fi; }; '
+        'same && matches || exit 7; '
+        'first=$(sample); active=$(prop ActiveState); '
+        'same && matches || exit 7; '
+        'second=$(sample); again=$(prop ActiveState); '
+        'same && matches || exit 7; '
+        '[[ "$first" = "$second" && "$active" = "$again" ]] || exit 7; '
+        'boot=$(cat /proc/sys/kernel/random/boot_id); '
+        'printf "MAD4B_CGROUP_SAMPLE_V1 %s %s %s %s\n" "$expected" "$boot" "$first" "$active"'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _parse_systemd_scope_sample(raw, invocation):
+    import re
+    if not isinstance(raw, bytes) or len(raw) > 256:
+        return {"state": "UNCONFIRMED"}
+    pattern = (rb"MAD4B_CGROUP_SAMPLE_V1 ([0-9a-f]{32}) "
+               rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) "
+               rb"([01]) (inactive|failed|active|activating|deactivating|reloading)\n")
+    match = re.fullmatch(pattern, raw)
+    if not match or match[1].decode("ascii") != invocation:
+        return {"state": "UNCONFIRMED"}
+    populated = match[3] == b"1"
+    active = match[4].decode("ascii")
+    return {"state": ("SCOPE_EMPTY_OBSERVED" if not populated and active in ("inactive", "failed")
+                      else "SCOPE_ACTIVITY_OBSERVED" if populated or active not in ("inactive", "failed")
+                      else "UNCONFIRMED"),
+            "invocation_id": invocation, "remote_boot_id": match[2].decode("ascii"),
+            "unit_active_state": active, "containment_scope_empty_observed": not populated}
+
+
+def observe_deployment_job_scope(candidate_sha, job_id):
+    """Fresh bounded evidence for one exact receipt-bound scope; never stop it."""
+    base = {"contract": "registry.deployment-job-scope-observation.v1",
+            "candidate_sha": candidate_sha, "job_id": job_id,
+            "state": "UNCONFIRMED", "scope": "exact_systemd_cgroup_only",
+            "remote_process_tree_verified": False, "remote_settlement_verified": False,
+            "application_effect_verified": False, "deployment_authorized": False,
+            "automatic_retry": False, "mutation_performed": False}
+    if not _valid_fence_identity(candidate_sha, 40) or not _valid_fence_identity(job_id, 32):
+        return {**base, "reason": "invalid_observation_identity"}
+    try:
+        if not ROOT.is_dir() or ROOT.is_symlink():
+            raise ValueError("invalid_job_store")
+        root = ROOT.stat()
+        fence = _read_deployment_fence()
+        if fence is None or fence["candidate_sha"] != candidate_sha:
+            return {**base, "reason": "deployment_fence_required_or_mismatch"}
+        directory = _path(job_id)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("invalid_job_directory")
+        info = directory.stat()
+        data = status(job_id, include_logs=False)
+        evidence = data["execution_evidence"]
+        if (data.get("job_id") != job_id or data["diagnostics"]["issues"]
+                or data.get("containment_backend") != "systemd"
+                or evidence.get("execution_state") not in ("COMPLETED", "FAILED_REPORTED")
+                or evidence.get("receipt_state") != "AVAILABLE"
+                or evidence.get("remote_receipt_state") != "AVAILABLE"):
+            return {**base, "reason": "exact_systemd_receipt_required"}
+        invocation = evidence.get("remote_invocation_id")
+        digest = data.get("remote_intent_sha256")
+        payload = _read_evidence_json(directory / "input.json", None)
+        argv = payload.get("argv")
+        if (not _valid_fence_identity(invocation, 32) or invocation == "0"*32
+                or not _valid_fence_identity(digest, 64)
+                or payload.get("containment_backend") != "systemd"
+                or payload.get("remote_intent_sha256") != digest
+                or not isinstance(argv, list) or len(argv) < 3
+                or not all(isinstance(arg, str) for arg in argv)
+                or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+            return {**base, "reason": "job_identity_unconfirmed"}
+        command = _systemd_scope_sample_argv(argv, job_id, invocation)
+        remote = subprocess.run(command, capture_output=True, timeout=15)
+        observed = (_parse_systemd_scope_sample(remote.stdout, invocation)
+                    if remote.returncode == 0 else {"state": "UNCONFIRMED"})
+        final = status(job_id, include_logs=False)
+        last = ROOT.stat()
+        end = directory.stat()
+        if (_read_deployment_fence() != fence
+                or (root.st_dev, root.st_ino) != (last.st_dev, last.st_ino)
+                or (info.st_dev, info.st_ino) != (end.st_dev, end.st_ino)
+                or final.get("job_id") != job_id or final["diagnostics"]["issues"]
+                or final.get("remote_intent_sha256") != digest
+                or final["execution_evidence"] != evidence
+                or _read_evidence_json(directory / "input.json", None) != payload):
+            return {**base, "reason": "observation_binding_changed"}
+        return {**base, **observed, "observed_at": datetime.now(timezone.utc).isoformat(),
+                "fence_sha256": _batch_request_digest(fence),
+                **({"reason": "scope_unavailable_or_unstable"} if observed["state"] == "UNCONFIRMED" else {})}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+        return {**base, "reason": "scope_observation_unavailable"}
+
+
 def _remote_receipt_argv(argv, job_id, *, legacy=False):
     _path(job_id)
     prefix = ('base=/tmp/mad4b-shell-jobs; test -d "$base" && test ! -L "$base" '
