@@ -2175,6 +2175,29 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._complete_capacity_advisories(capacity)
                 advisory.assert_called_once()
 
+    def test_rejected_admission_releases_volume_lock_before_diagnostics(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            capacity = {"capacity_available": False, "reserved_bytes": 123}
+            original = shell_jobs._complete_capacity_advisories
+            def observe(snapshot):
+                self.assertIs(snapshot, capacity)
+                fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+                return original(snapshot)
+            with patch.object(shell_jobs, "resource_status", return_value=capacity) as assess, \
+                 patch.object(shell_jobs, "_complete_capacity_advisories", side_effect=observe) as advisory, \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.start([sys.executable, "-c", "print('fixture')"], 10, "test-key")
+                self.assertEqual(result["error"], "insufficient_job_storage")
+                self.assertIs(result["capacity"], capacity)
+                assess.assert_called_once()
+                advisory.assert_called_once()
+                spawn.assert_not_called()
+
     def test_capacity_rejection_keeps_advisory_diagnostics(self):
         import cache_budget
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
