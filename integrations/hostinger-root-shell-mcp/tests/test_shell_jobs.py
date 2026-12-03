@@ -1653,6 +1653,31 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn("private fixture content", json.dumps(report))
             self.assertEqual({str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
 
+    def test_reverse_manifest_discovery_never_infers_request_or_acceptance(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job_id = "a"*32
+            missing = "b"*32
+            def manifest(batch_id):
+                directory = shell_jobs._batch_path(batch_id)
+                directory.mkdir(parents=True)
+                shell_jobs._write(directory / "manifest.json", {
+                    "contract": "registry.durable-job-batch.v1", "batch_id": batch_id,
+                    "job_ids": [job_id], "request_sha256": "f"*64})
+                return directory
+            manifest("c"*32)
+            result = shell_jobs._historical_manifest_candidates([job_id, missing])
+            self.assertEqual(result[job_id]["state"], "UNIQUE_MEMBERSHIP_CANDIDATE")
+            self.assertEqual(result[missing]["state"], "NO_RETAINED_CANDIDATE")
+            self.assertFalse(result[job_id]["request_identity_verified"])
+            self.assertFalse(result[job_id]["acceptance_bound"])
+            broken = manifest("d"*32)
+            result = shell_jobs._historical_manifest_candidates([job_id])
+            self.assertEqual(result[job_id]["state"], "MEMBERSHIP_CONFLICT")
+            (broken / "manifest.json").write_text("{}")
+            result = shell_jobs._historical_manifest_candidates([job_id])
+            self.assertEqual(result[job_id]["state"], "INDEX_INCOMPLETE")
+            self.assertFalse(result[job_id]["scan_complete"])
+
     def test_historical_evidence_page_keeps_legacy_absence_separate_from_success(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             for char, result in (("a", {"state": "interrupted", "remote_process_gone": True}),

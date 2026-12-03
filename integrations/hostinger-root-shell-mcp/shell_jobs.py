@@ -2240,6 +2240,50 @@ def _historical_batch_binding(job_id, data):
         return {"state": "BATCH_UNAVAILABLE", "reason": "batch_observation_unavailable"}
 
 
+def _historical_manifest_candidates(job_ids):
+    """Reverse-index retained manifests for jobs without a recorded batch.
+
+    Membership candidates do not establish original request identity or an
+    acceptance predicate. Incomplete discovery never certifies uniqueness.
+    """
+    wanted = set(job_ids)
+    if not wanted:
+        return {}
+    candidates = {job_id: [] for job_id in wanted}
+    complete = True
+    base = ROOT / "_batches"
+    try:
+        if base.is_symlink():
+            raise ValueError("invalid_batch_store")
+        directories = sorted(base.iterdir()) if base.exists() else []
+        for directory in directories:
+            try:
+                _batch_path(directory.name)
+            except BatchError:
+                continue
+            try:
+                if (directory.is_symlink() or not directory.is_dir()
+                        or (directory / "manifest.json").is_symlink()):
+                    raise ValueError("invalid_batch_directory")
+                manifest = _load_batch_manifest(directory.name)
+                for job_id in wanted.intersection(manifest["job_ids"]):
+                    candidates[job_id].append({"batch_id": directory.name,
+                        "request_sha256": manifest["request_sha256"],
+                        "member_count": len(manifest["job_ids"]),
+                        "bound_predicate_present": bool(manifest.get("effect_expectations", {}).get(
+                            "predicates", [None]*len(manifest["job_ids"]))[manifest["job_ids"].index(job_id)])})
+            except (OSError, ValueError, BatchError, KeyError, TypeError, IndexError):
+                complete = False
+    except (OSError, ValueError):
+        complete = False
+    return {job_id: {"state": "INDEX_INCOMPLETE" if not complete else
+                     "NO_RETAINED_CANDIDATE" if not matches else
+                     "UNIQUE_MEMBERSHIP_CANDIDATE" if len(matches) == 1 else "MEMBERSHIP_CONFLICT",
+                     "candidates": matches, "scan_complete": complete,
+                     "request_identity_verified": False, "acceptance_bound": False}
+            for job_id, matches in candidates.items()}
+
+
 def _historical_evidence_rows():
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -2311,7 +2355,13 @@ def _historical_evidence_rows():
     # expected effect merely because a batch digest exists.
     from adaptive_workflow import historical_effect_contexts
     contexts = historical_effect_contexts(rows)
+    candidates = _historical_manifest_candidates(row["job_id"] for row in rows
+        if row["historical_batch_binding"]["state"] == "NO_BATCH_RECORDED")
     for row in rows:
+        if row["job_id"] in candidates:
+            row["historical_manifest_candidates"] = candidates[row["job_id"]]
+            if candidates[row["job_id"]]["state"] == "MEMBERSHIP_CONFLICT":
+                row["next_evidence_route"] = "record_integrity_review"
         context = contexts.get(row["job_id"], row["historical_batch_binding"].get(
             "pre_dispatch_effect_context", {"state": "NO_BOUND_EXPECTATION"}))
         row["historical_effect_context"] = context
