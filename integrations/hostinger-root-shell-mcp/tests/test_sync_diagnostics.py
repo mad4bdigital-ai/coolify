@@ -15,7 +15,7 @@ def load_handler():
     source = Path(__file__).resolve().parents[1] / "server.py"
     tree = ast.parse(source.read_text(), filename=str(source))
     nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-             and node.name in ("exec_root_shell", "_root_shell_argv")]
+             and node.name in ("exec_root_shell", "_root_shell_argv", "_resolve_root_key")]
     for node in nodes:
         node.decorator_list = []
     namespace = {"__name__": "registry_sync_test", "asyncio": asyncio, "logging": logging,
@@ -46,6 +46,28 @@ class SyncDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(start.call_args.args[1][0]["capture_prefix"])
         self.assertIn("StrictHostKeyChecking=yes", start.call_args.args[1][0]["argv"])
         self.assertEqual(start.call_args.kwargs["request_identity"]["contract"], "registry.direct-root-shell.v1")
+
+    async def test_automatic_key_is_bound_at_admission_not_replay(self):
+        handler = load_handler()
+        with patch.object(shell_jobs, "replay_batch", return_value=None), patch.object(
+                shell_jobs, "start_batch", return_value=report()) as start, patch.object(
+                shell_jobs, "direct_result", return_value={"state": "completed", "exit_code": 0}):
+            result = await handler("true", request_id=ID)
+            self.assertEqual(result["job_id"], JOB)
+            self.assertEqual(start.call_args.args[1][0]["key_name"], "fixture")
+            self.assertEqual(start.call_args.kwargs["request_identity"]["key_name"], "")
+            start.reset_mock()
+            for keys, requested in (({}, ""), ({"a": Path("/a"), "b": Path("/b")}, ""),
+                                    ({"a": Path("/a")}, "missing")):
+                handler.__globals__["available_keys"] = lambda: keys
+                self.assertTrue((await handler("true", requested, request_id=ID))["selection_required"])
+            start.assert_not_called()
+        handler.__globals__["available_keys"] = lambda: self.fail("replay must not look up keys")
+        with patch.object(shell_jobs, "replay_batch", return_value=report()), patch.object(
+                shell_jobs, "start_batch") as start, patch.object(shell_jobs, "direct_result",
+                return_value={"state": "completed", "exit_code": 0}):
+            self.assertEqual((await handler("true", request_id=ID))["job_id"], JOB)
+            start.assert_not_called()
 
     async def test_reconnect_does_not_require_key_or_dispatch(self):
         handler = load_handler()

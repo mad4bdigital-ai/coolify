@@ -49,6 +49,19 @@ def available_keys() -> dict[str, Path]:
     }
 
 
+def _resolve_root_key(key_name, keys):
+    """Select only an existing root key; never substitute an explicit choice.
+
+    The mounted key inventory is scoped to the configured root VPS.
+    SSH authentication and pinned host verification remain mandatory.
+    """
+    if type(key_name) is not str:
+        return None
+    if key_name:
+        return key_name if key_name in keys else None
+    return next(iter(keys)) if len(keys) == 1 else None
+
+
 KNOWN_HOSTS = "/run/secrets/hostinger_known_hosts"
 MAX_OUTPUT = 256 * 1024
 
@@ -421,9 +434,10 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
         if verification is not None:
             return {"error": "verification_requires_request_id", "automatic_retry": False}
         keys = available_keys()
-        if key_name not in keys:
+        selected = _resolve_root_key(key_name, keys)
+        if selected is None:
             return {"selection_required": True, "choices": list(keys)}
-        return start(_root_shell_argv(command, keys[key_name]), timeout_seconds, key_name)
+        return start(_root_shell_argv(command, keys[selected]), timeout_seconds, selected)
     if not re.fullmatch(r"[0-9a-f]{32}", request_id):
         return {"error": "invalid_request_id"}
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
@@ -433,10 +447,11 @@ def start_shell_job(command: str, key_name: str = "", timeout_seconds: int = 360
         existing = replay_batch(request_id, identity, page_limit=1)
         if existing is None:
             keys = available_keys()
-            if key_name not in keys:
+            selected = _resolve_root_key(key_name, keys)
+            if selected is None:
                 return {"selection_required": True, "choices": list(keys), "request_id": request_id}
-            job = {"argv": _root_shell_argv(command, keys[key_name]),
-                   "timeout_seconds": timeout_seconds, "key_name": key_name}
+            job = {"argv": _root_shell_argv(command, keys[selected]),
+                   "timeout_seconds": timeout_seconds, "key_name": selected}
             start_batch(request_id, [job], request_identity=identity, page_limit=1)
         return recover_single_request(request_id)
     except BatchConflict as exc:
@@ -479,7 +494,8 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
     """Submit independent durable root SSH commands using existing mounted key choices.
 
     Each item has command and optional key_name and timeout_seconds. The key
-    defaults to default_key_name; use list_ssh_keys for available choices.
+    defaults to default_key_name, then the sole mounted root key if omitted.
+    Ambiguous or unavailable explicit choices require selection.
     Exact replay returns existing records; it never runs the commands again.
     Root commands can change or delete production data. No automatic retries.
     Batch members are independent and may execute concurrently, not in order.
@@ -512,13 +528,13 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
         for item in jobs:
             rejection = None
             command = item.get("command")
-            key_name = item.get("key_name", default_key_name)
+            key_name = _resolve_root_key(item.get("key_name", default_key_name), keys)
             timeout = item.get("timeout_seconds", default_timeout_seconds)
             if set(item) - {"command", "key_name", "timeout_seconds"}:
                 rejection = "invalid_shell_item"
             elif type(command) is not str or not command.strip() or "\x00" in command:
                 rejection = "invalid_shell_command"
-            elif type(key_name) is not str or key_name not in keys:
+            elif key_name is None:
                 rejection = "shell_key_selection_required"
             elif timeout is not None:
                 try:
@@ -1241,10 +1257,11 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
         report = await asyncio.to_thread(replay_batch, request_id, identity, page_limit=1)
         if report is None:
             keys = available_keys()
-            if key_name not in keys:
+            selected = _resolve_root_key(key_name, keys)
+            if selected is None:
                 return {"selection_required": True, "choices": list(keys)}
-            job = {"argv": _root_shell_argv(command, keys[key_name]),
-                   "timeout_seconds": timeout, "key_name": key_name, "capture_prefix": True}
+            job = {"argv": _root_shell_argv(command, keys[selected]),
+                   "timeout_seconds": timeout, "key_name": selected, "capture_prefix": True}
             report = await asyncio.to_thread(start_batch, request_id, [job],
                                              request_identity=identity, page_limit=1)
         item = report["items"][0]

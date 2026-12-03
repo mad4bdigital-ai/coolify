@@ -372,7 +372,7 @@ class RootShellBatchMCPTests(unittest.IsolatedAsyncioTestCase):
         import shlex
         source = Path(__file__).resolve().parents[1] / "server.py"
         tree = ast.parse(source.read_text(), filename=str(source))
-        names = {"_root_shell_argv", name}
+        names = {"_root_shell_argv", "_resolve_root_key", name}
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
         for node in nodes:
             node.decorator_list = []
@@ -406,6 +406,28 @@ class RootShellBatchMCPTests(unittest.IsolatedAsyncioTestCase):
             "shell_key_selection_required", "invalid_shell_command", "invalid_readback_timeout", "invalid_shell_item")])
         self.assertNotIn(jobs[0]["command"], str(start.call_args.kwargs["timing_contexts"]))
         self.assertEqual(start.call_args.kwargs["request_identity"]["contract"], "registry.root-shell-batch.v1")
+
+    async def test_automatic_key_resolution_for_single_and_batch(self):
+        single = self.root_handler("start_shell_job")
+        bulk = self.root_handler("start_shell_batch")
+        for handler in (single, bulk):
+            handler.__globals__["available_keys"] = lambda: {"discovered": Path("/fixture/key")}
+        with patch.object(shell_jobs, "start", return_value={}) as start:
+            single("true")
+            self.assertEqual(start.call_args.args[2], "discovered")
+            start.reset_mock()
+            self.assertTrue(single("true", "unavailable")["selection_required"])
+            start.assert_not_called()
+        with patch.object(shell_jobs, "replay_batch", return_value=None), \
+                patch.object(shell_jobs, "start_batch", return_value={}) as start, \
+                patch.object(shell_jobs, "recover_single_request", return_value={}):
+            single("true", request_id="a"*32)
+            self.assertEqual(start.call_args.args[1][0]["key_name"], "discovered")
+            self.assertEqual(start.call_args.kwargs["request_identity"]["key_name"], "")
+            await bulk("b"*32, [{"command": "true"}, {"command": "true", "key_name": "wrong"}])
+            self.assertEqual(start.call_args.args[1][0]["key_name"], "discovered")
+            self.assertEqual(start.call_args.args[1][1], {"rejection": "shell_key_selection_required"})
+            self.assertEqual(start.call_args.kwargs["request_identity"]["default_key_name"], "")
 
     async def test_exact_replay_precedes_key_lookup_and_dispatch(self):
         call = self.root_handler("start_shell_batch")

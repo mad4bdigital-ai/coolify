@@ -437,8 +437,8 @@ def _validate(tasks, max_parallel, readback_retries, catalog):
         if kind == "shell":
             if (not isinstance(args, dict) or set(args) - {"command", "key_name", "timeout_seconds"}
                     or type(args.get("command")) is not str or not args["command"].strip()
-                    or "\x00" in args["command"] or type(args.get("key_name")) is not str
-                    or not args["key_name"] or any(type(v) not in (str, int) for v in args.values())):
+                    or "\x00" in args["command"] or type(args.get("key_name", "")) is not str
+                    or any(type(v) not in (str, int) for v in args.values())):
                 raise ValueError("invalid_shell_args")
             # A process exit is not an acceptance condition for opaque writes.
             verification = task.get("verification")

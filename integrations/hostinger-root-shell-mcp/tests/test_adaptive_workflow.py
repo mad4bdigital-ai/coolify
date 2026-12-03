@@ -62,6 +62,16 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    def test_omitted_shell_key_preserves_independent_verification_requirement(self):
+        task = write("auto")
+        del task["args"]["key_name"]
+        self.create([task])
+        invalid = write("invalid")
+        del invalid["args"]["key_name"]
+        del invalid["verification"]
+        with self.assertRaisesRegex(ValueError, "shell_requires_independent_readback"):
+            self.create([invalid], plan_id="b" * 32)
+
     def test_capacity_respects_visible_process_headroom_without_fixed_limit(self):
         data = {"capacity_available": True, "free_bytes": 100, "required_free_bytes": 10,
                 "new_job_reservation_bytes": 10, "compute": {"effective_cpu_count": 8,
