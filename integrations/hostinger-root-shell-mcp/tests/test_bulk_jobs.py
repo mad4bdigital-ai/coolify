@@ -1138,14 +1138,22 @@ class BulkJobTests(unittest.TestCase):
                          count * batch_size)
         identifiers = [[item["job_id"] for item in report["items"]] for report in reports]
         self.assertEqual(len({job for row in identifiers for job in row}), count * batch_size)
+        admission_done = time.monotonic()
+        # Readiness hint only: every worker publishes result.json atomically.
+        # Never substitute file existence for the public evidence projection.
+        # Stop checking a ready path; the final assertions below independently
+        # read every batch, page, exit code, log stream and replay identity.
+        pending = {shell_jobs.ROOT / job_id / "result.json"
+                   for row in identifiers for job_id in row}
         deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            settled = [shell_jobs.batch_status(batch_id, limit=3) for batch_id, _ in batches]
-            if all(report["summary"]["execution_state_counts"]["COMPLETED"]
-                   + report["summary"]["execution_state_counts"]["FAILED_REPORTED"] == batch_size
-                   for report in settled):
-                break
-            time.sleep(.05)
+        readiness_cycles = 0
+        while pending and time.monotonic() < deadline:
+            readiness_cycles += 1
+            pending = {path for path in pending if not path.is_file()}
+            if pending:
+                time.sleep(.05)
+        self.assertFalse(pending, f"{len(pending)} worker receipts not published")
+        receipts_ready = time.monotonic()
 
         for batch_index, (batch_id, jobs) in enumerate(batches):
             report = shell_jobs.batch_status(batch_id, limit=3)
@@ -1172,7 +1180,8 @@ class BulkJobTests(unittest.TestCase):
                     chunks.append(page["text"])
                 self.assertEqual("".join(chunks), token + "x" * payload_size)
                 self.assertEqual(shell_jobs.read_log_page(job_id, "stderr")["text"], token + "end")
-                self.assertEqual(shell_jobs.status(job_id)["exit_code"], 3 if member % 4 == 0 else 0)
+                self.assertEqual(shell_jobs.status(job_id, include_logs=False)["exit_code"],
+                                 3 if member % 4 == 0 else 0)
             replay = shell_jobs.start_batch(batch_id, jobs)
             self.assertEqual([item["job_id"] for item in replay["items"]], observed_ids)
 
@@ -1180,7 +1189,11 @@ class BulkJobTests(unittest.TestCase):
                               if len(entry.name) == 32]), count * batch_size)
         print(f"bulk_local_stress: batches={count} workers={count * batch_size} "
               f"stdout_payload_bytes={count * batch_size * payload_size} "
-              f"elapsed_seconds={time.monotonic() - started:.3f}")
+              f"elapsed_seconds={time.monotonic() - started:.3f} "
+              f"admission_seconds={admission_done - started:.3f} "
+              f"receipt_wait_seconds={receipts_ready - admission_done:.3f} "
+              f"verification_seconds={time.monotonic() - receipts_ready:.3f} "
+              f"readiness_cycles={readiness_cycles}")
 
 
     def test_concurrent_inventory_workers_verify_fragments_and_isolate_corruption(self):
