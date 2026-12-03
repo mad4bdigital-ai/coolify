@@ -82,7 +82,12 @@ def main():
         network = project["networks"]["shell-private"]
         assert network["external"] is True and network["name"] == env["REGISTRY_PRIVATE_NETWORK"]
         assert all(not service.get("ports") for service in project["services"].values())
-    assert oauth["image"] == old["shell-oauth"]["image"]
+    assert oauth["build"] == old["shell-oauth"]["build"]
+    assert oauth["build"]["dockerfile"] == "gateway/Dockerfile"
+    assert oauth["healthcheck"] == old["shell-oauth"]["healthcheck"]
+    assert oauth["healthcheck"]["test"] == ["CMD", "/usr/local/bin/registry-gateway-health"]
+    assert oauth["environment"]["LISTEN_ADDR"] == ":8080"
+    assert oauth["environment"]["METRICS_ADDR"] == "127.0.0.1:9090"
     for project in (original, gateway):
         services = project["services"]
         gateway_service = services["shell-oauth"]

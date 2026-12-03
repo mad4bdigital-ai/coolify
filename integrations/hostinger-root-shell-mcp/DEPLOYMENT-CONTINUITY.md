@@ -181,3 +181,24 @@ and actual runtime diagnostics. The management connector returned an internal
 transport error during qualification; live deployment status and application
 acceptance remain unverified. No control-plane replacement or credentials
 are introduced by this handoff.
+
+
+### Gateway listener and readiness hardening
+
+The public authorization request still failed after the 20e6033 deployment
+reported backend and Redis healthy and OAuth started. Upstream OAuth proxy
+v2.1.0 image declares both 8080 and 9090; 9090 is a loopback-only metrics
+listener. Docker/provider fallback port selection therefore must not rely
+on that two-port image metadata. The gateway image now preserves the exact
+upstream executable and distroless nonroot base, declares only 8080,
+explicitly binds the public listener to :8080 and metrics to 127.0.0.1:9090.
+A static in-container probe requires 200 on /healthz and /readyz (the latter
+checks the replay store); no redirects or environment proxy are used.
+Both Compose topologies receive the same change, without modifying OAuth
+credentials, protected volume, Redis policy, public DNS or private networks.
+CI builds the envelope, tests the probe, verifies image metadata and proves
+a missing listener fails readiness. It does not prove the real Traefik
+route, OAuth consent flow or external connectivity. Runtime metadata is
+still unavailable through both MCP management channels; the live 502 root
+cause has not been established. A successful deploy must be followed by
+public health and OAuth discovery/readback before claiming recovery.

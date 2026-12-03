@@ -87,7 +87,9 @@ services:
     cap_drop: [ALL]
 
   shell-oauth:
-    image: ghcr.io/babs/mcp-auth-proxy:2.1.0
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
     restart: unless-stopped
     depends_on:
       shell-mcp:
@@ -96,6 +98,8 @@ services:
         condition: service_healthy
     environment:
       PROD_MODE: "true"
+      LISTEN_ADDR: ":8080"
+      METRICS_ADDR: "127.0.0.1:9090"
       # Non-expiring DCR client_id for long-lived ChatGPT MCP connections.
       # Does not change access/refresh token lifetimes or the OIDC identity gate.
       CLIENT_REGISTRATION_TTL: "0"
@@ -108,6 +112,12 @@ services:
       REDIS_URL: "redis://oauth-redis:6379/0"
     expose:
       - "8080"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/registry-gateway-health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
     # Share the existing Coolify ingress network explicitly, even when
     # the application-specific network is not attached to Traefik.
     # Only the authenticated gateway receives this explicit membership.

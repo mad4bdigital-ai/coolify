@@ -33,7 +33,16 @@ class TestOAuthClientRegistrationConfig(unittest.TestCase):
         self.assertNotIn("CLIENT_REGISTRATION_TTL", self.other_services)
 
     def test_proxy_version_supports_zero_as_never_expire(self):
-        self.assertIn("image: ghcr.io/babs/mcp-auth-proxy:2.1.0", self.service)
+        self.assertIn("dockerfile: gateway/Dockerfile", self.service)
+        dockerfile = (COMPOSE_PATH.parent / "gateway/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM ghcr.io/babs/mcp-auth-proxy:2.1.0 AS upstream", dockerfile)
+        self.assertEqual(re.findall(r"(?m)^EXPOSE (.*)$", dockerfile), ["8080"])
+        self.assertIn("COPY --from=upstream /usr/local/bin/mcp-auth-proxy", dockerfile)
+
+    def test_gateway_has_native_readiness_without_public_metrics(self):
+        self.assertIn('LISTEN_ADDR: ":8080"', self.service)
+        self.assertIn('METRICS_ADDR: "127.0.0.1:9090"', self.service)
+        self.assertIn('test: ["CMD", "/usr/local/bin/registry-gateway-health"]', self.service)
 
     def test_proxy_waits_for_backend_readiness(self):
         self.assertIn("shell-mcp:\n        condition: service_healthy", self.service)

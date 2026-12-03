@@ -118,6 +118,17 @@ jobs:
         run: INFRA_REGISTRY_FILE=./infrastructure-registry.example.json python -c 'import registry; assert registry.list_targets()["count"] == 4'
       - name: Build Registry container image
         run: docker build --tag registry-ci-smoke .
+      - name: Build authenticated gateway with native readiness probe
+        run: docker build -f gateway/Dockerfile --tag registry-gateway-ci-smoke .
+      - name: Verify gateway image routing and fail-closed readiness
+        run: |
+          set -eu
+          docker image inspect registry-gateway-ci-smoke --format '{{json .Config}}' | python -c 'import json,sys; c=json.load(sys.stdin); assert set(c["ExposedPorts"]) == {"8080/tcp"}; assert c["Entrypoint"] == ["/usr/local/bin/mcp-auth-proxy"]; assert c["User"] == "nonroot:nonroot"'
+          set +e
+          docker run --rm --network none --entrypoint /usr/local/bin/registry-gateway-health registry-gateway-ci-smoke
+          status=$?
+          set -e
+          test "$status" -eq 1
       - name: Verify installed MCP SDK and tool contracts in isolated image
         run: |
           docker run --rm --network none \
