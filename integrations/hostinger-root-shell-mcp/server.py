@@ -738,6 +738,11 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     An optional batch default overrides the operator's defaults; each item may override it.
     No shell commands, arbitrary paths, keys or write operations are accepted.
     """
+    return await _start_readback_batch(batch_id, operations, page_size, default_timeout_seconds)
+
+
+async def _start_readback_batch(batch_id, operations, page_size=100, default_timeout_seconds=None,
+                                *, historical_verification=None):
     from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, estimate_inventory_memory, batch_request_identity
     from remote_transport import (readback_operation_spec, readback_timeout_policy,
                                   resolve_readback_timeout, validate_readback_timeout,
@@ -759,6 +764,10 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
     try:
         existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=page_size)
         if existing is not None:
+            if historical_verification is not None:
+                from shell_jobs import _load_batch_manifest, _validate_historical_submission_replay
+                await asyncio.to_thread(_validate_historical_submission_replay,
+                    await asyncio.to_thread(_load_batch_manifest, batch_id), identity, historical_verification)
             return existing
         try:
             policy = readback_timeout_policy()
@@ -822,8 +831,10 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
                 jobs.append({"rejection": "readback_preflight_denied"})
         contexts = [{key: item[key] for key in required} if "rejection" not in job else None
                     for item, job in zip(operations, jobs)]
+        options = ({"historical_verification": historical_verification}
+                   if historical_verification is not None else {})
         return await asyncio.to_thread(start_batch, batch_id, jobs, request_identity=identity,
-                                       page_limit=page_size, timing_contexts=contexts)
+                                       page_limit=page_size, timing_contexts=contexts, **options)
     except BatchError as exc:
         return batch_error_response(exc, batch_id)
     except ValueError:
@@ -911,8 +922,8 @@ async def submit_historical_verification_batch(snapshot: str, selections: list[d
         prepare_historical_verification_batch, snapshot, selections, after, limit)
     if not apply or prepared["state"] != "PREPARED":
         return prepared
-    result = await start_readback_batch(prepared["verification_batch_id"], requests,
-                                        page_size=len(requests))
+    result = await _start_readback_batch(prepared["verification_batch_id"], requests,
+                                        page_size=len(requests), historical_verification=prepared)
     # Do not expose provider arguments or stream bodies through this interface.
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         return {**prepared, "state": "SUBMISSION_UNCONFIRMED"}
@@ -934,6 +945,16 @@ def assess_historical_verification_batch(snapshot: str, selections: list[dict],
     """
     from shell_jobs import assess_historical_verification_batch as assess
     return assess(snapshot, selections, verification_batch_id, after, limit)
+
+
+@server.tool()
+def recover_historical_verification_batch(verification_batch_id: str) -> dict:
+    """Read persisted historical verification associations and receipts by batch ID.
+
+    No current snapshot, provider I/O, historical command replay or claim release.
+    """
+    from shell_jobs import recover_historical_verification_batch as recover
+    return recover(verification_batch_id)
 
 
 @server.tool()

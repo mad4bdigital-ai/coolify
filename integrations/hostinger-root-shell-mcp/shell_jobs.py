@@ -6116,6 +6116,124 @@ def prepare_historical_verification_batch(snapshot, selections, after="", limit=
         return {**base, "reason": "verification_preparation_unavailable"}, []
 
 
+def _historical_verification_binding(batch_id, request_sha256, job_ids, groups, snapshot):
+    """Validate a redacted, ordered association independent of live group membership."""
+    def digest(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    if (not digest(snapshot) or not digest(request_sha256)
+            or not isinstance(groups, list) or not 1 <= len(groups) <= 64
+            or len(groups) != len(job_ids)):
+        raise ValueError("invalid_historical_verification_binding")
+    seen = set()
+    keys = []
+    for group in groups:
+        if (not isinstance(group, dict) or set(group) != {"group_sha256", "verification_request_sha256",
+                "expected_stdout_sha256", "operation", "job_ids"}
+                or not all(digest(group[k]) for k in ("group_sha256", "verification_request_sha256",
+                                                        "expected_stdout_sha256"))
+                or not isinstance(group["operation"], str) or not group["operation"]
+                or not isinstance(group["job_ids"], list) or not group["job_ids"]
+                or len(group["job_ids"]) > 1000):
+            raise ValueError("invalid_historical_verification_binding")
+        identity = {k: group[k] for k in ("verification_request_sha256", "expected_stdout_sha256", "operation")}
+        if _batch_request_digest(identity) != group["group_sha256"]:
+            raise ValueError("invalid_historical_verification_group")
+        keys.append(group["group_sha256"])
+        for original in group["job_ids"]:
+            _path(original)
+            if original in seen or original in job_ids:
+                raise ValueError("invalid_historical_verification_member")
+            seen.add(original)
+    if keys != sorted(set(keys)) or len(seen) > 1000:
+        raise ValueError("invalid_historical_verification_group_order")
+    if batch_id != _batch_request_digest(["registry.historical-verification-batch.v1",
+                                         groups, request_sha256])[:32]:
+        raise ValueError("invalid_historical_verification_batch_id")
+    record = {"contract": "registry.historical-verification-binding.v1", "batch_id": batch_id,
+              "request_sha256": request_sha256, "job_ids": job_ids, "groups": groups,
+              "selection_snapshot": snapshot}
+    return {**record, "binding_sha256": _batch_request_digest(record)}
+
+
+def _historical_submission_binding(batch_id, identity, job_ids, prepared):
+    """Internal admission only: validate each request against its selected group."""
+    if (_request_contract(identity) != "registry.scoped-readback-batch.v1"
+            or "default_timeout_seconds" in identity
+            or prepared["state"] != "PREPARED"
+            or prepared["verification_batch_id"] != batch_id
+            or prepared["request_sha256"] != _batch_request_digest(identity)):
+        raise ValueError("invalid_historical_verification_submission")
+    groups = prepared["groups"]
+    requests = identity["operations"]
+    if len(groups) != len(requests) or any(
+            request["operation"] != group["operation"]
+            or _batch_request_digest(batch_request_identity("readback", [request]))
+                != group["verification_request_sha256"]
+            for group, request in zip(groups, requests)):
+        raise ValueError("invalid_historical_verification_submission")
+    return _historical_verification_binding(batch_id, prepared["request_sha256"], job_ids,
+                                             groups, prepared["snapshot"])
+
+
+def _validate_historical_submission_replay(manifest, identity, prepared):
+    record = manifest.get("historical_verification_binding")
+    expected = _historical_submission_binding(manifest["batch_id"], identity,
+                                              manifest["job_ids"], prepared)
+    # Snapshot is the original observation at claim time; later equivalent
+    # selections must not rewrite it or attach to an unrelated older batch.
+    if record is None or any(record[k] != expected[k] for k in
+                            ("batch_id", "request_sha256", "job_ids", "groups")):
+        raise BatchError("historical_verification_binding_conflict")
+
+
+def recover_historical_verification_batch(verification_batch_id):
+    """Observe the original durable association without rediscovery or dispatch."""
+    base = {"contract": "registry.historical-verification-assessment.v1",
+            "state": "UNCONFIRMED", "verification_batch_id": verification_batch_id,
+            "items": [], "original_execution_verified": False,
+            "historical_effect_verified": False, "current_effect_verified": False,
+            "original_claim_released": False, "automatic_retry": False}
+    try:
+        manifest = _load_batch_manifest(verification_batch_id)
+        binding = manifest.get("historical_verification_binding")
+        if binding is None:
+            return {**base, "reason": "durable_verification_binding_unavailable"}
+        report = batch_status(verification_batch_id, limit=len(binding["groups"]))
+        if (report["pagination"]["total"] != len(binding["groups"])
+                or [item["job_id"] for item in report["items"]] != manifest["job_ids"]
+                or _load_batch_manifest(verification_batch_id) != manifest):
+            return {**base, "reason": "verification_receipt_identity_unconfirmed"}
+        return {**base, "state": "OBSERVED", "association_source": "immutable_verification_manifest",
+                "selection_snapshot": binding["selection_snapshot"],
+                "binding_sha256": binding["binding_sha256"],
+                "items": _historical_assessment_items(binding["groups"], report["items"])}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "reason": "verification_assessment_unavailable"}
+
+
+def _historical_assessment_items(groups, members):
+    items = []
+    for group, member in zip(groups, members):
+        evidence = member.get("execution_evidence") or {}
+        streams = evidence.get("complete_streams")
+        observed = None
+        if (member["admission"]["state"] == "submitted"
+                and evidence.get("execution_state") == "COMPLETED"
+                and evidence.get("receipt_state") == "AVAILABLE"
+                and evidence.get("local_streams_drained") is True
+                and _valid_stream_evidence(streams)):
+            observed = streams["stdout"]["sha256"]
+        items.append({"group_sha256": group["group_sha256"], "job_ids": group["job_ids"],
+                      "verification_job_id": member["job_id"],
+                      "state": ("RECEIPT_UNCONFIRMED" if observed is None else
+                                "OBSERVED_PREDICATE_MATCH" if observed == group["expected_stdout_sha256"]
+                                else "OBSERVED_PREDICATE_MISMATCH"),
+                      "observed_stdout_sha256": observed,
+                      "expected_stdout_sha256": group["expected_stdout_sha256"],
+                      "causal_relation_verified": False, "historical_order_verified": False})
+    return items
+
+
 def assess_historical_verification_batch(snapshot, selections, verification_batch_id, after="", limit=100):
     """Assess retained readback receipts without releasing the original claim."""
     base = {"contract": "registry.historical-verification-assessment.v1",
@@ -6143,26 +6261,8 @@ def assess_historical_verification_batch(snapshot, selections, verification_batc
         original_ids = {job_id for group in prepared["groups"] for job_id in group["job_ids"]}
         if original_ids.intersection(manifest["job_ids"]):
             return {**base, "reason": "verification_member_not_independent"}
-        items = []
-        for group, member in zip(prepared["groups"], report["items"]):
-            evidence = member.get("execution_evidence") or {}
-            streams = evidence.get("complete_streams")
-            observed = None
-            if (member["admission"]["state"] == "submitted"
-                    and evidence.get("execution_state") == "COMPLETED"
-                    and evidence.get("receipt_state") == "AVAILABLE"
-                    and evidence.get("local_streams_drained") is True
-                    and _valid_stream_evidence(streams)):
-                observed = streams["stdout"]["sha256"]
-            items.append({"group_sha256": group["group_sha256"], "job_ids": group["job_ids"],
-                          "verification_job_id": member["job_id"],
-                          "state": ("RECEIPT_UNCONFIRMED" if observed is None else
-                                    "OBSERVED_PREDICATE_MATCH" if observed == group["expected_stdout_sha256"]
-                                    else "OBSERVED_PREDICATE_MISMATCH"),
-                          "observed_stdout_sha256": observed,
-                          "expected_stdout_sha256": group["expected_stdout_sha256"],
-                          "causal_relation_verified": False, "historical_order_verified": False})
-        return {**base, "state": "OBSERVED", "items": items}
+        return {**base, "state": "OBSERVED",
+                "items": _historical_assessment_items(prepared["groups"], report["items"])}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {**base, "reason": "verification_assessment_unavailable"}
 
@@ -7077,6 +7177,12 @@ def _load_batch_manifest(batch_id):
                 raise ValueError("invalid_effect_expectation_binding")
         if "member_request_bindings" in manifest:
             _validate_member_request_bindings(manifest)
+        if "historical_verification_binding" in manifest:
+            record = manifest["historical_verification_binding"]
+            if (manifest.get("request_contract") != "registry.scoped-readback-batch.v1"
+                    or record != _historical_verification_binding(batch_id, manifest["request_sha256"],
+                        manifest["job_ids"], record["groups"], record["selection_snapshot"])):
+                raise ValueError("invalid_historical_verification_binding")
     except (ValueError, KeyError, TypeError, AttributeError):
         raise BatchError("invalid_batch_manifest") from None
     return manifest
@@ -7602,7 +7708,8 @@ def readback_duration_history(*, include_volume=False):
     return {key: [elapsed for _, elapsed in samples] for key, samples in history.items()}
 
 
-def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timing_contexts=None):
+def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timing_contexts=None,
+                historical_verification=None):
     """Internal admission for already-authorized, prepared job arguments.
 
     A caller must apply the existing operation authorization before calling.
@@ -7661,6 +7768,8 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
             manifest = _load_batch_manifest(batch_id)
             if manifest["request_sha256"] != digest:
                 raise BatchConflict(manifest, identity)
+            if historical_verification is not None:
+                _validate_historical_submission_replay(manifest, identity, historical_verification)
             return batch_status(batch_id, limit=page_limit)
         identifiers = [uuid.uuid4().hex for _ in jobs]
         expectation_record = {}
@@ -7671,8 +7780,11 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
             expectation_record["effect_expectations"] = _effect_expectation_manifest(
                 batch_id, digest, identifiers, identity["effect_expectations"])
         member_record = _member_request_bindings(batch_id, digest, identifiers, identity, jobs)
+        historical_record = (_historical_submission_binding(batch_id, identity, identifiers, historical_verification)
+                             if historical_verification is not None else None)
         _publish_batch_manifest(directory, {
             **expectation_record,
+            **({"historical_verification_binding": historical_record} if historical_record is not None else {}),
             **({"member_request_bindings": member_record} if member_record is not None else {}),
             "contract": "registry.durable-job-batch.v1",
             "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,

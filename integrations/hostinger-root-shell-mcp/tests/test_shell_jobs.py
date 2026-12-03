@@ -3194,6 +3194,38 @@ class DurableJobTests(unittest.TestCase):
             result = shell_jobs.assess_historical_verification_batch("0"*64, [], "d"*32)
             self.assertEqual(result["items"][0]["state"], "RECEIPT_UNCONFIRMED")
 
+    def test_durable_historical_binding_survives_source_discovery_loss(self):
+        args = {"target_id": "private-target", "scope_id": "private-scope", "operation": "core_version"}
+        identity = shell_jobs.batch_request_identity("readback", [args])
+        group = {"verification_request_sha256": shell_jobs._batch_request_digest(identity),
+                 "expected_stdout_sha256": "a"*64, "operation": "core_version"}
+        group = {**group, "group_sha256": shell_jobs._batch_request_digest(group), "job_ids": ["b"*32]}
+        digest = shell_jobs._batch_request_digest(identity)
+        batch_id = shell_jobs._batch_request_digest(["registry.historical-verification-batch.v1", [group], digest])[:32]
+        prepared = {"state": "PREPARED", "verification_batch_id": batch_id,
+                    "request_sha256": digest, "groups": [group], "snapshot": "c"*64}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            with patch.object(shell_jobs, "_admit_job", return_value={"state": "rejected", "error": "fixture"}):
+                shell_jobs.start_batch(batch_id, [{"argv": ["ssh", "fixture"], "timeout_seconds": 60,
+                    "key_name": "fixture", "private_home": True}], request_identity=identity,
+                    historical_verification=prepared)
+            manifest = shell_jobs._load_batch_manifest(batch_id)
+            self.assertNotIn("private", json.dumps(manifest))
+            binding = manifest["historical_verification_binding"]
+            self.assertEqual(binding["groups"], [group])
+            with patch.object(shell_jobs, "historical_evidence_page", side_effect=AssertionError("rediscovery")), \
+                    patch.object(shell_jobs, "_admit_job", side_effect=AssertionError("dispatch")):
+                result = shell_jobs.recover_historical_verification_batch(batch_id)
+                self.assertEqual(result["state"], "OBSERVED")
+                self.assertEqual(result["items"][0]["state"], "RECEIPT_UNCONFIRMED")
+                self.assertFalse(result["original_claim_released"])
+                shell_jobs._validate_historical_submission_replay(manifest, identity,
+                    {**prepared, "snapshot": "d"*64})
+            manifest["historical_verification_binding"]["groups"][0]["expected_stdout_sha256"] = "e"*64
+            shell_jobs._write(shell_jobs._batch_path(batch_id) / "manifest.json", manifest)
+            with self.assertRaises(shell_jobs.BatchError):
+                shell_jobs._load_batch_manifest(batch_id)
+
     def test_historical_verification_groups_require_same_bound_predicate(self):
         def row(job, request, expected, state="BOUND_PREDICATE_REVIEW"):
             return {"job_id": job, "historical_verification_plan": {

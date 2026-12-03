@@ -599,3 +599,16 @@ batch identity and complete retained member receipts. A matching digest is
 an observed predicate, not causal, current-effect or original execution
 proof. No claim release or settlement mutation is performed. Group membership
 changes require separate review rather than silently reusing a receipt.
+
+
+### Durable historical verification association
+
+Historical readback admission publishes a redacted group-to-member binding
+inside the existing atomic batch manifest before worker admission. The binding
+covers the original selection snapshot, deterministic batch identity, request
+hashes, historical member IDs and verifier member order. Ordinary readback
+submission cannot attach or overwrite this metadata. Exact historical replay
+requires the same association and preserves the first snapshot. Recovery by
+batch ID reads retained receipts without reconstructing the original group or
+requiring that the source jobs remain unresolved. No causal proof, original
+claim release, retry or historical effect settlement is inferred.
