@@ -1283,6 +1283,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     retention_reasons = {}
     publication_routes = {}
     publication_ages = []
+    scan_started = _admission_clock()
     for directory in _capacity_job_directories(exclude_job_id=exclude_job_id):
         metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
         observed_activity = None
@@ -1328,6 +1329,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             bucket["count"] += 1
             bucket["storage_reservation_bytes"] += budget
             bucket["memory_reservation_bytes"] += memory_budget
+    _admission_elapsed("reservation_scan", scan_started)
     needed = MIN_FREE_BYTES + reserved + requested
     result = {
         "free_bytes": free,
@@ -1349,7 +1351,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         "history_target": MAX_JOBS,
     }
     if include_compute or new_job_memory_bytes is not None:
+        compute_started = _admission_clock()
         compute = local_compute_capacity()
+        _admission_elapsed("compute_capacity", compute_started)
         available = compute["available_memory_bytes"]
         required = reserved_memory + (new_job_memory_bytes or 0)
         compute.update(pending_memory_reservation_bytes=reserved_memory,
@@ -2825,16 +2829,66 @@ def start(argv, timeout_seconds, key_name):
     return _admit_job(argv, timeout_seconds, key_name)
 
 
+# Opt-in process-local critical-path timings. Never used for admission.
+from contextvars import ContextVar
+
+_admission_profile = ContextVar("admission_profile", default=None)
+_admission_profile_lock = threading.Lock()
+_admission_profile_totals = {}
+_ADMISSION_STAGES = ("lock_wait", "locked_total", "retention", "capacity_total",
+                     "reservation_scan", "compute_capacity", "intent_persistence",
+                     "worker_spawn", "worker_registration")
+
+
+def _admission_clock():
+    return time.perf_counter_ns() if _admission_profile.get() is not None else None
+
+
+def _admission_elapsed(stage, start):
+    if start is not None:
+        profile = _admission_profile.get()
+        if profile is not None and stage in _ADMISSION_STAGES:
+            profile[stage] = profile.get(stage, 0) + max(0, time.perf_counter_ns() - start)
+
+
+def _publish_admission_profile(profile):
+    if profile is None:
+        return
+    with _admission_profile_lock:
+        for stage, elapsed in profile.items():
+            row = _admission_profile_totals.setdefault(stage, {"samples": 0, "total_ns": 0, "max_ns": 0})
+            row["samples"] += 1
+            row["total_ns"] += elapsed
+            row["max_ns"] = max(row["max_ns"], elapsed)
+
+
+def admission_profile_snapshot():
+    with _admission_profile_lock:
+        return {"contract": "registry.admission-critical-path.v1",
+                "scope": "opt_in_current_process", "stages": copy.deepcopy(_admission_profile_totals),
+                "nested_stages_not_additive": True, "execution_authorized": False,
+                "live_policy_changed": False}
+
+
 def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize admission across processes sharing this job volume. The
     # directory inode is stable and flock releases automatically on exit.
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    profile = {} if os.environ.get("SHELL_ADMISSION_PROFILE") == "1" else None
+    token = _admission_profile.set(profile)
     try:
+        started = _admission_clock()
         fcntl.flock(fd, fcntl.LOCK_EX)
+        _admission_elapsed("lock_wait", started)
+        locked = _admission_clock()
         return _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
     finally:
+        if "locked" in locals():
+            _admission_elapsed("locked_total", locked)
         os.close(fd)
+        _admission_profile.reset(token)
+        _publish_admission_profile(profile)
 
 
 def _effect_admission_context(job_id, batch_id, *, registered_readback=False, native=False):
@@ -2882,7 +2936,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     if effect_policy == "required" and effect_context == "OPAQUE_EFFECT_UNBOUND":
         return {"state": "rejected", "error": "independent_effect_expectation_required",
                 "automatic_retry": False}
+    started = _admission_clock()
     _prune()
+    _admission_elapsed("retention", started)
     reservation = None
     if inventory is not None and expected_payload_bytes is not None:
         # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
@@ -2895,7 +2951,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         capacity_options["new_job_reservation_bytes"] = reservation
     if inventory is not None and memory_reservation_bytes is not None:
         capacity_options["new_job_memory_bytes"] = memory_reservation_bytes
+    started = _admission_clock()
     capacity = resource_status(**capacity_options)
+    _admission_elapsed("capacity_total", started)
     if not capacity["capacity_available"]:
         return {"state": "rejected", "error": "insufficient_job_storage", "capacity": capacity}
     if capacity.get("compute", {}).get("memory_capacity_available") is False:
@@ -2917,6 +2975,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             proof_id = _resolve_systemd_backend(argv, key_name)
         except ValueError:
             return {"state": "rejected", "error": "systemd_readiness_unconfirmed"}
+    started = _admission_clock()
     job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
     directory.mkdir(mode=0o700)
@@ -2983,22 +3042,28 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     if batch_id is not None:
         metadata["batch_id"] = batch_id
     _write(directory / "status.json", metadata)
+    _admission_elapsed("intent_persistence", started)
+    started = _admission_clock()
     try:
         worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), job_id],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, start_new_session=True,
                                   close_fds=True, env={**os.environ, "SHELL_JOB_DIRECTORY": str(ROOT)})
     except OSError as exc:
+        _admission_elapsed("worker_spawn", started)
         # Popen did not return a worker. Preserve a diagnostic receipt instead
         # of leaving a queued record that appears to reserve storage forever.
         _publish_result(directory, {"state": "failed", "error": type(exc).__name__,
                                     "failure_stage": "worker_spawn",
                                     "worker_spawn_reported": False})
         return {"job_id": job_id, "state": "failed", "error": "worker_spawn_failed"}
+    _admission_elapsed("worker_spawn", started)
+    started = _admission_clock()
     try:
         (directory / "worker.pid").write_text(str(worker.pid))
     finally:
         _retain_worker(worker, job_id)
+        _admission_elapsed("worker_registration", started)
     return {"job_id": job_id, "state": "queued"}
 
 def direct_result(job_id):
