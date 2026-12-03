@@ -286,3 +286,60 @@ class ManagedResourceObservationTests(unittest.IsolatedAsyncioTestCase):
         result = await self.observe(session)
         self.assertEqual(result["resource_count"], 0)
         session.call_tool.assert_awaited_once_with("get_server_resources", {"uuid": "server"})
+
+
+
+class CoolifyCLIProviderTests(unittest.IsolatedAsyncioTestCase):
+    def receipt(self, stdout, **changes):
+        return {"request_id": "a"*32, "state": "completed", "exit_code": 0,
+                "output_state": "available", "stdout_truncated": False,
+                "execution_evidence": {"execution_state": "COMPLETED", "receipt_state": "AVAILABLE"},
+                "stdout": stdout, **changes}
+
+    async def test_explicit_cli_observation_reuses_existing_durable_authority(self):
+        import json
+        row = {"uuid": "app-one", "name": "Example", "status": "running:healthy", "git_branch": "main"}
+        execute = AsyncMock(return_value=self.receipt(json.dumps([row])))
+        result = await cp.observe_cli_applications(execute, "fixture", "a"*32)
+        execute.assert_awaited_once_with(cp.cli_inventory_command(), "fixture", 25, "a"*32)
+        self.assertEqual(result["state"], "OBSERVED")
+        self.assertEqual(result["applications"], [row])
+        self.assertFalse(result["authorization_inferred"])
+        self.assertFalse(result["mutation_performed"])
+        self.assertNotIn("--token", cp.cli_inventory_command())
+
+    async def test_unconfirmed_receipts_and_invalid_data_fail_closed(self):
+        for receipt in (self.receipt("[]", request_id="b"*32),
+                        self.receipt("[]", stdout_truncated=True),
+                        self.receipt("[]", exit_code=1),
+                        self.receipt("[{}]"),
+                        self.receipt("[]", execution_evidence={"execution_state": "UNKNOWN"})):
+            result = await cp.observe_cli_applications(AsyncMock(return_value=receipt), "fixture", "a"*32)
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            self.assertEqual(result["applications"], [])
+        execute = AsyncMock()
+        self.assertEqual((await cp.observe_cli_applications(execute, "fixture", "invalid"))["reason"], "invalid_request_id")
+        execute.assert_not_awaited()
+
+    def test_remote_projection_discards_non_inventory_fields(self):
+        import subprocess
+        import sys
+        import json
+        row = {"uuid": "app-one", "name": "Example", "status": "running", "git_branch": "main", "private_value": "fixture-only"}
+        result = subprocess.run([sys.executable, "-c", cp._CLI_PROJECTION], input=json.dumps([row]),
+                                text=True, capture_output=True, check=True)
+        self.assertNotIn("fixture-only", result.stdout)
+        self.assertEqual(cp.cli_inventory_projection(result.stdout)[0]["uuid"], "app-one")
+        bad = subprocess.run([sys.executable, "-c", cp._CLI_PROJECTION],
+                             input=json.dumps({"data": [row], "next_cursor": "next"}),
+                             text=True, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_no_route_switch_for_denial_or_uncertain_failure(self):
+        for reason in ("provider_authentication_or_access_denied", "provider_rate_limited",
+                       "provider_unavailable", "provider_token_missing", "provider_discovery_failed"):
+            self.assertEqual(cp.cli_route_hint({"reason": reason})["state"], "NOT_SELECTED")
+        hint = cp.cli_route_hint({"reason": "provider_endpoint_not_configured"})
+        self.assertEqual(hint["state"], "EXPLICIT_ROOT_AUTHORITY_REQUIRED")
+        self.assertFalse(hint["automatic_fallback"])
+        self.assertFalse(hint["live_readiness_verified"])

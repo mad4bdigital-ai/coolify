@@ -389,3 +389,92 @@ async def observe_server_resources(server_uuid):
     return {**base, "state": "OBSERVED", "server_uuid": server_uuid,
             "resources": resources, "resource_count": len(resources),
             "observation_sha256": _digest({"server_uuid": server_uuid, "resources": resources})}
+
+
+# Explicit root-authorized route. It is not an escalation path for the
+# optional MCP provider and is never selected by its readback adapter.
+CLI_CONTRACT = "registry.coolify-cli-application-inventory.v1"
+_CLI_PROJECTION = """import json, sys
+value = json.load(sys.stdin)
+if isinstance(value, dict):
+    if any(k in value for k in ("_pagination", "next_cursor", "nextCursor", "links", "meta")):
+        raise ValueError("cli_inventory_pagination_unsupported")
+    value = value.get("data")
+if not isinstance(value, list):
+    raise ValueError("cli_inventory_invalid")
+rows = []
+for row in value:
+    if not isinstance(row, dict):
+        raise ValueError("cli_inventory_invalid")
+    rows.append({k: row.get(k) for k in ("uuid", "name", "status", "git_branch")})
+print(json.dumps(rows, separators=(",", ":")))
+"""
+# No caller URL, token, context, flags or executable text. Keep the projection
+# on the remote host so unrelated configuration does not enter durable logs.
+def cli_inventory_command():
+    import shlex
+    return "bash -o pipefail -c " + shlex.quote(
+        "coolify app list --format json | python3 -c " + shlex.quote(_CLI_PROJECTION))
+
+
+def cli_inventory_projection(raw):
+    rows = json.loads(raw)
+    if not isinstance(rows, list):
+        raise ValueError("cli_inventory_invalid")
+    items = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"uuid", "name", "status", "git_branch"}:
+            raise ValueError("cli_inventory_invalid")
+        identity = row["uuid"]
+        if (not isinstance(identity, str) or not UUID.fullmatch(identity)
+                or identity in items):
+            raise ValueError("cli_inventory_identity_invalid")
+        if any(not isinstance(row[key], str) or not row[key] for key in ("name", "status")):
+            raise ValueError("cli_inventory_invalid")
+        if row["git_branch"] is not None and not isinstance(row["git_branch"], str):
+            raise ValueError("cli_inventory_invalid")
+        items[identity] = row
+    return [items[key] for key in sorted(items)]
+
+
+async def observe_cli_applications(execute, key_name, request_id):
+    base = {"contract": CLI_CONTRACT, "provider": "coolify", "route": "explicit_root_ssh_cli",
+            "state": "UNAVAILABLE", "applications": [], "mutation_performed": False,
+            "automatic_retry": False, "authorization_inferred": False,
+            "scope": "configured_cli_context_inventory"}
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return {**base, "reason": "invalid_request_id"}
+    base["request_id"] = request_id
+    try:
+        result = await execute(cli_inventory_command(), key_name, 25, request_id)
+    except Exception:
+        return {**base, "reason": "cli_execution_unconfirmed"}
+    for field in ("job_id", "batch_id", "selection_required", "choices"):
+        if field in result:
+            base[field] = result[field]
+    evidence = result.get("execution_evidence") or {}
+    if (result.get("request_id") != request_id
+            or result.get("state") != "completed"
+            or type(result.get("exit_code")) is not int or result["exit_code"] != 0
+            or result.get("output_state") != "available"
+            or result.get("stdout_truncated") is not False
+            or evidence.get("execution_state") != "COMPLETED"
+            or evidence.get("receipt_state") != "AVAILABLE"):
+        return {**base, "reason": "cli_execution_unconfirmed"}
+    try:
+        items = cli_inventory_projection(result.get("stdout"))
+    except (ValueError, TypeError):
+        return {**base, "reason": "cli_inventory_invalid"}
+    return {**base, "state": "OBSERVED", "applications": items,
+            "application_count": len(items),
+            "observation_sha256": _digest(items)}
+
+
+def cli_route_hint(native_observation):
+    """Describe a separate route, never initiate it or override a denial."""
+    reason = native_observation.get("reason")
+    if reason == "provider_endpoint_not_configured":
+        return {"state": "EXPLICIT_ROOT_AUTHORITY_REQUIRED",
+                "tool": "get_root_coolify_application_inventory",
+                "automatic_fallback": False, "live_readiness_verified": False}
+    return {"state": "NOT_SELECTED", "automatic_fallback": False}

@@ -963,8 +963,9 @@ async def _submit_native_workflow_batch(batch_id, operations):
 @server.tool()
 async def get_coolify_provider_capabilities() -> dict:
     """Discover compatible read-only Coolify schemas from an optional configured provider."""
-    from coolify_provider import discover
-    return await discover()
+    from coolify_provider import discover, cli_route_hint
+    result = await discover()
+    return {**result, "cli_route": cli_route_hint(result)}
 
 
 @server.tool()
@@ -1306,6 +1307,18 @@ async def exec_root_shell(command: str, key_name: str = "", timeout_seconds: int
         # Do not disclose command text, raw errors, credentials or paths.
         logger.error("exec_root_shell failure stage=%s exception_type=%s", stage, type(exc).__name__)
         return {"error": "execution_state_unconfirmed", "request_id": request_id, "automatic_retry": False}
+
+
+@server.tool()
+async def get_root_coolify_application_inventory(request_id: str, key_name: str = "") -> dict:
+    """Explicit root SSH observation of the configured Coolify CLI context.
+
+    Uses the existing durable shell authority and a fixed projected read.
+    Not an automatic fallback for MCP authorization failures. No credentials,
+    context overrides, arbitrary CLI arguments or mutations are accepted.
+    """
+    from coolify_provider import observe_cli_applications
+    return await observe_cli_applications(exec_root_shell, key_name, request_id)
 
 
 @server.tool()
