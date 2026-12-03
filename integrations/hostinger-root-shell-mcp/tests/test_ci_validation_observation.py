@@ -31,6 +31,16 @@ class CIValidationObservationTests(unittest.TestCase):
         self.assertEqual(len(result.observations), 2)
         self.assertTrue(all(r["state"] == "PASS" for r in result.observations.values()))
 
+    def test_slowest_observations_are_bounded_and_sorted(self):
+        records = {"test_fixture.Case.test_" + str(i): {"state": "PASS", "elapsed_ns": i}
+                   for i in range(30)}
+        report = build_observation({}, {}, records, len(records), True)
+        self.assertEqual(len(report["slowest_tests"]), 20)
+        self.assertEqual([row["elapsed_ns"] for row in report["slowest_tests"]],
+                         list(range(29, 9, -1)))
+        self.assertEqual(report["tests_run"], 30)
+        self.assertEqual(report["state"], "OBSERVED_PASS")
+
     def test_exact_context_is_only_review_candidate(self):
         context = {"source_sha256": "a", "python": "fixture"}
         report = build_observation(context, context, {"test_example.Fixture.test_one":
