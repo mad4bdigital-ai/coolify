@@ -3116,6 +3116,28 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
             self.assertEqual(result["catalog_context"]["family"], "wpcli")
 
+    def test_historical_verification_groups_require_same_bound_predicate(self):
+        def row(job, request, expected, state="BOUND_PREDICATE_REVIEW"):
+            return {"job_id": job, "historical_verification_plan": {
+                        "state": state, "historical_predicate_bound": True,
+                        "verification_request_sha256": request},
+                    "historical_effect_context": {"state": "BOUND_READBACK_EXPECTATION",
+                        "verification_operation": "core_version", "verification_request_sha256": request,
+                        "expected_stdout_sha256": expected}}
+        rows = [row("a"*32, "1"*64, "2"*64), row("b"*32, "1"*64, "2"*64),
+                row("c"*32, "1"*64, "3"*64), row("d"*32, "4"*64, "2"*64),
+                row("e"*32, "1"*64, "2"*64, "INTEGRITY_REVIEW_REQUIRED"),
+                row("f"*32, "1"*64, "2"*64, "RETAINED_RECEIPT_RECOVERY_FIRST")]
+        result = shell_jobs._historical_verification_groups(rows)
+        self.assertEqual(result["group_count"], 3)
+        self.assertEqual(result["grouped_member_count"], 4)
+        self.assertEqual(result["ungrouped_member_count"], 2)
+        self.assertEqual(sorted(len(group["job_ids"]) for group in result["groups"]), [1, 1, 2])
+        self.assertFalse(result["execution_authorized"])
+        self.assertFalse(result["receipt_reuse_authorized"])
+        self.assertFalse(result["historical_effect_verified"])
+        self.assertEqual(shell_jobs._historical_verification_groups([])["group_count"], 0)
+
     def test_historical_parameterized_readback_and_root_batches(self):
         import hashlib
         from remote_transport import _template_meta_command, _file_sha256_command

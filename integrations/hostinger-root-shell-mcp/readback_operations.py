@@ -111,6 +111,12 @@ def inspect_readback_request_contract(request, default_timeout_seconds=None):
             "registered_contract": context, "authorization_verified": False}
 
 
+def historical_readback_parameters(operation, candidates):
+    """Adapter facade for bounded historical parameter discovery."""
+    from remote_transport import historical_readback_parameters as resolve
+    return resolve(operation, candidates)
+
+
 def acceptance_contract_context(operation):
     """Local registered contract descriptor, independent of timeout policy."""
     from remote_transport import readback_operation_spec

@@ -4981,7 +4981,7 @@ def _historical_shell_candidates(payload):
 
 
 def _historical_scoped_request(data, payload):
-    from remote_transport import historical_readback_parameters
+    from readback_operations import historical_readback_parameters
     context = data["readback_timing_context"]
     params = historical_readback_parameters(context["operation"], _historical_shell_candidates(payload))
     if params is None:
@@ -6002,6 +6002,47 @@ def release_inventory_manifest(fence_id, candidate_sha, transaction_id, snapshot
         return {**base, "reason": "manifest_integrity_or_observation_unavailable"}
 
 
+def _historical_verification_groups(rows):
+    """Group only matching immutable predicates, not matching operation names.
+
+    Groups are advisory work items, not authorization, receipt reuse, or
+    claims that a new observation establishes a historical effect.
+    """
+    from collections import Counter
+    groups = {}
+    counts = Counter()
+    for row in rows:
+        plan = row.get("historical_verification_plan", {})
+        state = plan.get("state", "PLAN_UNAVAILABLE")
+        counts[state] += 1
+        if state != "BOUND_PREDICATE_REVIEW" or not plan.get("historical_predicate_bound"):
+            continue
+        context = row.get("historical_effect_context", {})
+        request = context.get("verification_request_sha256")
+        expected = context.get("expected_stdout_sha256")
+        operation = context.get("verification_operation")
+        if (context.get("state") != "BOUND_READBACK_EXPECTATION"
+                or request != plan.get("verification_request_sha256")
+                or not all(isinstance(value, str) and len(value) == 64
+                           and all(c in "0123456789abcdef" for c in value)
+                           for value in (request, expected))
+                or not isinstance(operation, str) or not operation):
+            continue
+        identity = {"verification_request_sha256": request,
+                    "expected_stdout_sha256": expected, "operation": operation}
+        group_id = _batch_request_digest(identity)
+        group = groups.setdefault(group_id, {"group_sha256": group_id, **identity, "job_ids": []})
+        group["job_ids"].append(row["job_id"])
+    grouped = sum(len(group["job_ids"]) for group in groups.values())
+    return {"contract": "registry.historical-verification-grouping.v1",
+            "scope": "returned_snapshot_page", "state_counts": dict(counts),
+            "member_count": len(rows), "grouped_member_count": grouped,
+            "ungrouped_member_count": len(rows) - grouped,
+            "group_count": len(groups), "groups": [groups[key] for key in sorted(groups)],
+            "execution_authorized": False, "receipt_reuse_authorized": False,
+            "historical_effect_verified": False, "automatic_retry": False}
+
+
 def historical_evidence_page(after="", limit=100, snapshot=""):
     """Optimistically validate a complete projection and bind every page to it.
 
@@ -6041,7 +6082,8 @@ def historical_evidence_page(after="", limit=100, snapshot=""):
     return {**base, "state": "OBSERVED", "items": page,
             "next_after": page[-1]["job_id"] if len(rows) > limit else None,
             "snapshot": token, "snapshot_consistent": not after or bool(snapshot),
-            "snapshot_total": len(first)}
+            "snapshot_total": len(first),
+            "verification_grouping": _historical_verification_groups(page)}
 
 
 

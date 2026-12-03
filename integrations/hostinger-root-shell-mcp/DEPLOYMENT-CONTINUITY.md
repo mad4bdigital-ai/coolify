@@ -563,3 +563,14 @@ candidate by its recorded timing hash, then requires the complete ordered batch
 request digest including defaults and retained predicates. No candidate is run,
 returned verbatim, or used as new authority. Missing templates, unknown wrapper
 shapes, unavailable inputs, and unmatched hashes remain unresolved.
+
+
+### Historical verification grouping
+
+The existing snapshot-bound historical evidence endpoint now projects groups
+within the returned page. Only matching bound request and expected stdout
+hashes may share a planning group. Different scopes or predicates remain
+separate even when operation names match. Receipt recovery and integrity
+review take priority. Grouping is advisory and grants no execution, receipt
+reuse, or settlement authority. Parameter reconstruction uses the registered
+readback facade, preserving the core/application dependency boundary.
