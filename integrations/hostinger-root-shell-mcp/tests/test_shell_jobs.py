@@ -111,7 +111,10 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(len(children), 1)
             self.assertIsNotNone(children[0].returncode)
             self.assertFalse((job / "local-drain.json").exists())
-            self.assertEqual(json.loads((job / "result.json").read_text())["state"], "failed")
+            result = json.loads((job / "result.json").read_text())
+            self.assertEqual(result["state"], "failed")
+            self.assertEqual(result["worker_failure_observation"]["stage"], "initialize_stream_selector")
+            self.assertTrue(result["worker_failure_observation"]["child_started"])
 
     def test_owned_worker_reaper_collects_real_child_without_signalling(self):
         import subprocess
@@ -1541,13 +1544,27 @@ class DurableJobTests(unittest.TestCase):
             job.mkdir()
             (job / "status.json").write_text(json.dumps({"state": "queued"}))
             (job / "input.json").write_text(json.dumps({"argv": ["fixture"], "timeout": 1}))
-            with patch.object(shell_jobs.subprocess, "Popen", side_effect=OSError("fixture")):
+            import errno
+            with patch.object(shell_jobs.subprocess, "Popen", side_effect=OSError(errno.EMFILE, "private fixture")):
                 shell_jobs.run_worker(job.name)
             result = shell_jobs.status(job.name)
             self.assertEqual(result["failure_stage"], "worker_runtime")
+            observation = shell_jobs._project_worker_failure(result)
+            self.assertEqual(observation["stage"], "spawn_ssh_child")
+            self.assertEqual(observation["errno_name"], "EMFILE")
+            self.assertFalse(observation["child_started"])
+            self.assertNotIn("private fixture", json.dumps(observation))
             self.assertFalse(result["local_worker_exit_verified"])
             self.assertEqual(result["outcome"]["category"], "WORKER_FAILURE")
             self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
+
+    def test_worker_failure_projection_does_not_invent_legacy_detail(self):
+        self.assertEqual(shell_jobs._project_worker_failure({"failure_stage": "worker_runtime"}),
+                         {"state": "HISTORICAL_DETAIL_UNAVAILABLE"})
+        self.assertEqual(shell_jobs._project_worker_failure({}), {"state": "NOT_APPLICABLE"})
+        invalid = shell_jobs._worker_failure_observation(OSError(), "private command", False)
+        self.assertEqual(shell_jobs._project_worker_failure({"failure_stage": "worker_runtime",
+            "worker_failure_observation": invalid}), {"state": "INVALID_OBSERVATION"})
 
     def test_job_diagnostics_reports_conflicting_records(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):

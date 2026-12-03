@@ -2284,6 +2284,30 @@ def _historical_manifest_candidates(job_ids):
             for job_id, matches in candidates.items()}
 
 
+def _project_worker_failure(data):
+    observation = data.get("worker_failure_observation")
+    stages = {"resolve_ssh_argv", "spawn_ssh_child", "publish_child_identity",
+              "initialize_stream_state", "initialize_stream_selector", "publish_stream_tail",
+              "observe_child", "pipe_drain_deadline", "wait_stream_ready", "read_stream",
+              "wait_child_exit", "publish_local_drain", "publish_direct_prefix",
+              "publish_execution_receipt"}
+    if data.get("failure_stage") != "worker_runtime":
+        return {"state": "NOT_APPLICABLE"}
+    if not isinstance(observation, dict) or observation.get("contract") != "registry.worker-failure-observation.v1":
+        return {"state": "HISTORICAL_DETAIL_UNAVAILABLE"}
+    import errno
+    number = observation.get("errno")
+    code = errno.errorcode.get(number) if type(number) is int else None
+    if (observation.get("stage") not in stages or type(observation.get("child_started")) is not bool
+            or (number is not None and code is None) or observation.get("errno_name") != code
+            or observation.get("remote_execution_verified") is not False
+            or observation.get("automatic_retry") is not False):
+        return {"state": "INVALID_OBSERVATION"}
+    return {"state": "OBSERVED", "stage": observation["stage"], "errno": number,
+            "errno_name": code, "child_started": observation["child_started"],
+            "remote_execution_verified": False, "automatic_retry": False}
+
+
 def _historical_evidence_rows():
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -2344,6 +2368,7 @@ def _historical_evidence_rows():
                      "local_receipt_state": evidence.get("local_receipt_state", receipt),
                      "remote_receipt_capable": receipt_capable,
                      "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
+                     "worker_failure_observation": _project_worker_failure(data),
                      "local_streams_drained": evidence.get("local_streams_drained") is True,
                      "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
                      "tracked_process_observation": tracking,
@@ -2976,6 +3001,17 @@ def _kill_owned_child(proc):
         pass
 
 
+def _worker_failure_observation(exc, stage, child_started):
+    """Bounded, non-secret failure location and OS classification."""
+    import errno
+    number = getattr(exc, "errno", None) if isinstance(exc, OSError) else None
+    code = errno.errorcode.get(number) if type(number) is int else None
+    return {"contract": "registry.worker-failure-observation.v1",
+            "stage": stage, "errno": number if code else None, "errno_name": code,
+            "child_started": child_started, "remote_execution_verified": False,
+            "automatic_retry": False}
+
+
 def run_worker(job_id):
     directory = _path(job_id)
     payload = json.loads((directory / "input.json").read_text())
@@ -2998,19 +3034,25 @@ def run_worker(job_id):
         return
     proc = None
     selector = None
+    stage = "resolve_ssh_argv"
     try:
         # Drain both pipes continuously; only the bounded tail is retained.
         # Atomic replacement prevents truncating an inode held open by the child.
         from ssh_binding import pooled_worker_argv
-        proc = subprocess.Popen(pooled_worker_argv(payload["argv"]), stdout=subprocess.PIPE,
+        argv = pooled_worker_argv(payload["argv"])
+        stage = "spawn_ssh_child"
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
+        stage = "publish_child_identity"
         (directory / "child.pid").write_text(str(proc.pid))
+        stage = "initialize_stream_state"
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
         capture_prefix = payload.get("capture_prefix") is True
         prefixes = {name: bytearray() for name in buffers} if capture_prefix else {}
         totals = {name: 0 for name in buffers}
         digests = {name: hashlib.sha256() for name in buffers}
         dirty = set(buffers)
+        stage = "initialize_stream_selector"
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
@@ -3020,6 +3062,8 @@ def run_worker(job_id):
         last_flush = 0.0
 
         def flush():
+            nonlocal stage
+            stage = "publish_stream_tail"
             # Publish each stream initially, then only after new input.
             # Idle polling must not repeatedly replace unchanged log files.
             for name in tuple(dirty):
@@ -3031,6 +3075,7 @@ def run_worker(job_id):
 
         try:
             while True:
+                stage = "observe_child"
                 now = time.monotonic()
                 exited = proc.poll() is not None
                 if exited and not selector.get_map():
@@ -3046,8 +3091,11 @@ def run_worker(job_id):
                     # observed. Once the leader is reaped, its PID/group may
                     # be reused; do not signal that stale group identifier.
                     flush()
+                    stage = "pipe_drain_deadline"
                     raise TimeoutError("local_pipe_drain_incomplete")
+                stage = "wait_stream_ready"
                 for key, _ in selector.select(timeout=.1):
+                    stage = "read_stream"
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
                         selector.unregister(key.fileobj)
@@ -3066,11 +3114,13 @@ def run_worker(job_id):
                 if time.monotonic() - last_flush >= .25:
                     flush()
                     last_flush = time.monotonic()
+            stage = "wait_child_exit"
             proc.wait()
             flush()
         finally:
             selector.close()
             selector = None
+        stage = "publish_local_drain"
         # Publish independent local I/O evidence after the final flush. It does
         # not replace the first execution receipt (including cancellation).
         _write(directory / "local-drain.json", {
@@ -3086,19 +3136,23 @@ def run_worker(job_id):
         result = {"state": "timed_out" if timed_out else ("completed" if proc.returncode == 0 else "failed"),
                   "exit_code": proc.returncode}
         if capture_prefix:
+            stage = "publish_direct_prefix"
             for name, prefix in prefixes.items():
                 path = directory / (name + ".prefix")
                 temporary = directory / (name + ".prefix.next")
                 temporary.write_bytes(prefix)
                 os.replace(temporary, path)
             result["direct_output_bytes"] = totals
+        stage = "publish_execution_receipt"
         _publish_result(directory, result)
     except Exception as exc:
+        failure = _worker_failure_observation(exc, stage, proc is not None)
         # Do not claim EOF or remote settlement on exceptional cleanup.
         if proc is not None:
             _kill_owned_child(proc)
         _publish_result(directory, {"state": "failed", "error": type(exc).__name__,
                                     "failure_stage": "worker_runtime",
+                                    "worker_failure_observation": failure,
                                     "local_worker_exit_verified": False})
     finally:
         if selector is not None:
