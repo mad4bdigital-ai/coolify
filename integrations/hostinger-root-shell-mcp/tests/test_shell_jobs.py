@@ -1662,6 +1662,27 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["outcome"]["category"], "SSH_EXIT_UNCERTAIN")
             self.assertTrue(result["outcome"]["independent_readback_required"])
 
+    def test_capacity_discovery_ignores_foreign_files_and_directory_links(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            job = root / ("a" * 32)
+            job.mkdir()
+            (root / ("b" * 32)).symlink_to(job, target_is_directory=True)
+            (root / ("c" * 32)).write_text("not a job")
+            (root / "_batches").mkdir()
+            self.assertEqual(list(shell_jobs._capacity_job_directories()), [job])
+            self.assertEqual(list(shell_jobs._capacity_job_directories(exclude_job_id=job.name)), [])
+
+    def test_prune_below_threshold_never_reads_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "MAX_JOBS", 2):
+            root = Path(tmp)
+            for name in ("a" * 32, "b" * 32):
+                (root / name).mkdir()
+            with patch.object(Path, "read_text", side_effect=AssertionError("unexpected receipt read")):
+                shell_jobs._prune()
+            self.assertEqual(len(list(root.iterdir())), 2)
+
     def test_prune_preserves_unresolved_and_foreign_directories(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs, "MAX_JOBS", 2):
