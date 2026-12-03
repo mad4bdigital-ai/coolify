@@ -17,6 +17,7 @@ from mcp.server.fastmcp import FastMCP
 from starlette.responses import JSONResponse
 from transport_diagnostics import TransportDiagnostics, durable_transport_evidence
 from registry import inventory_response
+from shell_jobs import fence_direct_call
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
@@ -99,16 +100,19 @@ def list_infrastructure_targets(environment: str = "", kind: str = "") -> dict:
     return inventory_response(environment=environment, kind=kind)
 
 @server.tool()
+@fence_direct_call
 async def probe_registered_target(target_id: str, timeout_seconds: int = 5) -> dict:
     """Check reachability of a registered infrastructure endpoint."""
     return await check_reachability(target_id, timeout_seconds)
 
 @server.tool()
+@fence_direct_call
 async def probe_registered_https(target_id: str) -> dict:
     """Check HTTPS reachability for registered web endpoints."""
     return await check_https_api(target_id)
 
 @server.tool()
+@fence_direct_call
 async def authenticate_registered_ssh(target_id: str) -> dict:
     """Verify a pre-enrolled external SSH account with pinned host key.
 
@@ -118,6 +122,7 @@ async def authenticate_registered_ssh(target_id: str) -> dict:
     return await probe_authenticated_ssh(target_id)
 
 @server.tool()
+@fence_direct_call
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
     """Execute a bounded readback on an explicitly enrolled site scope.
 
@@ -129,18 +134,21 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
     return await scoped_remote_exec(target_id, scope_id, operation, filename)
 
 @server.tool()
+@fence_direct_call
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
     """Read Staging core version or exact Elementor template meta SHA-256. No arbitrary CLI arguments."""
     return await scoped_wpcli(target_id, scope_id, operation, post_id)
 
 
 @server.tool()
+@fence_direct_call
 async def remote_discover_row_tables(target_id: str, scope_id: str, after: str = "") -> dict:
     """List eligible InnoDB tables and primary keys in an enrolled database. Resume with next_table."""
     return await discover_row_tables(target_id, scope_id, after)
 
 
 @server.tool()
+@fence_direct_call
 async def remote_read_row_page(target_id: str, scope_id: str, table: str, after: dict[str, str],
                                limit: int = 25, include_values: bool = False) -> dict:
     """Read enrolled table keys and digests in primary-key order. Pass next_key as after for the next page."""
@@ -148,6 +156,7 @@ async def remote_read_row_page(target_id: str, scope_id: str, table: str, after:
 
 
 @server.tool()
+@fence_direct_call
 async def remote_reconcile_row(target_id: str, scope_id: str, table: str, key: dict[str, str],
                                operation: str, expected: str, values: dict[str, str | None]) -> dict:
     """Inspect, insert, update or delete one row of an enrolled InnoDB table by its full primary key."""
@@ -158,6 +167,7 @@ _CHUNK_WORKSPACE = Path(os.environ.get("MIGRATION_CHUNK_WORKSPACE", "/var/lib/ma
 
 
 @server.tool()
+@fence_direct_call
 async def discover_row_reconciliation_workflow(target_id: str, scope_id: str,
                                                desired_rows: list[dict], plan_id: str = "",
                                                max_parallel: int | None = None) -> dict:
@@ -193,6 +203,7 @@ async def discover_row_reconciliation_workflow(target_id: str, scope_id: str,
 
 
 @server.tool()
+@fence_direct_call
 async def discover_cross_site_row_reconciliation(source_target_id: str, source_scope_id: str,
                                                   source_table: str, target_id: str, scope_id: str,
                                                   target_table: str, identity_contract: str,
@@ -216,6 +227,7 @@ async def discover_cross_site_row_reconciliation(source_target_id: str, source_s
 
 
 @server.tool()
+@fence_direct_call
 async def discover_cross_site_semantic_identities(source_target_id: str, source_scope_id: str,
                                                    source_table: str, target_id: str, scope_id: str,
                                                    target_table: str, identity_fields: dict[str, str],
@@ -238,6 +250,7 @@ async def discover_cross_site_semantic_identities(source_target_id: str, source_
 
 
 @server.tool()
+@fence_direct_call
 async def remote_wordpress_operation(target_id: str, scope_id: str,
                                      operation: str) -> dict:
     """Execute native maintenance operations via the site's enrolled SSH identity."""
@@ -245,6 +258,7 @@ async def remote_wordpress_operation(target_id: str, scope_id: str,
 
 
 @server.tool()
+@fence_direct_call
 def migration_put_chunk(artifact_sha256: str, index: int, content_base64: str,
                         chunk_sha256: str) -> dict:
     """Stage one digest-pinned chunk. Repeat uploads are idempotent."""
@@ -258,6 +272,7 @@ def migration_put_chunk(artifact_sha256: str, index: int, content_base64: str,
 
 
 @server.tool()
+@fence_direct_call
 async def migration_deliver_artifact(target_id: str, scope_id: str,
                                      artifact_sha256: str, chunk_count: int,
                                      filename: str) -> dict:
@@ -274,6 +289,7 @@ def plan_media_reconciliation(galleries: dict[str, list[str]],
 
 
 @server.tool()
+@fence_direct_call
 async def remote_reconcile_batch(target_id: str, scope_id: str, table: str,
                                  rows: list[dict], start_index: int = 0) -> dict:
     """Process all supplied row changes with independent CAS; no fixed row-count limit.
@@ -284,6 +300,7 @@ async def remote_reconcile_batch(target_id: str, scope_id: str, table: str,
 
 
 @server.tool()
+@fence_direct_call
 async def remote_database_write(target_id: str, scope_id: str, post_id: int,
                                 expected_sha256: str, replacement_sha256: str,
                                 value_base64: str) -> dict:
@@ -295,6 +312,7 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
 
 
 @server.tool()
+@fence_direct_call
 async def remote_database_import(target_id: str, scope_id: str, filename: str, expected_sha256: str) -> dict:
     """Import a SQL or SQL.GZ artifact under an independently enrolled exact job or standing Staging scope.
     An unknown or failed outcome may be partial: verify before any retry.
@@ -303,6 +321,7 @@ async def remote_database_import(target_id: str, scope_id: str, filename: str, e
 
 
 @server.tool()
+@fence_direct_call
 async def remote_sql_execute(target_id: str, scope_id: str, filename: str, expected_sha256: str) -> dict:
     """Execute a SQL script under an independently enrolled exact job or standing Staging scope.
     No arbitrary shell commands, caller-supplied paths or unrestricted credentials.
@@ -311,6 +330,7 @@ async def remote_sql_execute(target_id: str, scope_id: str, filename: str, expec
 
 
 @server.tool()
+@fence_direct_call
 async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
                                content_base64: str, expected_sha256: str) -> dict:
     """Transfer a checksum-pinned ZIP into an enrolled site scope via SSH/SCP.
@@ -337,16 +357,19 @@ def hostinger_account_binding_status() -> dict:
     return binding_status()
 
 @server.tool()
+@fence_direct_call
 def list_hostinger_websites(target_id: str) -> dict:
     """Read approved Hostinger hPanel website inventory for an enrolled account."""
     return list_websites(target_id)
 
 @server.tool()
+@fence_direct_call
 def diagnose_hostinger_api_read_only(target_id: str) -> dict:
     """Test allowlisted GET-only Hostinger endpoints; return status codes only."""
     return diagnose_read_only_endpoints(target_id)
 
 @server.tool()
+@fence_direct_call
 async def browser_read_hpanel_domains() -> dict:
     """Read domain CANDIDATES from authenticated Chromium's visible hPanel tab.
 
@@ -356,11 +379,13 @@ async def browser_read_hpanel_domains() -> dict:
     return await extension_inventory()
 
 @server.tool()
+@fence_direct_call
 async def browser_session_status() -> dict:
     """Read hPanel browser session state without accessing tokens or cookies."""
     return await query_hpanel_worker("session_status")
 
 @server.tool()
+@fence_direct_call
 async def browser_list_websites() -> dict:
     """List websites through optional local read-only hPanel browser worker."""
     return await query_hpanel_worker("list_websites")
@@ -616,6 +641,7 @@ def get_shell_request(request_id: str, include_output: bool = False) -> dict:
 
 
 @server.tool()
+@fence_direct_call
 async def cleanup_shell_remote_output(job_id: str, stream: str = "stdout",
                                       apply: bool = False, expected_sha256: str = "") -> dict:
     """Preview redundant remote output cleanup; apply explicitly with preview digest.
@@ -807,6 +833,7 @@ async def start_readback_batch(batch_id: str, operations: list[dict[str, str | i
 
 
 @server.tool()
+@fence_direct_call
 async def get_remote_resource_capacity(target_id: str, scope_id: str) -> dict:
     """Observe enrolled target CPU/load, visible memory and site filesystem.
 
@@ -962,6 +989,7 @@ async def _submit_native_workflow_batch(batch_id, operations):
 
 
 @server.tool()
+@fence_direct_call
 async def get_coolify_provider_capabilities() -> dict:
     """Discover compatible read-only Coolify schemas from an optional configured provider."""
     from coolify_provider import discover, cli_route_hint
@@ -970,6 +998,7 @@ async def get_coolify_provider_capabilities() -> dict:
 
 
 @server.tool()
+@fence_direct_call
 async def get_coolify_server_resource_observation(server_uuid: str) -> dict:
     """Observe managed resources via the configured read-only Coolify provider.
 

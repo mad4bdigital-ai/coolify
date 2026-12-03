@@ -3363,6 +3363,86 @@ def deployment_admission_block():
         return "deployment_admission_fence_unavailable"
 
 
+# Direct MCP calls use the same atomic admission boundary as durable workers.
+# A local lifecycle marker is not a remote receipt. Interrupted calls retain
+# their marker for reconciliation; a process restart never silently clears it.
+_DIRECT_ADMISSION_PREFIX = "_direct-admission-"
+
+
+class DeploymentAdmissionDeferred(ValueError):
+    pass
+
+
+@contextmanager
+def direct_execution_admission():
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    identity = uuid.uuid4().hex
+    path = ROOT / (_DIRECT_ADMISSION_PREFIX + identity + ".json")
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        blocked = deployment_admission_block()
+        if blocked:
+            raise DeploymentAdmissionDeferred(blocked)
+        if path.exists() or path.is_symlink():
+            raise DeploymentAdmissionDeferred("direct_admission_identity_conflict")
+        _write(path, {"contract": "registry.direct-admission.v1", "id": identity})
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    # Deliberately keep a marker on cancellation, failure or process loss.
+    # Returning normally means only that the local call returned.
+    yield
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path.unlink()
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def direct_execution_observation():
+    """Count outstanding local call markers, not remote processes."""
+    try:
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            count = sum(name.startswith(_DIRECT_ADMISSION_PREFIX)
+                        for name in os.listdir(fd))
+        finally:
+            os.close(fd)
+        return {"state": "OUTSTANDING" if count else "NO_MARKERS_OBSERVED",
+                "outstanding_count": count, "remote_settlement_verified": False}
+    except OSError:
+        return {"state": "UNAVAILABLE", "outstanding_count": None,
+                "remote_settlement_verified": False}
+
+
+def fence_direct_call(function):
+    """Preserve the registered tool signature and existing authorization."""
+    from functools import wraps
+    def rejected(exc):
+        return {"state": "DEFERRED", "error": str(exc), "automatic_retry": False}
+    if asyncio.iscoroutinefunction(function):
+        @wraps(function)
+        async def asynchronous(*args, **kwargs):
+            try:
+                with direct_execution_admission():
+                    return await function(*args, **kwargs)
+            except DeploymentAdmissionDeferred as exc:
+                return rejected(exc)
+        return asynchronous
+    @wraps(function)
+    def synchronous(*args, **kwargs):
+        try:
+            with direct_execution_admission():
+                return function(*args, **kwargs)
+        except DeploymentAdmissionDeferred as exc:
+            return rejected(exc)
+    return synchronous
+
+
 def deployment_admission_fence_observation():
     """A read-only observation, not a grant and not a remote process check."""
     try:

@@ -92,6 +92,9 @@ def deployment_observation():
     uncertain_tasks = snapshot["task_states"].get("unknown", 0) if snapshot is not None else None
     reasons = []
     admission_fence = jobs.deployment_admission_fence_observation()
+    direct_execution = jobs.direct_execution_observation()
+    if direct_execution["state"] != "NO_MARKERS_OBSERVED":
+        reasons.append("direct_execution_" + direct_execution["state"].lower())
     if admission_fence['state'] != 'OPEN':
         reasons.append('deployment_admission_fence_' + admission_fence['state'].lower())
     if health["health"] == "unavailable":
@@ -112,6 +115,8 @@ def deployment_observation():
     observations_complete = (health["health"] != "unavailable"
                              and snapshot is not None and snapshot["complete"])
     continuity_state = ("ACTIVE_OBSERVED" if active_jobs or active_tasks else
+                        "DIRECT_EXECUTION_UNSETTLED" if direct_execution["state"] == "OUTSTANDING" else
+                        "UNAVAILABLE" if direct_execution["state"] == "UNAVAILABLE" else
                         "UNAVAILABLE" if not observations_complete else
                         "AUTORUN_ENABLED" if enabled else
                         "NO_LOCAL_ACTIVE_EXECUTION_OBSERVED")
@@ -138,6 +143,7 @@ def deployment_observation():
             "active_workflow_tasks": active_tasks, "unknown_workflow_tasks": uncertain_tasks,
             "autorun_enabled_plans": enabled,
             "deployment_admission_fence": admission_fence,
+            "direct_execution": direct_execution,
             "drain_lock_held": False, "remote_process_tree_verified": False,
             "deployment_authorized": False, "mutation_performed": False,
             "automatic_retry": False}

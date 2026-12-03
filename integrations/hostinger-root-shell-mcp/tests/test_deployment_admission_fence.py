@@ -72,3 +72,61 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
     def test_resume_requires_existing_fence(self):
         with self.assertRaisesRegex(ValueError, "not_observed"):
             self.change("resume")
+
+    def test_direct_execution_marker_blocks_new_calls_and_tracks_old_call(self):
+        calls = []
+        @jobs.fence_direct_call
+        def direct():
+            calls.append("started")
+            self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 1)
+            self.change("pause")
+            return {"state": "done"}
+        self.assertEqual(direct()["state"], "done")
+        self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 0)
+        self.assertEqual(direct()["error"], "deployment_admission_paused")
+        self.assertEqual(calls, ["started"])
+        self.change("resume")
+
+    def test_interrupted_direct_execution_preserves_marker(self):
+        @jobs.fence_direct_call
+        def direct():
+            raise RuntimeError("fixture")
+        with self.assertRaisesRegex(RuntimeError, "fixture"):
+            direct()
+        self.change("pause")
+        self.assertEqual(jobs.direct_execution_observation()["state"], "OUTSTANDING")
+        self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 1)
+        self.assertFalse(jobs.direct_execution_observation()["remote_settlement_verified"])
+
+    def test_async_direct_call_cancellation_retains_marker(self):
+        import asyncio
+        async def run():
+            entered = asyncio.Event()
+            @jobs.fence_direct_call
+            async def direct():
+                entered.set()
+                await asyncio.Event().wait()
+            pending = asyncio.create_task(direct())
+            await entered.wait()
+            self.change("pause")
+            self.assertEqual((await direct())["error"], "deployment_admission_paused")
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        asyncio.run(run())
+        self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 1)
+
+    def test_direct_tool_boundary_registration(self):
+        import ast
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "server.py").read_text())
+        guarded = {node.name for node in tree.body
+                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and any(isinstance(decorator, ast.Name) and decorator.id == "fence_direct_call"
+                           for decorator in node.decorator_list)}
+        self.assertTrue({"remote_exec", "remote_reconcile_row", "remote_database_write",
+                         "remote_database_import", "remote_sql_execute", "remote_file_transfer",
+                         "migration_deliver_artifact", "remote_reconcile_batch",
+                         "get_coolify_provider_capabilities"} <= guarded)
+        self.assertFalse({"get_shell_remote_receipt", "observe_shell_remote_state",
+                          "get_registry_deployment_status", "get_job_batch",
+                          "exec_root_shell"} & guarded)
