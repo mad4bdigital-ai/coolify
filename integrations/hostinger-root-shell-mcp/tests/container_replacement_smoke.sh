@@ -30,7 +30,31 @@ job_id = "a"*32
 job = root / job_id
 ident = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64,
          "legacy_receipt_store": "private_home"}
+settled = root / ("c"*32)
 if sys.argv[1] == "start":
+    # A synthetic pre-child failure, witnessed worker retirement, and the
+    # original durable settlement must survive a real container replacement.
+    import errno
+    settled.mkdir(parents=True)
+    worker = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE)
+    try:
+        identity, _ = j._worker_identity(worker.pid)
+        assert identity, "fixture worker identity unavailable"
+        j._write(settled / "status.json", {"job_id": settled.name, "state": "running",
+                                           "worker_identity": identity})
+        j._publish_result(settled, {"state": "failed", "failure_stage": "worker_runtime",
+            "local_worker_exit_verified": False, "worker_failure_observation":
+            j._worker_failure_observation(OSError(errno.EMFILE, "fixture"),
+                                          "spawn_ssh_child", False)})
+    finally:
+        worker.communicate(timeout=5)
+    settlement = j.local_settlement_tick(1, True)
+    assert settlement["persisted"] == 1, settlement
+    assert j.resource_status()["persisted_pre_child_reservation_release_count"] == 1
+    original_hashes = {n: hashlib.sha256((settled / n).read_bytes()).hexdigest()
+                       for n in ("status.json", "result.json", "local-settlement.json")}
+    Path("/fixture/settled-hashes.json").write_text(json.dumps(original_hashes))
     job.mkdir(parents=True)
     j._write(job / "status.json", {"job_id": job_id, "state": "queued", **ident})
     j._write(job / "input.json", {**ident, "timeout": 120,
@@ -46,6 +70,22 @@ if sys.argv[1] == "start":
     Path("/fixture/ready").write_text("ready")
     child.wait()
 elif sys.argv[1] == "recover":
+    original_hashes = json.loads(Path("/fixture/settled-hashes.json").read_text())
+    assert all(hashlib.sha256((settled / n).read_bytes()).hexdigest() == sha
+               for n, sha in original_hashes.items())
+    with patch.object(j.subprocess, "run") as remote, patch.object(j.subprocess, "Popen") as spawn:
+        capacity = j.resource_status()
+        assert capacity["persisted_pre_child_reservation_release_count"] == 1, capacity
+        settlement = j.local_settlement_tick(1, True)
+        assert settlement["already_persisted"] == 1 and settlement["persisted"] == 0, settlement
+        evidence = j.status(settled.name, include_logs=False)["execution_evidence"]
+        assert evidence["execution_state"] == "UNKNOWN", evidence
+        assert evidence["local_streams_drained"] is False, evidence
+        remote.assert_not_called()
+        spawn.assert_not_called()
+    assert not (settled / "local-drain.json").exists()
+    assert all(hashlib.sha256((settled / n).read_bytes()).hexdigest() == sha
+               for n, sha in original_hashes.items())
     before = (job / "input.json").read_bytes()
     with patch.object(j.subprocess, "run") as remote:
         report = j.recover_active_jobs()
