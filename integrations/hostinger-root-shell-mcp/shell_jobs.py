@@ -4132,6 +4132,8 @@ def inspect_shell_batch_contract(items, default_key_name="", default_timeout_sec
     except (ValueError, TypeError, KeyError):
         return {**base, "state": "INVALID", "reason": "batch_contract_validation_failed"}
     issues = []
+    timeout_sources = {"explicit": 0, "batch_default": 0, "execution_policy": 0}
+    key_sources = {"explicit": 0, "batch_default": 0}
     for index, item in enumerate(items):
         reason = None
         if not shell_batch_item_shape_valid(item):
@@ -4149,8 +4151,19 @@ def inspect_shell_batch_contract(items, default_key_name="", default_timeout_sec
                 reason = "invalid_readback_timeout"
         if reason:
             issues.append({"member_index": index, "reason": reason})
+        else:
+            timeout_source = ("explicit" if "timeout_seconds" in item else
+                              "batch_default" if default_timeout_seconds is not None else
+                              "execution_policy")
+            timeout_sources[timeout_source] += 1
+            key_sources["explicit" if "key_name" in item else "batch_default"] += 1
     return {**base, "state": "INVALID" if issues else "CONTRACT_VALIDATED",
             "member_count": len(items), "issues": issues,
+            "parameter_source_observation": {
+                "contract": "registry.shell-batch-parameter-sources.v1",
+                "valid_shape_member_count": len(items) - len(issues),
+                "timeout_sources": timeout_sources, "key_sources": key_sources,
+                "execution_policy_evaluated": False},
             "authorization_verified": False, "key_availability_verified": False}
 
 

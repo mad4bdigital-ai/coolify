@@ -391,6 +391,25 @@ class BulkJobTests(unittest.TestCase):
         for item in ({}, {"command": "fixture"}, {"command": "fixture", "timeout_seconds": 30}):
             self.assertTrue(shell_jobs.shell_batch_item_shape_valid(item))
 
+    def test_batch_parameter_sources_observe_existing_defaults_without_resolution(self):
+        items = [{"command": "fixture", "timeout_seconds": 45, "key_name": "fixture"},
+                 {"command": "fixture"}, {"command": "", "timeout_seconds": 30}]
+        original = json.dumps(items)
+        with patch.object(shell_jobs, "readback_duration_history") as history:
+            inherited = shell_jobs.inspect_shell_batch_contract(items, "fixture", 60)
+            deferred = shell_jobs.inspect_shell_batch_contract(items, "fixture")
+            history.assert_not_called()
+        observation = inherited["parameter_source_observation"]
+        self.assertEqual(observation["valid_shape_member_count"], 2)
+        self.assertEqual(observation["timeout_sources"], {"explicit": 1, "batch_default": 1, "execution_policy": 0})
+        self.assertEqual(observation["key_sources"], {"explicit": 1, "batch_default": 1})
+        self.assertEqual(deferred["parameter_source_observation"]["timeout_sources"],
+                         {"explicit": 1, "batch_default": 0, "execution_policy": 1})
+        self.assertFalse(observation["execution_policy_evaluated"])
+        self.assertFalse(inherited["key_availability_verified"])
+        self.assertFalse(inherited["execution_authorized"])
+        self.assertEqual(json.dumps(items), original)
+
     def test_batch_inspection_keeps_admission_separate(self):
         result = shell_jobs.inspect_shell_batch_contract([{"command": "printf fixture"}], "fixture")
         self.assertEqual(result["state"], "CONTRACT_VALIDATED")
