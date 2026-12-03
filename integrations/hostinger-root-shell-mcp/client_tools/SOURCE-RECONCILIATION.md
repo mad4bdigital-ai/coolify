@@ -34,3 +34,9 @@ python client_tools/source_reconciliation_plan.py "$REPOSITORY" "$TARGET_REF" \
 ```
 
 A catalog mapping to the exact current source blob is distinguished from historical mappings and literal basename references. All remain review candidates. The plan binds each test to its tracked path, blob and exact target commit, deduplicates shared tests, and reports missing mappings and unavailable catalog tests. It neither runs candidate files nor claims that a discovered test covers the changed behavior. Invocation parameters, dependencies and actual acceptance receipts still require qualification through the existing workflow and domain runner. No required CI check is skipped.
+
+## Local runner-contract preflight
+
+The next stage is `source_reconciliation_runner.qualify`. An authorized local domain integration supplies its reviewed, non-executing runner-description resolver and the corresponding tracked source path. The preflight checks the runner source against the exact target Git blob before and after discovery, validates each task's commit, identity and test blob, and records resolved descriptions or review gaps.
+
+For example, a domain integration that already imports a reviewed readiness runner can call `qualify(repository, target, plan, runner_path=tracked_runner_path, resolver=existing_command_for)`. This is a local Python interface, not an MCP endpoint for loading arbitrary code. It does not execute the returned argv or publish environment values, and its description digest includes local arguments and is not a portable runtime receipt. Resolution in a partial checkout does not establish dependency availability or execution authority. The original domain's execution/acceptance contracts remain authoritative. The caller can publish the resulting observation through the existing immutable checkpoint writer.
