@@ -4930,6 +4930,95 @@ def deployment_settlement_page(candidate_sha, after="", limit=100, snapshot=""):
         return {**base, "state": "UNAVAILABLE"}
 
 
+def prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot, *, apply=False):
+    """Prepare/revalidate a retained-evidence transaction, never authorize replacement.
+
+    Operator-local helper. The admission lock protects the fence and direct
+    claims, not all evidence writers. Double observations are still advisory.
+    """
+    if (not _valid_fence_identity(fence_id, 32)
+            or not _valid_fence_identity(candidate_sha, 40)
+            or not _valid_fence_identity(transaction_id, 32)
+            or not _valid_fence_identity(snapshot, 64) or type(apply) is not bool):
+        raise ValueError("invalid_release_preparation_request")
+    base = {"contract": "registry.deployment-release-preparation.v1",
+            "transaction_id": transaction_id, "candidate_sha": candidate_sha,
+            "deployment_authorized": False, "remote_settlement_verified": False,
+            "remote_process_tree_verified": False, "application_effect_verified": False,
+            "fence_released": False, "mutation_performed": False}
+    name = "_deployment-release-preparation-" + transaction_id + ".json"
+    try:
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {**base, "state": "ADMISSION_LOCK_BUSY"}
+            root = os.fstat(fd)
+            fence = _read_deployment_fence()
+            if (not fence or fence["fence_id"] != fence_id
+                    or fence["candidate_sha"] != candidate_sha):
+                return {**base, "state": "FENCE_REQUIRED_OR_MISMATCH"}
+            # Bounded preparation; large inventories remain on the assessment path.
+            def markers():
+                direct = []
+                count = 0
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        count += 1
+                        if count > 2048:
+                            raise ValueError("preparation_inventory_limit")
+                        if entry.name.startswith(_DIRECT_ADMISSION_PREFIX):
+                            direct.append(entry.name)
+                return sorted(direct)
+
+            first_markers = markers()
+            if first_markers:
+                return {**base, "state": "DIRECT_EXECUTION_OUTSTANDING"}
+            first = _deployment_settlement_rows(fence)
+            second = _deployment_settlement_rows(fence)
+            end = ROOT.stat()
+            if (first != second or markers() != first_markers
+                    or _read_deployment_fence() != fence
+                    or (root.st_dev, root.st_ino) != (end.st_dev, end.st_ino)):
+                return {**base, "state": "SNAPSHOT_UNSTABLE"}
+            expected = _batch_request_digest({"root": [root.st_dev, root.st_ino],
+                                              "fence": fence, "rows": first})
+            if expected != snapshot:
+                return {**base, "state": "SNAPSHOT_CHANGED"}
+            from collections import Counter
+            body = {**base, "fence_sha256": _batch_request_digest(fence),
+                    "snapshot": expected, "retained_jobs": len(first),
+                    "evidence_routes": dict(Counter(row["next_evidence_route"] for row in first)),
+                    "state": "PREPARED_HOLD_ONLY",
+                    "scope": "retained_jobs_and_direct_markers_only"}
+            # Immutable, transaction-scoped preparation. No timestamp-dependent
+            # identity and no caller-supplied assertion of successful settlement.
+            record = {**body, "preparation_sha256": _batch_request_digest(body)}
+            try:
+                existing_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(existing_fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                            or info.st_size > 8192):
+                        return {**base, "state": "PREPARATION_INTEGRITY_CONFLICT"}
+                    existing = json.loads(stream.read(8193))
+                if existing != record:
+                    return {**base, "state": "PREPARATION_IDENTITY_CONFLICT"}
+                return {**record, "state": "PREPARATION_MATCHED"}
+            except FileNotFoundError:
+                if not apply:
+                    return {**record, "state": "PREPARATION_NOT_PUBLISHED"}
+                if not _publish_local_evidence(ROOT, name, record):
+                    return {**base, "state": "PREPARATION_PUBLICATION_CONFLICT"}
+                return {**record, "mutation_performed": True}
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {**base, "state": "PREPARATION_UNAVAILABLE"}
+
+
 def historical_evidence_page(after="", limit=100, snapshot=""):
     """Optimistically validate a complete projection and bind every page to it.
 

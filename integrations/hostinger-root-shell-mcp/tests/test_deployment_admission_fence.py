@@ -391,3 +391,45 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertEqual(jobs._receipt_recovery_candidates(100000), [])
             self.assertIsNone(jobs._recover_receipt_once(job_id, 100000, 60, 3600))
             self.assertEqual(remote.call_count, 4)
+
+
+    def test_release_preparation_is_exact_persistent_and_hold_only(self):
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        preview = jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot)
+        self.assertEqual(preview["state"], "PREPARATION_NOT_PUBLISHED")
+        self.assertFalse(preview["mutation_performed"])
+        saved = jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        self.assertEqual(saved["state"], "PREPARED_HOLD_ONLY")
+        self.assertTrue(saved["mutation_performed"])
+        self.assertFalse(saved["deployment_authorized"])
+        self.assertFalse(saved["remote_settlement_verified"])
+        matched = jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        self.assertEqual(matched["state"], "PREPARATION_MATCHED")
+        self.assertFalse(matched["mutation_performed"])
+        self.assertEqual(matched["preparation_sha256"], saved["preparation_sha256"])
+        self.assertEqual(jobs.deployment_admission_fence_observation()["state"], "PAUSED")
+        self.assertEqual(jobs.prepare_deployment_release("c"*32, self.sha, tx, snapshot)["state"],
+                         "FENCE_REQUIRED_OR_MISMATCH")
+        (self.root / ("_direct-admission-" + "e"*32 + ".json")).touch()
+        self.assertEqual(jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot)["state"],
+                         "DIRECT_EXECUTION_OUTSTANDING")
+
+    def test_release_preparation_rejects_changed_snapshot_and_conflicting_record(self):
+        self.change("pause")
+        tx = "d"*32
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        rows = [{"job_id": "1"*32, "next_evidence_route": "remote_containment_review"}]
+        with patch.object(jobs, "_deployment_settlement_rows", return_value=rows):
+            self.assertEqual(jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot,
+                             apply=True)["state"], "SNAPSHOT_CHANGED")
+        with patch.object(jobs, "_deployment_settlement_rows", side_effect=[rows, []]):
+            self.assertEqual(jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot,
+                             apply=True)["state"], "SNAPSHOT_UNSTABLE")
+        path = self.root / ("_deployment-release-preparation-" + tx + ".json")
+        self.assertFalse(path.exists())
+        jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        path.write_text("{}")
+        self.assertEqual(jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot)["state"],
+                         "PREPARATION_IDENTITY_CONFLICT")
