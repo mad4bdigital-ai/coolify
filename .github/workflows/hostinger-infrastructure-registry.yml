@@ -259,3 +259,29 @@ jobs:
           PY
           php -r 'chdir(getcwd()); require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); $db=Illuminate\Support\Facades\DB::connection(); if ($db->getDriverName()!=="pgsql" || $db->getDatabaseName()!=="registry_parser_fixture" || config("database.connections.pgsql.host")!=="127.0.0.1") { throw new RuntimeException("unexpected fixture database"); } echo "DISPOSABLE_POSTGRES_CONNECTION_PASS",PHP_EOL;'
           vendor/bin/pest --configuration phpunit.registry-pgsql.xml tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+
+  registry-public-gateway-observation:
+    # Fixed public endpoint only, never a private address or caller URL.
+    # Run on the owned release branch, not pull-request contributions.
+    # An observation is not evidence of the currently deployed source SHA.
+    if: github.event_name != 'pull_request' && github.ref_name == 'feat/registry-ssh-scoped-transport-20261031'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Observe public OAuth ingress without credentials
+        run: |
+          set +e
+          python integrations/hostinger-root-shell-mcp/client_tools/gateway_public_readback.py > "$RUNNER_TEMP/registry-public-gateway-observation.json"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/registry-public-gateway-observation.json"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registry-public-gateway-observation
+          path: ${{ runner.temp }}/registry-public-gateway-observation.json
+          if-no-files-found: error

@@ -202,3 +202,18 @@ route, OAuth consent flow or external connectivity. Runtime metadata is
 still unavailable through both MCP management channels; the live 502 root
 cause has not been established. A successful deploy must be followed by
 public health and OAuth discovery/readback before claiming recovery.
+
+
+### Independent public ingress observation
+
+Deployment of 874d5c2 was reported finished and running, yet the user's
+authorization URL still showed Bad Gateway. The qualified image and parser
+checks are not evidence of live routing. Add a separate, bounded public
+HTTPS observation of liveness, OAuth metadata identity, expected missing
+client validation and unauthenticated MCP rejection. No registration, tokens,
+redirect following or credentials. Only fixed endpoint metadata/status is
+retained; no response body or arbitrary URLs are returned. The observation
+can fail independently of the offline tests and is deliberately not bound
+to a deployed revision; the webhook may be concurrent. It cannot establish
+actual Traefik labels, network membership or an authenticated MCP session.
+No further speculative change to Compose or OAuth behavior is made here.
