@@ -1,6 +1,7 @@
 """Durable bounded SSH jobs. State lives on the existing private migration volume."""
 import asyncio
 import logging
+import math
 import json
 import codecs
 import base64
@@ -449,6 +450,35 @@ def _read_local_settlement(directory, binding):
         return False
 
 
+def _settlement_publication_metrics(record):
+    """Advisory metadata from an already validated certificate."""
+    info = record.get("publication_observation")
+    if not isinstance(info, dict):
+        return {"route": "historical_unclassified", "receipt_age_seconds": None}
+    route = info.get("route")
+    age = info.get("receipt_age_seconds")
+    if route not in ("worker_exit", "periodic", "shutdown", "manual"):
+        route = "historical_unclassified"
+    if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
+        age = None
+    return {"route": route, "receipt_age_seconds": age}
+
+
+def _settlement_publication_observation(receipt, route):
+    # Receipt publication age is not worker-exit latency. Historical or
+    # skewed timestamps must not create an invented timing sample.
+    age = None
+    try:
+        finished = datetime.fromisoformat(receipt["finished_at"])
+        if finished.tzinfo is not None:
+            delta = time.time() - finished.timestamp()
+            if math.isfinite(delta) and delta >= 0:
+                age = round(delta, 6)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        pass
+    return {"route": route, "receipt_age_seconds": age}
+
+
 def _observe_failed_worker_reservation(directory, metadata, receipt):
     """Assess future local write budget only, never settle execution.
 
@@ -471,7 +501,8 @@ def _observe_failed_worker_reservation(directory, metadata, receipt):
         return {**base, "state": release_state,
                 "worker_observation": retained["worker_observation"],
                 "failure_stage": binding["failure_stage"], "errno_name": binding["errno_name"],
-                "settlement_evidence_state": "PERSISTED"}
+                "settlement_evidence_state": "PERSISTED",
+                "publication_observation": _settlement_publication_metrics(retained)}
     try:
         identity = _observe_local_worker(directory, metadata)
         if identity["state"] not in ("RECORDED_WORKER_NOT_OBSERVED", "IDENTITY_NOT_MATCHED", "MATCHED_ZOMBIE"):
@@ -498,10 +529,13 @@ def _local_settlement_inputs(directory):
     return tuple(json.loads((directory / name).read_text()) for name in ("status.json", "result.json"))
 
 
-def local_settlement_tick(max_records, apply=False, *, job_id=None):
+def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None):
     """Bound publication, reuse existing observations and never rewrite receipts."""
     if type(max_records) is not int or max_records < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_settlement_policy")
+    trigger = ("worker_exit" if job_id is not None else "manual") if trigger is None else trigger
+    if trigger not in ("worker_exit", "periodic", "shutdown", "manual"):
+        raise ValueError("invalid_local_settlement_trigger")
     report = {"contract": "registry.local-settlement-cycle.v1", "eligible": 0,
               "persisted": 0, "already_persisted": 0, "invalid": 0,
               "remote_execution_verified": False, "automatic_retry": False}
@@ -535,6 +569,7 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None):
                     continue
                 body = {"contract": _settlement_contract(binding), "binding": binding,
                         "worker_observation": confirmed["worker_observation"],
+                        "publication_observation": _settlement_publication_observation(receipt, trigger),
                         "local_streams_drained": False, "remote_execution_verified": False,
                         "automatic_retry": False}
                 record = {**body, "evidence_sha256": _batch_request_digest(body)}
@@ -772,6 +807,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     pressure_age = None
     active_workers = 0
     retention_reasons = {}
+    publication_routes = {}
+    publication_ages = []
     for directory in ROOT.iterdir():
         try:
             if (directory.name == exclude_job_id or directory.is_symlink()
@@ -792,6 +829,13 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     pressure_age = age if pressure_age is None else min(pressure_age, age)
         disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid)
         if disposition["state"] == "NOT_RESERVED":
+            if observe_pressure and disposition.get("settlement_evidence_state") == "PERSISTED":
+                publication = disposition.get("publication_observation", {})
+                route = publication.get("route", "historical_unclassified")
+                publication_routes[route] = publication_routes.get(route, 0) + 1
+                age = publication.get("receipt_age_seconds")
+                if age is not None:
+                    publication_ages.append(age)
             if disposition["reason"] == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE":
                 persisted_pre_child += disposition.get("settlement_evidence_state") == "PERSISTED"
                 settled_pre_child += 1
@@ -850,6 +894,15 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "total_memory_reservation_bytes": reserved_memory,
             "remote_execution_verified": False, "release_performed": False,
             "scope": "local_capacity_scan_not_transactional"}
+        result["settlement_observability"] = {
+            "contract": "registry.settlement-observability.v1",
+            "scope": "retained_validated_local_settlement_certificates",
+            "publication_route_counts": publication_routes,
+            "timed_records": len(publication_ages),
+            "mean_receipt_age_seconds": round(sum(publication_ages) / len(publication_ages), 6) if publication_ages else None,
+            "max_receipt_age_seconds": max(publication_ages) if publication_ages else None,
+            "historical_complete": False, "worker_exit_latency_verified": False,
+            "remote_execution_verified": False}
         result["worker_pressure"] = {
             "scope": "recent_local_worker_failures_in_current_process_context",
             "observation_state": "OBSERVED" if pressure_context is not None else "UNAVAILABLE",
@@ -2009,7 +2062,7 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
     while True:
         await asyncio.sleep(interval)
         try:
-            settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True)
+            settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True, trigger="periodic")
             if settlement["persisted"]:
                 logging.getLogger(__name__).info("local settlement records=%s", settlement["persisted"])
             report = await asyncio.to_thread(local_compaction_tick, min_age_seconds, max_streams, True)
