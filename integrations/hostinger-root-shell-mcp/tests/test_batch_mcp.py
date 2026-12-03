@@ -3,7 +3,7 @@ import ast
 import asyncio
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import shell_jobs
 
@@ -39,14 +39,18 @@ class ShutdownSettlementTests(unittest.TestCase):
             events.append("settlement")
             return {"persisted": 1}
         main = handler("main")
-        main.__globals__.update(logging=logging, run_registry_service=service)
+        evidence = Mock()
+        evidence.append.side_effect = lambda record: events.append(record["event"])
+        main.__globals__.update(logging=logging, run_registry_service=service,
+                                durable_transport_evidence=lambda: evidence)
         with patch.object(shell_jobs, "service_store_owner", owner), patch.object(
                 shell_jobs, "recover_active_jobs", return_value={}), patch.object(
                 shell_jobs, "_resource_setting", return_value=16), patch.object(
                 shell_jobs, "local_settlement_tick", side_effect=settle):
             with self.assertRaisesRegex(RuntimeError, "fixture"):
                 main()
-        self.assertEqual(events, ["owner_acquired", "service", "settlement", "owner_released"])
+        self.assertEqual(events, ["owner_acquired", "service_started", "service",
+                                  "service_shutdown_observed", "settlement", "owner_released"])
 
     def test_final_settlement_failure_does_not_override_service_result(self):
         from contextlib import nullcontext
@@ -54,7 +58,10 @@ class ShutdownSettlementTests(unittest.TestCase):
         async def service():
             return None
         main = handler("main")
-        main.__globals__.update(logging=logging, run_registry_service=service)
+        evidence = Mock()
+        evidence.append.return_value = False
+        main.__globals__.update(logging=logging, run_registry_service=service,
+                                durable_transport_evidence=lambda: evidence)
         with patch.object(shell_jobs, "service_store_owner", return_value=nullcontext()), patch.object(
                 shell_jobs, "recover_active_jobs", return_value={}), patch.object(
                 shell_jobs, "_resource_setting", return_value=16), patch.object(
