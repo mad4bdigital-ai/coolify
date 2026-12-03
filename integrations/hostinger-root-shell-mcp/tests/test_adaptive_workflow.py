@@ -119,6 +119,36 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(report["automatic_retry"])
         self.assertEqual(self.calls, [])
 
+    async def test_deployment_continuity_classification_retains_advisory_contract(self):
+        health = {"health": "healthy", "jobs_seen": 0, "state_counts": {},
+                  "execution_state_counts": {}, "jobs_with_evidence_gaps": 0,
+                  "capacity": {"capacity_available": True}}
+        cases = [
+            (True, {}, 0, "NO_LOCAL_ACTIVE_EXECUTION_OBSERVED", "NO_LOCAL_GAPS_OBSERVED"),
+            (True, {}, 1, "AUTORUN_ENABLED", "NO_LOCAL_GAPS_OBSERVED"),
+            (True, {"dispatching": 1}, 1, "ACTIVE_OBSERVED", "NO_LOCAL_GAPS_OBSERVED"),
+            (False, {}, 0, "UNAVAILABLE", "UNAVAILABLE"),
+            (False, {"unknown": 1}, 0, "UNAVAILABLE", "UNRESOLVED"),
+        ]
+        for complete, states, enabled, continuity, evidence in cases:
+            with self.subTest(continuity=continuity, evidence=evidence):
+                snapshot = {"checkpoint_snapshot": {"complete": complete, "task_states": states,
+                                                     "autorun_enabled_plans": enabled}}
+                with patch.object(jobs, "local_health_summary", return_value=health), patch.object(
+                        w, "_checkpoint_and_wave_telemetry", return_value=snapshot):
+                    report = w.deployment_observation()
+                self.assertEqual(report["contract"], "registry.deployment-observation.v1")
+                self.assertEqual(report["execution_continuity"]["state"], continuity)
+                self.assertEqual(report["execution_evidence_debt"]["state"], evidence)
+                self.assertEqual(report["execution_continuity"]["local_observation_complete"], complete)
+                self.assertFalse(report["application_effect_verification"]["verified"])
+                self.assertFalse(report["deployment_authorized"])
+                self.assertFalse(report["drain_lock_held"])
+                self.assertFalse(report["remote_process_tree_verified"])
+                self.assertFalse(report["mutation_performed"])
+                self.assertFalse(report["automatic_retry"])
+        self.assertEqual(self.calls, [])
+
     async def test_retention_preserves_checkpoint_and_active_fence(self):
         self.create([read("a"), read("b", ("a",))])
         await self.advance()
