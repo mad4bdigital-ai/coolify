@@ -484,7 +484,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
     Batch members are independent and may execute concurrently, not in order.
     """
     import math
-    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, batch_request_identity
+    from shell_jobs import BatchError, batch_error_response, replay_batch, start_batch, readback_duration_history, batch_request_identity, shell_batch_item_shape_valid
     from remote_transport import validate_readback_timeout
     if type(page_size) is not int or not 1 <= page_size <= 1000:
         return {"error": "invalid_batch_page"}
@@ -492,8 +492,7 @@ async def start_shell_batch(batch_id: str, jobs: list[dict[str, str | int]],
         return {"error": "empty_or_invalid_batch"}
     if type(default_key_name) is not str:
         return {"error": "invalid_default_key_name"}
-    if any(not isinstance(item, dict) or not all(type(k) is str and type(v) in (str, int)
-                                                 for k, v in item.items()) for item in jobs):
+    if any(not shell_batch_item_shape_valid(item) for item in jobs):
         return {"error": "invalid_batch_shape"}
     if default_timeout_seconds is not None:
         try:

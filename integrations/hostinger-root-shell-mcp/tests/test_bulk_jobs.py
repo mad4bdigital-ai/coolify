@@ -379,6 +379,18 @@ class BulkJobTests(unittest.TestCase):
         self.assertNotIn("private-value", json.dumps(result))
         self.assertFalse(result["automatic_retry"])
 
+    def test_shell_batch_shape_is_shared_by_inspection_and_identity_preparation(self):
+        for item in (None, [], {"command": True}, {1: "fixture"},
+                     {"command": "fixture", "timeout_seconds": 1.5}):
+            with self.subTest(item=item):
+                self.assertFalse(shell_jobs.shell_batch_item_shape_valid(item))
+                result = shell_jobs.inspect_shell_batch_contract([item])
+                self.assertEqual(result["issues"], [{"member_index": 0, "reason": "invalid_batch_shape"}])
+                with self.assertRaisesRegex(ValueError, "invalid_batch_shape"):
+                    shell_jobs.prepare_batch_request_identity("shell", [item])
+        for item in ({}, {"command": "fixture"}, {"command": "fixture", "timeout_seconds": 30}):
+            self.assertTrue(shell_jobs.shell_batch_item_shape_valid(item))
+
     def test_batch_inspection_keeps_admission_separate(self):
         result = shell_jobs.inspect_shell_batch_contract([{"command": "printf fixture"}], "fixture")
         self.assertEqual(result["state"], "CONTRACT_VALIDATED")

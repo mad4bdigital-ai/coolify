@@ -4108,6 +4108,13 @@ def inspect_shell_request_contract(command, key_name, timeout_seconds, mode="dir
             "authorization_verified": False}
 
 
+def shell_batch_item_shape_valid(item):
+    """Shared technical shape check; no admission or key availability decision."""
+    return isinstance(item, dict) and all(
+        type(key) is str and type(value) in (str, int)
+        for key, value in item.items())
+
+
 def inspect_shell_batch_contract(items, default_key_name="", default_timeout_seconds=None,
                                  effect_expectations=None):
     """Inspect batch input without allocating identifiers or reading credentials."""
@@ -4127,8 +4134,7 @@ def inspect_shell_batch_contract(items, default_key_name="", default_timeout_sec
     issues = []
     for index, item in enumerate(items):
         reason = None
-        if not isinstance(item, dict) or not all(type(k) is str and type(v) in (str, int)
-                                                  for k, v in item.items()):
+        if not shell_batch_item_shape_valid(item):
             reason = "invalid_batch_shape"
         elif set(item) - {"command", "key_name", "timeout_seconds"}:
             reason = "invalid_shell_item"
@@ -4199,8 +4205,7 @@ def prepare_batch_request_identity(kind, items, operation_id="", default_key_nam
     if type(default_key_name) is not str or (kind == "readback" and default_key_name):
         raise ValueError("invalid_default_key_name")
     if kind == "shell":
-        valid = all(isinstance(item, dict) and all(type(k) is str and type(v) in (str, int)
-                    for k, v in item.items()) for item in items)
+        valid = all(shell_batch_item_shape_valid(item) for item in items)
     else:
         valid = all(isinstance(item, dict) and all(isinstance(k, str) and
                     (type(v) is str or (k in ("post_id", "timeout_seconds", "expected_payload_bytes")
