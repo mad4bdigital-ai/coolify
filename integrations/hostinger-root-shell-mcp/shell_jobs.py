@@ -587,6 +587,38 @@ def _pressure_adjusted_target(target, pressure):
     return min(target, reduced + int((target - reduced) * age / horizon))
 
 
+def local_dispatch_targets(capacity, max_parallel=None):
+    """Shared local target for workflow planning and pressure admission."""
+    compute = capacity.get("compute", {})
+    cpu = compute.get("effective_cpu_count") or 1
+    load = compute.get("host_load_1m")
+    baseline = max(1, int(cpu - max(0, load or 0)))
+    if max_parallel is not None:
+        baseline = min(baseline, max_parallel)
+    return baseline, _pressure_adjusted_target(baseline, capacity.get("worker_pressure", {}))
+
+
+def _local_worker_admission_activity(directory, metadata, receipt):
+    """Count new claims and observed live workers, not historical effect debt."""
+    if receipt is None and metadata.get("state") == "queued":
+        return True
+    if (receipt is None and metadata.get("state") == "running"
+            or isinstance(receipt, dict) and receipt.get("local_worker_exit_verified") is False):
+        observed = _observe_local_worker(directory, metadata)
+        return observed["state"] == "MATCHED_WORKER_OBSERVED"
+    return False
+
+
+def _pressure_admission_block(capacity):
+    baseline, target = local_dispatch_targets(capacity)
+    active = capacity.get("local_active_worker_count")
+    # Preserve ordinary admission when no dampening is actually in force.
+    # The caller holds the existing job-volume admission lock.
+    if target < baseline and type(active) is int and active >= target:
+        return "worker_pressure_capacity_deferred"
+    return None
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
@@ -610,6 +642,7 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     pressure_now = time.time() if observe_pressure else None
     pressure_counts = {}
     pressure_age = None
+    active_workers = 0
     for directory in ROOT.iterdir():
         try:
             if (directory.name == exclude_job_id or directory.is_symlink()
@@ -651,6 +684,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             receipt_valid = False
         if status_valid and receipt_valid:
             if observe_pressure:
+                if _local_worker_admission_activity(directory, metadata, receipt):
+                    active_workers += 1
                 pressure = _recent_worker_pressure(directory, metadata, receipt,
                                                    pressure_now, pressure_window, pressure_context)
                 if pressure is not None:
@@ -708,12 +743,20 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                        memory_capacity_available=(available >= required if available is not None
                                                   and new_job_memory_bytes is not None else None))
         result["compute"] = compute
+        result["local_active_worker_count"] = active_workers
         result["worker_pressure"] = {
             "scope": "recent_local_worker_failures_in_current_process_context",
             "observation_state": "OBSERVED" if pressure_context is not None else "UNAVAILABLE",
             "window_seconds": pressure_window, "recent_failure_count": sum(pressure_counts.values()),
             "failure_counts": pressure_counts, "latest_failure_age_seconds": pressure_age,
             "recovery_verified": False, "automatic_retry": False}
+        baseline, target = local_dispatch_targets(result)
+        result["pressure_admission"] = {
+            "baseline_target": baseline, "adjusted_target": target,
+            "dampening_active": target < baseline,
+            "admission_deferred": _pressure_admission_block(result) is not None,
+            "active_count_scope": "queued_without_receipt_and_observed_live_workers",
+            "remote_capacity_verified": False}
     return result
 
 def _path(job_id):
@@ -2089,6 +2132,10 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     resource_block = _worker_resource_block(capacity)
     if resource_block:
         return {"state": "rejected", "error": resource_block, "capacity": capacity}
+    pressure_block = _pressure_admission_block(capacity)
+    if pressure_block:
+        return {"state": "rejected", "error": pressure_block, "capacity": capacity,
+                "execution_dispatched": False, "automatic_retry": False}
     proof_id = None
     # Only existing asynchronous root SSH admission can opt in. Direct
     # requests (including readiness probes) and scoped/non-SSH jobs retain

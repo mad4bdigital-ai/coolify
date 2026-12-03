@@ -1224,6 +1224,44 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(shell_jobs.resource_status(include_compute=True)["worker_pressure"]["recent_failure_count"], 0)
             self.assertNotIn("worker_pressure", shell_jobs.resource_status())
 
+    def test_pressure_admission_defers_new_direct_and_batch_members_without_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            capacity = {"capacity_available": True, "free_bytes": 1000,
+                        "required_free_bytes": 100, "new_job_reservation_bytes": 100,
+                        "compute": {"effective_cpu_count": 8, "host_load_1m": 0},
+                        "local_active_worker_count": 2,
+                        "worker_pressure": {"recent_failure_count": 3,
+                            "latest_failure_age_seconds": 0, "window_seconds": 120}}
+            prepared = [{"argv": ["fixture"], "timeout_seconds": 5, "key_name": "fixture"}]
+            batch_id = "a"*32
+            with patch.object(shell_jobs, "resource_status", return_value=capacity), \
+                 patch.object(shell_jobs.subprocess, "Popen") as spawn:
+                result = shell_jobs.start(["fixture"], 5, "fixture")
+                self.assertEqual(result["error"], "worker_pressure_capacity_deferred")
+                self.assertFalse(result["execution_dispatched"])
+                batch = shell_jobs.start_batch(batch_id, prepared)
+                self.assertEqual(batch["items"][0]["admission"]["error"], "worker_pressure_capacity_deferred")
+                capacity["worker_pressure"]["latest_failure_age_seconds"] = 120
+                replay = shell_jobs.start_batch(batch_id, prepared)
+                self.assertEqual(replay["items"][0]["admission"], batch["items"][0]["admission"])
+                spawn.assert_not_called()
+                self.assertIsNone(shell_jobs._pressure_admission_block(capacity))
+
+    def test_pressure_activity_distinguishes_claims_live_workers_and_old_debt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            self.assertTrue(shell_jobs._local_worker_admission_activity(job, {"state": "queued"}, None))
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "MATCHED_WORKER_OBSERVED"}):
+                self.assertTrue(shell_jobs._local_worker_admission_activity(job, {"state": "running"}, None))
+                self.assertTrue(shell_jobs._local_worker_admission_activity(job, {"state": "running"},
+                    {"state": "failed", "local_worker_exit_verified": False}))
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "DIFFERENT_PROCESS_CONTEXT"}):
+                self.assertFalse(shell_jobs._local_worker_admission_activity(job, {"state": "running"},
+                    {"state": "failed", "local_worker_exit_verified": False}))
+            self.assertFalse(shell_jobs._local_worker_admission_activity(job, {"state": "running"},
+                {"state": "completed"}))
+
     def test_process_headroom_observes_tightest_cgroup_and_unknown_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

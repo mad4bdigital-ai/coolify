@@ -25,7 +25,8 @@ SUCCESS = {"completed", "verified"}
 ACTIVE = {"dispatching", "running", "unknown"}
 TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
 RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict",
-                       "insufficient_job_processes", "insufficient_job_file_descriptors", "insufficient_job_inodes"}
+                       "insufficient_job_processes", "insufficient_job_file_descriptors", "insufficient_job_inodes",
+                       "worker_pressure_capacity_deferred"}
 
 
 # Bounded, process-local diagnostics. Never use task names, arguments,
@@ -1119,16 +1120,8 @@ def maintain_retention(min_age_seconds=86400, apply=False):
 def _capacity(max_parallel):
     data = jobs.resource_status(include_compute=True)
     compute = data.get("compute", {})
-    cpu = compute.get("effective_cpu_count") or 1
-    load = compute.get("host_load_1m")
-    # Local observations, not remote host capacity. Leave one slot for
-    # forward progress under load, subject to the existing admission checks.
-    target = max(1, int(cpu - max(0, load or 0)))
-    if max_parallel is not None:
-        target = min(target, max_parallel)
-    baseline_target = target
+    baseline_target, target = jobs.local_dispatch_targets(data, max_parallel)
     pressure = data.get("worker_pressure", {})
-    target = jobs._pressure_adjusted_target(target, pressure)
     reserve = data.get("new_job_reservation_bytes") or 1
     free_slots = max(0, 1 + (data["free_bytes"] - data["required_free_bytes"]) // reserve)
     if not data["capacity_available"] or compute.get("memory_capacity_available") is False:
