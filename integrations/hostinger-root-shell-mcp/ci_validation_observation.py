@@ -52,6 +52,13 @@ def source_context(root):
     return context
 
 
+def test_identity(test):
+    """Use the unittest base implementation, not fixture-owned id attributes."""
+    if isinstance(test, unittest.TestCase):
+        return unittest.TestCase.id(test)
+    return str(test)
+
+
 class ObservationResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -59,11 +66,11 @@ class ObservationResult(unittest.TextTestResult):
         self.started = {}
 
     def startTest(self, test):
-        self.started[test.id()] = time.monotonic_ns()
+        self.started[test_identity(test)] = time.monotonic_ns()
         super().startTest(test)
 
     def _observe(self, test, state):
-        key = test.id()
+        key = test_identity(test)
         start = self.started.pop(key, None)
         if key in self.observations:
             state = "MULTIPLE_OUTCOMES"
