@@ -539,3 +539,16 @@ revalidates pagination. Never dispatch a candidate or expose its input values.
 ### Root Shell MCP transient interruption — 2026-12-04 (Cairo)
 
 The development application deployment a2somsrig8rra53tt0htywnz (0c12c65) started at 23:25:49 UTC on Dec 3, recorded container removal at 23:26:05 and completed at 23:26:19. A client internal failure coincided with replacement; authenticated calls succeeded afterward. A later development deployment exa0xxhljqpuggt2nyq6fvn6 repeated the removal/startup sequence. This supports a transient deployment interruption, not a proven underlying OAuth or SSH credential fault. The existing native webhook skip-marker rule is all-messages-match. The operator-local Git transport helper now observes the exact outgoing commit range, distinguishes source-only from release intent, flags missing deployment markers and CI suppression, and returns a nonzero status for unconfirmed or incompatible intent. Repository agent guidance requires this check (or equivalent exact GitHub range inspection) before source-only pushes. No live settings, webhook code, branch binding or auth changes. This is preventive workflow discipline, not server-side enforcement: independent writers ignoring it can still trigger deployment. Explicit service replacement and full active-request continuity remain separate operational concerns.
+
+
+### Persistent member request binding
+
+New canonical batches retain ordered original member hashes inside the existing
+atomic manifest, linked to the batch request digest. Native and inventory members
+also retain a prepared semantic hash only when it matches normalized original
+arguments. Historical projections distinguish a persisted member binding from a
+reconstructed full request. Sibling retention is not required for the former.
+Shell and parameterized scoped readbacks retain original hashes only; no command,
+argument value or missing predicate is reconstructed from a digest. These local
+checksums do not authenticate an adversarially rewritten store or prove execution.
+Legacy manifests remain readable; no migration or automatic retry is performed.

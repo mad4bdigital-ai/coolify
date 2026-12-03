@@ -3116,6 +3116,45 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
             self.assertEqual(result["catalog_context"]["family"], "wpcli")
 
+    def test_persisted_member_request_binding_does_not_require_other_members(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            batch_id = "c"*32
+            ids = ["a"*32, "b"*32]
+            request = {"operation": "artifact_delivery", "target_id": "private-target",
+                       "scope_id": "private-scope", "filename": "private.zip",
+                       "artifact_sha256": "d"*64, "chunk_count": 1}
+            items = [{**request, "timeout_seconds": 60}, {**request, "filename": "other.zip"}]
+            identity = shell_jobs.batch_request_identity("native", items)
+            digest = shell_jobs._batch_request_digest(identity)
+            manifest = {"contract": "registry.durable-job-batch.v1", "batch_id": batch_id,
+                        "job_ids": ids, "request_contract": identity["contract"], "request_sha256": digest}
+            manifest["member_request_bindings"] = shell_jobs._member_request_bindings(
+                batch_id, digest, ids, identity, [{"native": request}, {"rejection": "fixture"}])
+            directory = shell_jobs._batch_path(batch_id)
+            directory.mkdir(parents=True)
+            shell_jobs._write(directory / "manifest.json", manifest)
+            self.assertEqual(shell_jobs._load_batch_manifest(batch_id), manifest)
+            self.assertNotIn("private", json.dumps(manifest["member_request_bindings"]))
+            self.assertIsNone(manifest["member_request_bindings"]["members"][1]["semantic_sha256"])
+            job = Path(tmp) / ids[0]
+            job.mkdir()
+            data = {"job_id": ids[0], "batch_id": batch_id, "job_kind": "native"}
+            shell_jobs._write(job / "input.json", {"native": request, "timeout": 60})
+            with patch("shell_jobs._historical_structured_batch_identity",
+                       side_effect=AssertionError("unnecessary discovery")):
+                result = shell_jobs._historical_registered_operation(ids[0], data, manifest)
+            self.assertEqual(result["state"], "PERSISTED_MEMBER_BINDING_MATCHED")
+            self.assertFalse(result["effect_verified"])
+            self.assertEqual(result["native_verification_context"]["routes"],
+                             [{"operation": "file_sha256", "family": "simple"}])
+            shell_jobs._write(job / "input.json", {"native": {**request, "filename": "changed.zip"}, "timeout": 60})
+            self.assertEqual(shell_jobs._historical_registered_operation(ids[0], data, manifest)["state"],
+                             "PERSISTED_MEMBER_BINDING_CONFLICT")
+            manifest["member_request_bindings"]["members"].reverse()
+            shell_jobs._write(directory / "manifest.json", manifest)
+            with self.assertRaises(shell_jobs.BatchError):
+                shell_jobs._load_batch_manifest(batch_id)
+
     def test_historical_structured_batch_identity_requires_full_ordered_digest(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             batch_id = "c"*32

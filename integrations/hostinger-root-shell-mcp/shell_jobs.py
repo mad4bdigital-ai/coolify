@@ -5023,6 +5023,24 @@ def _historical_structured_batch_identity(manifest):
         return {"state": "BATCH_MEMBER_INPUT_UNAVAILABLE"}
 
 
+def _historical_persisted_member_binding(job_id, data, manifest, kind, request):
+    """Check the pre-dispatch member projection without reconstructing options."""
+    record = manifest.get("member_request_bindings")
+    if record is None:
+        return {"state": "NOT_RECORDED"}
+    index = manifest["job_ids"].index(job_id)
+    member = record["members"][index]
+    base = {"original_member_sha256": member["original_member_sha256"]}
+    if data.get("job_id") != job_id or data.get("batch_id") != manifest["batch_id"]:
+        return {**base, "state": "BATCH_MEMBER_IDENTITY_CONFLICT"}
+    semantic = member["semantic_sha256"]
+    if semantic is None:
+        return {**base, "state": "MEMBER_DIGEST_ONLY"}
+    if semantic != _batch_request_digest([kind, request]):
+        return {**base, "state": "BATCH_MEMBER_IDENTITY_CONFLICT"}
+    return {**base, "state": "PERSISTED_MEMBER_BINDING_MATCHED"}
+
+
 def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
     """Project registered adapter context from retained structured intent.
 
@@ -5070,7 +5088,12 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
         # Never substitute prepared arguments for the original identity.
         exact = False
         batch_state = None
-        if len(manifest["job_ids"]) > 1:
+        persisted = _historical_persisted_member_binding(job_id, data, manifest, kind, request)
+        bound = persisted["state"] == "PERSISTED_MEMBER_BINDING_MATCHED"
+        if persisted["state"] == "BATCH_MEMBER_IDENTITY_CONFLICT":
+            return {**base, "state": "PERSISTED_MEMBER_BINDING_CONFLICT",
+                    "batch_identity_reconstruction": "BATCH_MEMBER_IDENTITY_CONFLICT"}
+        if not bound and len(manifest["job_ids"]) > 1:
             key = (manifest.get("batch_id"), manifest["request_sha256"], tuple(manifest["job_ids"]))
             cache = batch_cache if batch_cache is not None else {}
             if key not in cache:
@@ -5081,7 +5104,7 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
                      and recovered["member_digests"].get(job_id) == _batch_request_digest([kind, request]))
             if batch_state == "BATCH_EXACT_REQUEST_MATCHED" and not exact:
                 batch_state = "BATCH_MEMBER_IDENTITY_CONFLICT"
-        if len(manifest["job_ids"]) == 1 and kind != "scoped_readback":
+        if not bound and len(manifest["job_ids"]) == 1 and kind != "scoped_readback":
             variants = [request]
             timeout = payload.get("timeout")
             if type(timeout) is int and 1 <= timeout <= 86400:
@@ -5094,7 +5117,9 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
                     identity = batch_request_identity(identity_kind, [item], default_timeout_seconds=default)
                     if _batch_request_digest(identity) == manifest["request_sha256"]:
                         exact = True
-        return {**base, "state": "EXACT_REQUEST_MATCHED" if exact else "RETAINED_OPERATION_HINT",
+        return {**base, "state": "EXACT_REQUEST_MATCHED" if exact else
+                "PERSISTED_MEMBER_BINDING_MATCHED" if bound else "RETAINED_OPERATION_HINT",
+                **({"persisted_member_binding": persisted} if persisted["state"] != "NOT_RECORDED" else {}),
                 "operation_family": "REGISTERED_NATIVE" if kind == "native" else "REGISTERED_READBACK",
                 "operation_hint": operation,
                 "hint_source": "current_adapter_catalog",
@@ -5102,7 +5127,7 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
                 "scope_identity_sha256": _batch_request_digest(
                     {"target_id": request["target_id"], "scope_id": request["scope_id"]}),
                 **({"native_verification_context": historical_verification_context(
-                    request, exact=exact)} if kind == "native" else {}),
+                    request, exact=exact or bound)} if kind == "native" else {}),
                 "catalog_context": ({"provider": spec["provider"], "acceptance": spec["acceptance"],
                     "acceptance_intent_model": spec["acceptance_intent_model"]}
                     if kind == "native" else {"family": spec["family"],
@@ -5274,7 +5299,7 @@ def _historical_verification_plan(row):
                 "verification_request_sha256": context["verification_request_sha256"],
                 "expectation_source": context["expectation_source"],
                 "historical_predicate_bound": True}
-    if semantic.get("state") != "EXACT_REQUEST_MATCHED":
+    if semantic.get("state") not in ("EXACT_REQUEST_MATCHED", "PERSISTED_MEMBER_BINDING_MATCHED"):
         return {**base, "state": "EXACT_OPERATION_IDENTITY_REQUIRED"}
     family = semantic.get("operation_family")
     operation = semantic.get("operation_hint")
@@ -5410,6 +5435,8 @@ def _historical_evidence_rows():
                       else "EXACT_REQUEST_WITHOUT_PREDICATE" if (
                           binding.get("direct_request_identity_state") == "EXACT_REQUEST_MATCHED"
                           or binding.get("historical_operation_context", {}).get("state") == "EXACT_REQUEST_MATCHED")
+                      else "PERSISTED_MEMBER_WITHOUT_PREDICATE" if (
+                          binding.get("historical_operation_context", {}).get("state") == "PERSISTED_MEMBER_BINDING_MATCHED")
                       else "BATCH_MEMBERSHIP_WITHOUT_PREDICATE" if binding["state"] == "BATCH_MEMBER_MATCHED"
                       else "MEMBERSHIP_CANDIDATE_WITHOUT_BOUND_PREDICATE" if (
                           candidate.get("state") == "UNIQUE_MEMBERSHIP_CANDIDATE")
@@ -6767,6 +6794,8 @@ def _load_batch_manifest(batch_id):
                     or record != _effect_expectation_manifest(batch_id, manifest["request_sha256"],
                         manifest["job_ids"], record["predicates"], validate_catalog=False)):
                 raise ValueError("invalid_effect_expectation_binding")
+        if "member_request_bindings" in manifest:
+            _validate_member_request_bindings(manifest)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise BatchError("invalid_batch_manifest") from None
     return manifest
@@ -6893,6 +6922,67 @@ def _validate_effect_expectations(expectations, count, *, validate_catalog=True)
         # validates against today's registered operation catalog.
         if validate_catalog:
             validate_assessment_request(args)
+
+
+def _member_request_bindings(batch_id, digest, identifiers, identity, jobs):
+    """Bind original ordered member hashes to recoverable prepared semantics.
+
+    This is local pre-dispatch evidence, not a signature, receipt, or proof
+    that the original request can be reconstructed from its hash.
+    """
+    contract = _request_contract(identity)
+    if contract in ("registry.direct-root-shell.v1", "registry.async-root-shell.v1"):
+        original = [identity]
+    elif contract == "registry.root-shell-batch.v1":
+        original = identity.get("jobs")
+    elif contract in ("registry.native-workflow-batch.v1", "registry.scoped-readback-batch.v1"):
+        original = identity.get("operations")
+    else:
+        return None
+    if not isinstance(original, list) or len(original) != len(identifiers):
+        return None
+    members = []
+    for job_id, item, job in zip(identifiers, original, jobs):
+        semantic = None
+        if isinstance(item, dict):
+            if contract == "registry.native-workflow-batch.v1" and "native" in job:
+                request = {k: v for k, v in item.items() if k != "timeout_seconds"}
+                if request == job["native"]:
+                    semantic = _batch_request_digest(["native", request])
+            elif contract == "registry.scoped-readback-batch.v1" and "inventory" in job:
+                request = {"post_id": 0, **{k: v for k, v in item.items()
+                            if k not in ("timeout_seconds", "expected_payload_bytes")}}
+                if request == job["inventory"]:
+                    semantic = _batch_request_digest(["inventory", request])
+        members.append({"job_id": job_id, "original_member_sha256": _batch_request_digest(item),
+                        "semantic_sha256": semantic})
+    record = {"contract": "registry.batch-member-request-bindings.v1", "batch_id": batch_id,
+              "request_contract": contract, "request_sha256": digest, "members": members}
+    return {**record, "binding_sha256": _batch_request_digest(record)}
+
+
+def _validate_member_request_bindings(manifest):
+    record = manifest["member_request_bindings"]
+    def digest(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    if (not isinstance(record, dict) or set(record) != {
+            "contract", "batch_id", "request_contract", "request_sha256", "members", "binding_sha256"}
+            or record["contract"] != "registry.batch-member-request-bindings.v1"
+            or any(record[k] != manifest[k] for k in ("batch_id", "request_contract", "request_sha256"))
+            or record["request_contract"] not in ("registry.direct-root-shell.v1", "registry.async-root-shell.v1",
+                "registry.root-shell-batch.v1", "registry.native-workflow-batch.v1", "registry.scoped-readback-batch.v1")
+            or not isinstance(record["members"], list)
+            or len(record["members"]) != len(manifest["job_ids"])):
+        raise ValueError("invalid_member_request_binding")
+    for job_id, member in zip(manifest["job_ids"], record["members"]):
+        if (not isinstance(member, dict) or set(member) != {"job_id", "original_member_sha256", "semantic_sha256"}
+                or member["job_id"] != job_id or not digest(member["original_member_sha256"])
+                or (member["semantic_sha256"] is not None and (
+                    not digest(member["semantic_sha256"]) or record["request_contract"] not in (
+                        "registry.native-workflow-batch.v1", "registry.scoped-readback-batch.v1")))):
+            raise ValueError("invalid_member_request_binding")
+    if record["binding_sha256"] != _batch_request_digest({k: v for k, v in record.items() if k != "binding_sha256"}):
+        raise ValueError("invalid_member_request_binding")
 
 
 def _effect_expectation_manifest(batch_id, request_sha256, job_ids, expectations, *, validate_catalog=True):
@@ -7299,8 +7389,10 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
                 raise ValueError("invalid_effect_expectation_contract")
             expectation_record["effect_expectations"] = _effect_expectation_manifest(
                 batch_id, digest, identifiers, identity["effect_expectations"])
+        member_record = _member_request_bindings(batch_id, digest, identifiers, identity, jobs)
         _publish_batch_manifest(directory, {
             **expectation_record,
+            **({"member_request_bindings": member_record} if member_record is not None else {}),
             "contract": "registry.durable-job-batch.v1",
             "batch_id": batch_id, "request_sha256": digest, "job_ids": identifiers,
             "request_contract": _request_contract(identity),
