@@ -251,9 +251,29 @@ async def with_session(action):
             raise
 
 
+def authentication_contract():
+    """Describe the implemented boundary; do not infer caller identity or authority.
+
+    Registry's OAuth gateway authenticates ingress. Coolify's existing
+    Sanctum/team middleware authenticates the separate provider session.
+    No token exchange, delegated identity, or cross-audience signature
+    validation is implemented by this client.
+    """
+    return {"contract": "registry.coolify-authentication-boundary.v1",
+            "ingress_authentication": "registry_oauth_gateway",
+            "provider_authentication": "coolify_sanctum_team_token",
+            "credential_source": "private_provider_file",
+            "caller_identity_delegated": False,
+            "token_exchange_supported": False,
+            "signing_secret_reuse_supported": False,
+            "automatic_fallback": False,
+            "authorization_inferred": False}
+
+
 async def discover():
     base = {"provider": "coolify", "configured": False, "capabilities": [],
-            "mutation_supported": False, "workflow_dispatch_supported": False}
+            "mutation_supported": False, "workflow_dispatch_supported": False,
+            "authentication": authentication_contract()}
     try:
         details = binding()
     except (OSError, ValueError) as exc:

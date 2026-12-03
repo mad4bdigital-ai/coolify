@@ -11,6 +11,36 @@ class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "UNAVAILABLE")
         self.assertEqual(result["capabilities"], [])
 
+    async def test_gateway_secret_is_not_provider_authentication(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cp, "TOKEN_PATH", Path(tmp) / "token"), \
+                patch.dict(cp.os.environ, {"COOLIFY_PROVIDER_MCP_URL": "https://example.invalid/mcp",
+                                           "SHELL_TOKEN_SIGNING_SECRET": "fixture-gateway-only",
+                                           "TOKEN_SIGNING_SECRET": "fixture-gateway-only"}), \
+                patch.object(cp, "with_session", new=AsyncMock()) as session:
+            result = await cp.discover()
+            self.assertEqual(result["reason"], "provider_token_missing")
+            self.assertFalse(result["configured"])
+            self.assertFalse(result["workflow_dispatch_supported"])
+            self.assertFalse(result["authentication"]["caller_identity_delegated"])
+            self.assertFalse(result["authentication"]["token_exchange_supported"])
+            self.assertFalse(result["authentication"]["signing_secret_reuse_supported"])
+            self.assertFalse(result["authentication"]["authorization_inferred"])
+            self.assertNotIn("fixture-gateway-only", str(result))
+            session.assert_not_awaited()
+
+    async def test_discovered_service_credential_does_not_attest_caller_delegation(self):
+        with patch.object(cp, "binding", return_value=("https://example.invalid/mcp", "fixture-token")), \
+                patch.object(cp, "with_session", new=AsyncMock(return_value=[])):
+            result = await cp.discover()
+        self.assertEqual(result["state"], "DISCOVERED")
+        self.assertTrue(result["configured"])
+        self.assertEqual(result["authentication"]["provider_authentication"], "coolify_sanctum_team_token")
+        self.assertFalse(result["authentication"]["caller_identity_delegated"])
+        self.assertFalse(result["authentication"]["authorization_inferred"])
+        self.assertNotIn("fixture-token", str(result))
+
     async def test_binding_failure_reasons_do_not_disclose_credentials(self):
         import tempfile
         from pathlib import Path
