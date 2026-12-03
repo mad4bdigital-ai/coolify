@@ -3353,6 +3353,16 @@ def _read_deployment_fence():
     return record
 
 
+def deployment_admission_block():
+    """Local admission reason; callers must hold the root lock for atomic claims."""
+    try:
+        if not ROOT.is_dir() or ROOT.is_symlink():
+            raise ValueError("job_store_unavailable")
+        return "deployment_admission_paused" if _read_deployment_fence() is not None else None
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return "deployment_admission_fence_unavailable"
+
+
 def deployment_admission_fence_observation():
     """A read-only observation, not a grant and not a remote process check."""
     try:
@@ -3420,12 +3430,9 @@ def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, bat
         locked = _admission_clock()
         # The same lock protects the marker transition and worker admission.
         # Invalid markers fail closed; existing receipt/status reads stay available.
-        try:
-            paused = _read_deployment_fence() is not None
-        except (OSError, ValueError, TypeError, UnicodeError):
-            return {"state": "rejected", "error": "deployment_admission_fence_unavailable"}
-        if paused:
-            return {"state": "rejected", "error": "deployment_admission_paused"}
+        blocked = deployment_admission_block()
+        if blocked:
+            return {"state": "rejected", "error": blocked}
         result = _start_locked(argv, timeout_seconds, key_name, job_id=job_id, batch_id=batch_id, private_home=private_home, inventory=inventory, timing_context=timing_context, expected_payload_bytes=expected_payload_bytes, memory_reservation_bytes=memory_reservation_bytes, capture_prefix=capture_prefix, **({'native': native} if native is not None else {}))
     finally:
         if "locked" in locals():

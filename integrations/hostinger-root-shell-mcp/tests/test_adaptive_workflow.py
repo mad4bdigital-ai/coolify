@@ -650,6 +650,60 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
 
 
+    async def test_deployment_pause_reconciles_receipts_without_new_dispatch(self):
+        self.create([read("a"), read("b", ["a"])])
+        w.set_autorun(self.id, True)
+        await self.advance()
+        jobs.change_deployment_admission_fence("pause", "f"*32, "c"*40)
+        self.finish(self.calls[0])
+        reports = await w.autonomous_tick(self.submit, self.submit)
+        report = reports[0]
+        self.assertEqual(report["nodes"]["a"]["state"], "completed")
+        self.assertEqual(report["nodes"]["b"]["state"], "pending")
+        self.assertEqual(report["dispatch"]["deferred"]["workflow"], "deployment_admission_paused")
+        self.assertTrue(report["autorun"]["enabled"])
+        self.assertEqual(len(self.calls), 1)
+        jobs.change_deployment_admission_fence("resume", "f"*32, "c"*40)
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_deployment_pause_blocks_new_autorun_and_remote_probes(self):
+        from unittest.mock import AsyncMock
+        self.create([read("a")])
+        jobs.change_deployment_admission_fence("pause", "f"*32, "c"*40)
+        with self.assertRaisesRegex(ValueError, "deployment_admission_paused"):
+            w.set_autorun(self.id, True)
+        probe = AsyncMock()
+        result = await w.advance(self.id, self.submit, self.submit, observe_remote=probe)
+        probe.assert_not_awaited()
+        self.assertEqual(result["dispatch"]["deferred"]["workflow"], "deployment_admission_paused")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(w.set_autorun(self.id, False)["autorun"]["enabled"])
+
+    async def test_deployment_pause_after_remote_observation_blocks_dispatch(self):
+        self.create([read("a")])
+        async def observe(target, scope):
+            jobs.change_deployment_admission_fence("pause", "f"*32, "c"*40)
+            return {"state": "UNAVAILABLE"}
+        result = await w.advance(self.id, self.submit, self.submit, observe_remote=observe)
+        self.assertEqual(result["dispatch"]["deferred"]["workflow"], "deployment_admission_paused")
+        self.assertFalse(self.calls)
+
+    async def test_deployment_rejected_claim_remains_pending(self):
+        self.create([read("a")])
+        async def reject(bid, args):
+            self.calls.append(bid)
+            jobs.change_deployment_admission_fence("pause", "f"*32, "c"*40)
+            self.records[bid] = {"items": [{"job_id": bid, "admission": {
+                "state": "rejected", "error": "deployment_admission_paused"}}]}
+        result = await w.advance(self.id, reject, reject)
+        self.assertEqual(result["nodes"]["a"]["state"], "pending")
+        self.assertEqual(result["nodes"]["a"]["attempts"][-1]["state"], "rejected")
+        jobs.change_deployment_admission_fence("resume", "f"*32, "c"*40)
+        await self.advance()
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(self.calls[0], self.calls[1])
+
     async def test_autorun_requires_opt_in_and_survives_new_tick(self):
         self.create([read("a"), read("b", ["a"])])
         self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])

@@ -26,7 +26,8 @@ ACTIVE = {"dispatching", "running", "unknown"}
 TERMINAL = SUCCESS | {"failed", "rejected", "blocked_dependency", "verification_failed"}
 RESOURCE_REJECTIONS = {"insufficient_job_storage", "insufficient_job_memory", "workflow_execution_conflict",
                        "insufficient_job_processes", "insufficient_job_file_descriptors", "insufficient_job_inodes",
-                       "worker_pressure_capacity_deferred"}
+                       "worker_pressure_capacity_deferred", "deployment_admission_paused",
+                       "deployment_admission_fence_unavailable"}
 
 
 # Bounded, process-local diagnostics. Never use task names, arguments,
@@ -1532,15 +1533,18 @@ def _reserve_dispatch(directory, record, name, node, attempt, kind):
     # Publish the claim before releasing it; the subsequent normal admission
     # validates its own batch and remains the sole worker creation path.
     with _admission_lock():
+        blocked = jobs.deployment_admission_block()
+        if blocked:
+            return False, 0, 0, blocked
         active, unresolved = _external_activity()
         if any(kind != "readback" or item["kind"] == "shell" for item in active):
-            return False, len(active), unresolved
+            return False, len(active), unresolved, "external_durable_execution_conflict"
         attempt["claim_revision"] = record["revision"] + 1
         node["attempts"].append(attempt)
         node.update(state="dispatching", reason=None)
         record["revision"] += 1
         _save(directory, record)
-        return True, len(active), unresolved
+        return True, len(active), unresolved, None
 
 
 def _active_claims(records=None):
@@ -1838,6 +1842,15 @@ async def advance(plan_id, submit_shell, submit_readback, *, autonomous=False, s
             pass
 
 
+def _deployment_deferred(record):
+    blocked = jobs.deployment_admission_block()
+    if blocked:
+        return {**_view(record), "dispatch": {"submitted_intents": [],
+                "deferred": {"workflow": blocked}, "remote_capacity_verified": False,
+                "remote_observations": [], "remote_process_tree_verified": False}}
+    return None
+
+
 async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None):
     _count("advance_autonomous" if autonomous else "advance_manual")
     directory = _directory(plan_id)
@@ -1853,6 +1866,9 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             if autonomous and not record.get("autorun", {}).get("enabled"):
                 return _view(record)
             _refresh_workflows(directory, record)
+            blocked = _deployment_deferred(record)
+            if blocked is not None:
+                return blocked
             _enrich_matching_acceptance_evidence(directory, record)
             snapshot_revision = record["revision"]
             keys, native_requests = _observation_requests(record, submit_native, include_native_requests=True)
@@ -1889,6 +1905,9 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                 "remote_capacity_verified": False, "remote_observations": []}}
         # Recompute all claims and budgets after the unlocked observations.
         _refresh_workflows(directory, record)
+        blocked = _deployment_deferred(record)
+        if blocked is not None:
+            return blocked
         if snapshot_revision is None:
             _enrich_matching_acceptance_evidence(directory, record)
         budget, capacity = _capacity(None)
@@ -1999,11 +2018,13 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             if semantic_identity is not None:
                 attempt["semantic_readback_sha256"] = semantic_identity
             with _dispatch_fence(directory, attempt):
-                reserved, observed_active, observed_unresolved = _reserve_dispatch(
+                reserved, observed_active, observed_unresolved, reason = _reserve_dispatch(
                     directory, record, name, node, attempt, kind)
                 if not reserved:
                     _count("defer_conflict")
-                    deferred[name] = "external_durable_execution_conflict"
+                    deferred[name] = reason
+                    if reason in ("deployment_admission_paused", "deployment_admission_fence_unavailable"):
+                        break
                     continue
                 claim_revision = attempt["claim_revision"]
                 batch_id = attempt["batch_id"]
@@ -2099,11 +2120,18 @@ def set_autorun(plan_id, enabled):
         if enabled and _closure({node["state"] for node in record["nodes"].values()}) != "OPEN":
             raise ValueError("workflow_requires_reconciliation_or_is_closed")
         control = {"enabled": enabled, "state": "waiting" if enabled else "paused"}
-        if record.get("autorun") != control:
-            record["autorun"] = control
-            record["revision"] += 1
-            _save(directory, record)
-            _wake_scheduler()
+        # Same lock order as dispatch reservation: coordinator, then admission.
+        # Disabling remains available even while deployment admission is paused.
+        with _admission_lock():
+            if enabled:
+                blocked = jobs.deployment_admission_block()
+                if blocked:
+                    raise ValueError(blocked)
+            if record.get("autorun") != control:
+                record["autorun"] = control
+                record["revision"] += 1
+                _save(directory, record)
+                _wake_scheduler()
         return _view(record)
 
 

@@ -375,3 +375,7 @@ from drain_lock_held and deployment_authorized, which remain false.
 Do not enable the marker on a mixed-version service where old workers do
 not honor it. No new MCP mutation or scheduler is registered, and no
 release-ref move or service replacement is authorized by this marker.
+
+## Deployment admission fence: workflow integration
+
+The existing root admission lock now covers workflow dispatch claims and enabling autorun. Manual and autonomous advances refresh retained receipts before deferring on a paused or invalid fence, and check again after remote observations. An already-started probe is not cancelled. A fence appearing between claim and worker admission produces a preserved rejected receipt and pending workflow node, not a terminal failure or an uncertain replay. Existing opt-in is retained; disabling remains available. The fence does not certify remote settlement or authorize deployment. Direct synchronous remote calls, in-flight probes and deployment entrypoint integration remain outside this increment.
