@@ -285,6 +285,38 @@ def validate(request):
     return request
 
 
+def inspect_request_contract(request):
+    """Describe technical contract mismatches for a newly proposed native request.
+
+    This is advisory validation only. It does not modify arguments, select
+    alternative operations, prove authorization, or perform dispatch.
+    """
+    base = {"contract": "registry.native-request-contract-inspection.v1",
+            "execution_performed": False, "execution_authorized": False,
+            "request_modified": False, "automatic_retry": False}
+    if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
+        return {**base, "state": "INVALID", "reason": "native_operation_not_registered"}
+    adapter = _ADAPTERS.get(request["operation"])
+    if adapter is None:
+        return {**base, "state": "INVALID", "reason": "native_operation_not_registered"}
+    expected = {"operation", *adapter["spec"]["parameters"]}
+    missing = sorted(expected - request.keys())
+    unexpected_count = len(request.keys() - expected)
+    details = {"operation": adapter["spec"]["operation"],
+               "missing_parameters": missing,
+               "unexpected_parameter_count": unexpected_count}
+    if missing or unexpected_count:
+        return {**base, **details, "state": "INVALID", "reason": "invalid_native_arguments"}
+    try:
+        validate(request)
+    except (ValueError, TypeError, KeyError):
+        return {**base, **details, "state": "INVALID", "reason": "native_argument_validation_failed"}
+    except OSError:
+        return {**base, **details, "state": "UNAVAILABLE", "reason": "validation_unavailable"}
+    return {**base, **details, "state": "CONTRACT_VALIDATED",
+            "authorization_verified": False}
+
+
 def verified_receipt(request, receipt):
     try:
         validate(request)

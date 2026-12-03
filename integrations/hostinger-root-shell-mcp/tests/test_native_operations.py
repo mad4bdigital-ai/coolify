@@ -19,6 +19,38 @@ REQUEST = {"operation": "artifact_delivery", "target_id": "fixture", "scope_id":
 
 
 class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_contract_inspection_is_advisory_and_does_not_execute(self):
+        original = dict(REQUEST)
+        with patch.object(native, "deliver_artifact", new=AsyncMock()) as deliver:
+            result = native.inspect_request_contract(original)
+            deliver.assert_not_awaited()
+        self.assertEqual(result["state"], "CONTRACT_VALIDATED")
+        self.assertEqual(original, REQUEST)
+        self.assertFalse(result["execution_authorized"])
+        self.assertFalse(result["request_modified"])
+        self.assertFalse(result["automatic_retry"])
+
+    async def test_contract_inspection_reports_registered_missing_parameters(self):
+        request = {k: v for k, v in REQUEST.items() if k != "filename"}
+        request["private-extra-key"] = "private-value"
+        result = native.inspect_request_contract(request)
+        self.assertEqual(result["missing_parameters"], ["filename"])
+        self.assertEqual(result["unexpected_parameter_count"], 1)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["state"], "INVALID")
+
+    async def test_contract_inspection_does_not_repair_invalid_values(self):
+        request = {**REQUEST, "chunk_count": "1"}
+        result = native.inspect_request_contract(request)
+        self.assertEqual(result["state"], "INVALID")
+        self.assertEqual(result["reason"], "native_argument_validation_failed")
+        self.assertEqual(request["chunk_count"], "1")
+
+    async def test_contract_inspection_unknown_operation_not_remapped(self):
+        result = native.inspect_request_contract({**REQUEST, "operation": "private-operation"})
+        self.assertEqual(result["reason"], "native_operation_not_registered")
+        self.assertNotIn("private-operation", json.dumps(result))
+
     async def test_acceptance_context_matches_native_predicate_receipt(self):
         request = self.row_request()
         with patch.object(application, "reconcile_row", new=AsyncMock(side_effect=[

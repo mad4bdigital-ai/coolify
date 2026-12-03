@@ -953,6 +953,17 @@ def get_adaptive_workflow_operation_catalog() -> dict:
 
 
 @server.tool()
+def inspect_native_request_contract(request: dict) -> dict:
+    """Validate the technical shape of a new native request against its registered contract.
+
+    No execution, argument rewriting, alternate operation selection, or
+    authorization decision. Do not use this to retry denied operations.
+    """
+    from native_operations import inspect_request_contract
+    return inspect_request_contract(request)
+
+
+@server.tool()
 def preview_adaptive_workflow_dependencies(tasks: list[dict], max_parallel: int | None = None,
                                            readback_retries: int = 1) -> dict:
     """Preview exact producer/readback edges without saving, executing or echoing task arguments."""
