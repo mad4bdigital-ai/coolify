@@ -18,6 +18,50 @@ def handler(name):
     return namespace[name]
 
 
+class ShutdownSettlementTests(unittest.TestCase):
+    def test_final_settlement_before_owner_release_even_on_service_error(self):
+        from contextlib import contextmanager
+        import logging
+        events = []
+        @contextmanager
+        def owner():
+            events.append("owner_acquired")
+            try:
+                yield
+            finally:
+                events.append("owner_released")
+        async def service():
+            events.append("service")
+            raise RuntimeError("fixture")
+        def settle(limit, apply):
+            self.assertEqual((limit, apply), (16, True))
+            events.append("settlement")
+            return {"persisted": 1}
+        main = handler("main")
+        main.__globals__.update(logging=logging, run_registry_service=service)
+        with patch.object(shell_jobs, "service_store_owner", owner), patch.object(
+                shell_jobs, "recover_active_jobs", return_value={}), patch.object(
+                shell_jobs, "_resource_setting", return_value=16), patch.object(
+                shell_jobs, "local_settlement_tick", side_effect=settle):
+            with self.assertRaisesRegex(RuntimeError, "fixture"):
+                main()
+        self.assertEqual(events, ["owner_acquired", "service", "settlement", "owner_released"])
+
+    def test_final_settlement_failure_does_not_override_service_result(self):
+        from contextlib import nullcontext
+        import logging
+        async def service():
+            return None
+        main = handler("main")
+        main.__globals__.update(logging=logging, run_registry_service=service)
+        with patch.object(shell_jobs, "service_store_owner", return_value=nullcontext()), patch.object(
+                shell_jobs, "recover_active_jobs", return_value={}), patch.object(
+                shell_jobs, "_resource_setting", return_value=16), patch.object(
+                shell_jobs, "local_settlement_tick", side_effect=OSError("fixture")) as settle:
+            main()
+        settle.assert_called_once_with(16, True)
+
+
 class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_advisory_inspection_handlers_preserve_input_and_authority_boundary(self):
         import native_operations
