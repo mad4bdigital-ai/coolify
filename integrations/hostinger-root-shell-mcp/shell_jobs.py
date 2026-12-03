@@ -1621,6 +1621,26 @@ def _admit_job(argv=None, timeout_seconds=3600, key_name='', *, job_id=None, bat
         os.close(fd)
 
 
+def _effect_admission_context(job_id, batch_id, *, registered_readback=False, native=False):
+    """Classify acceptance coverage using existing trusted admission inputs."""
+    if native:
+        return "REGISTERED_NATIVE_ACCEPTANCE"
+    if registered_readback:
+        return "REGISTERED_READBACK"
+    if batch_id is not None:
+        manifest = _load_batch_manifest(batch_id)
+        if job_id not in manifest["job_ids"]:
+            raise ValueError("effect_member_identity_conflict")
+        record = manifest.get("effect_expectations")
+        if record is not None and record["predicates"][manifest["job_ids"].index(job_id)] is not None:
+            return "BATCH_PREDICATE_BOUND"
+        if (ROOT / "_workflows").is_dir():
+            from adaptive_workflow import bound_shell_dispatch_expectation
+            if bound_shell_dispatch_expectation(batch_id, manifest["request_sha256"]):
+                return "WORKFLOW_PREDICATE_BOUND"
+    return "OPAQUE_EFFECT_UNBOUND"
+
+
 def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     # No extra worker or authorization path. Coordinate only where a
     # workflow has an active claim; untouched legacy submissions use the
@@ -1633,6 +1653,19 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             digest = manifest.get("request_sha256")
         if admission_conflict(batch_id, inventory is not None or private_home, digest):
             return {"state": "rejected", "error": "workflow_execution_conflict"}
+    # Operator policy is evaluated before spawning any new worker. Exact
+    # existing batch replays never enter this admission path.
+    effect_policy = os.environ.get("SHELL_EFFECT_EXPECTATION_POLICY", "observe")
+    if effect_policy not in ("observe", "required"):
+        return {"state": "rejected", "error": "invalid_effect_expectation_policy"}
+    try:
+        effect_context = _effect_admission_context(job_id, batch_id,
+            registered_readback=inventory is not None or private_home, native=native is not None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"state": "rejected", "error": "effect_expectation_evidence_unavailable"}
+    if effect_policy == "required" and effect_context == "OPAQUE_EFFECT_UNBOUND":
+        return {"state": "rejected", "error": "independent_effect_expectation_required",
+                "automatic_retry": False}
     _prune()
     reservation = None
     if inventory is not None and expected_payload_bytes is not None:
@@ -1699,7 +1732,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     (directory / "input.json").write_text(json.dumps(payload))
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
-                "storage_reservation_bytes": capacity["new_job_reservation_bytes"]}
+                "storage_reservation_bytes": capacity["new_job_reservation_bytes"],
+                "effect_expectation_admission": effect_context,
+                "effect_expectation_policy": effect_policy}
     if proof_id is not None:
         metadata.update(containment_backend="systemd", readiness_request_id=proof_id,
                         remote_intent_sha256=remote_intent_sha256, remote_output_limit=MAX_LOG_BYTES)
@@ -3199,7 +3234,7 @@ def _load_batch_manifest(batch_id):
                     or manifest.get("request_contract") not in ("registry.direct-root-shell.v1",
                         "registry.async-root-shell.v1", "registry.root-shell-batch.v1")
                     or record != _effect_expectation_manifest(batch_id, manifest["request_sha256"],
-                        manifest["job_ids"], record["predicates"])):
+                        manifest["job_ids"], record["predicates"], validate_catalog=False)):
                 raise ValueError("invalid_effect_expectation_binding")
     except (ValueError, KeyError, TypeError, AttributeError):
         raise BatchError("invalid_batch_manifest") from None
@@ -3304,7 +3339,7 @@ def _batch_request_digest(request):
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _validate_effect_expectations(expectations, count):
+def _validate_effect_expectations(expectations, count, *, validate_catalog=True):
     """Optional per-member immutable predicates, not execution authority."""
     if not isinstance(expectations, list) or len(expectations) != count:
         raise ValueError("invalid_effect_expectations")
@@ -3317,11 +3352,20 @@ def _validate_effect_expectations(expectations, count):
         digest = predicate["expected_stdout_sha256"]
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("invalid_expected_digest")
-        validate_assessment_request(predicate["args"])
+        args = predicate["args"]
+        required = {"target_id", "scope_id", "operation"}
+        if (not isinstance(args, dict) or not required <= set(args)
+                or any(not isinstance(args[k], str) or not args[k] for k in required)
+                or any(type(k) is not str or type(v) not in (str, int) for k, v in args.items())):
+            raise ValueError("invalid_effect_expectation")
+        # Retained intent must survive adapter retirement. Only admission
+        # validates against today's registered operation catalog.
+        if validate_catalog:
+            validate_assessment_request(args)
 
 
-def _effect_expectation_manifest(batch_id, request_sha256, job_ids, expectations):
-    _validate_effect_expectations(expectations, len(job_ids))
+def _effect_expectation_manifest(batch_id, request_sha256, job_ids, expectations, *, validate_catalog=True):
+    _validate_effect_expectations(expectations, len(job_ids), validate_catalog=validate_catalog)
     record = {"contract": "registry.batch-effect-expectations.v1", "batch_id": batch_id,
               "request_sha256": request_sha256, "job_ids": job_ids, "predicates": expectations}
     return {**record, "binding_sha256": _batch_request_digest(record)}

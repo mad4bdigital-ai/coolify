@@ -21,6 +21,43 @@ class BulkJobTests(unittest.TestCase):
             {"argv": ["ssh", "fixture", "read-two"], "timeout_seconds": 10, "key_name": "fixture"},
         ]
 
+    def test_effect_policy_preserves_legacy_replay_and_rejects_new_unbound_jobs(self):
+        from unittest.mock import patch
+        predicate = {"args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"},
+                     "expected_stdout_sha256": "1"*64}
+        with patch.dict("os.environ", {"SHELL_EFFECT_EXPECTATION_POLICY": "observe"}), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            first = shell_jobs.start_batch(self.batch_id, self.jobs[:1])
+            job_id = first["items"][0]["job_id"]
+            self.assertEqual(shell_jobs.status(job_id, include_logs=False)["effect_expectation_admission"],
+                             "OPAQUE_EFFECT_UNBOUND")
+            with patch.dict("os.environ", {"SHELL_EFFECT_EXPECTATION_POLICY": "required"}):
+                self.assertEqual(shell_jobs.start_batch(self.batch_id, self.jobs[:1])["items"][0]["job_id"], job_id)
+                denied = shell_jobs.start_batch("b"*32, self.jobs[:1])
+                self.assertEqual(denied["items"][0]["admission"]["error"], "independent_effect_expectation_required")
+                self.assertEqual(shell_jobs.start(["ssh", "fixture", "command"], 10, "fixture")["error"],
+                                 "independent_effect_expectation_required")
+                identity = shell_jobs.batch_request_identity("shell", [{"command": "fixture"}],
+                                                            effect_expectations=[predicate])
+                bound = shell_jobs.start_batch("c"*32, self.jobs[:1], request_identity=identity)
+                bound_id = bound["items"][0]["job_id"]
+                self.assertEqual(shell_jobs.status(bound_id, include_logs=False)["effect_expectation_admission"],
+                                 "BATCH_PREDICATE_BOUND")
+                self.assertEqual(spawn.call_count, 2)
+
+    def test_retained_predicate_survives_readback_catalog_retirement(self):
+        predicate = {"args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"},
+                     "expected_stdout_sha256": "1"*64}
+        identity = shell_jobs.batch_request_identity("shell", [{"command": "fixture"}],
+                                                      effect_expectations=[predicate])
+        with patch.object(shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()):
+            shell_jobs.start_batch(self.batch_id, self.jobs[:1], request_identity=identity)
+        with patch("readback_operations.validate_assessment_request", side_effect=ValueError("retired")):
+            manifest = shell_jobs._load_batch_manifest(self.batch_id)
+            self.assertEqual(manifest["effect_expectations"]["predicates"], [predicate])
+            with self.assertRaises(ValueError):
+                shell_jobs.batch_request_identity("shell", [{"command": "fixture"}], effect_expectations=[predicate])
+
     def test_effect_expectation_is_persisted_before_spawn_and_part_of_identity(self):
         predicate = {"args": {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"},
                      "expected_stdout_sha256": "1"*64}

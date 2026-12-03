@@ -711,6 +711,19 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(self.calls[0], self.calls[1])
 
+    async def test_bound_shell_dispatch_expectation_requires_exact_active_claim(self):
+        self.create([write("a")])
+        seen = []
+        async def submit(batch, args):
+            digest = jobs._batch_request_digest(w._batch_identity("shell", args[0]))
+            seen.append(w.bound_shell_dispatch_expectation(batch, digest))
+            seen.append(w.bound_shell_dispatch_expectation(batch, "0"*64))
+            await self.submit(batch, args)
+        await w.advance(self.id, submit, self.submit)
+        self.assertEqual(seen, [True, False])
+        digest = jobs._batch_request_digest(w._batch_identity("shell", write("a")["args"]))
+        self.assertFalse(w.bound_shell_dispatch_expectation(self.calls[0], digest))
+
     async def test_historical_effect_context_binds_only_exact_persisted_intent(self):
         self.create([write("a")])
         await self.advance()

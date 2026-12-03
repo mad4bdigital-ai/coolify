@@ -840,6 +840,27 @@ def _independent_effects(kind, args, other_kind, other_args):
         return False
 
 
+def bound_shell_dispatch_expectation(batch_id, request_digest):
+    """Recognize a unique persisted shell attempt, not caller-provided authority."""
+    matches = 0
+    for record in _workflow_records():
+        for task in record["intent"]["tasks"]:
+            if task["kind"] != "shell":
+                continue
+            node = record["nodes"][task["id"]]
+            attempt = node["attempts"][-1] if node["attempts"] else {}
+            if (node["state"] == "dispatching" and node["phase"] == "execute"
+                    and attempt.get("state") == "dispatching" and attempt.get("phase") == "execute"
+                    and attempt.get("batch_id") == batch_id
+                    and request_digest == jobs._batch_request_digest(_batch_identity("shell", task["args"]))):
+                predicate = task.get("verification")
+                if predicate is None:
+                    return False
+                jobs._validate_effect_expectations([predicate], 1)
+                matches += 1
+    return matches == 1
+
+
 def admission_conflict(batch_id, readback, request_digest=None):
     """Called only under the existing job-volume admission lock.
 
