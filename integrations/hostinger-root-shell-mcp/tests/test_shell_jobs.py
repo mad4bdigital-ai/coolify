@@ -370,6 +370,41 @@ class DurableJobTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid_evidence_read_scope"):
                 scope.read(job / "input.json")
 
+    def test_adaptive_evidence_read_prefers_fresh_small_and_nested_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            scope = shell_jobs.EvidenceReadScope(job, adaptive=True)
+            samples = {"status.json": {"state": "running"},
+                       "result.json": {"rows": [{"value": "x" * 512} for _ in range(100)]}}
+            for name, value in samples.items():
+                path = job / name
+                path.write_text(json.dumps(value))
+                self.assertEqual(scope.read(path), value)
+                self.assertEqual(scope.read(path), value)
+            self.assertEqual(scope.reads, 4)
+            self.assertEqual(scope.hits, 0)
+            self.assertFalse(scope.entries)
+            self.assertEqual(scope.direct_only, set(samples))
+            (job / "status.json").write_text('{"state": "completed"}')
+            self.assertEqual(scope.read(job / "status.json")["state"], "completed")
+
+    def test_adaptive_evidence_read_reuses_large_simple_records_without_aliasing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            path = job / "status.json"
+            source = {"state": "running", "value": "x" * 64000}
+            path.write_text(json.dumps(source))
+            scope = shell_jobs.EvidenceReadScope(job, adaptive=True)
+            first = scope.read(path)
+            first["state"] = "changed_in_memory"
+            self.assertEqual(scope.read(path), source)
+            self.assertEqual(scope.hits, 1)
+            self.assertEqual(scope.reads, 1)
+            path.write_text('{"state": "completed"}')
+            self.assertEqual(scope.read(path), {"state": "completed"})
+            self.assertIn(path.name, scope.direct_only)
+            self.assertFalse(scope.entries)
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
@@ -716,8 +751,10 @@ class DurableJobTests(unittest.TestCase):
                 "automatic_retry": False})
             scopes = []
             original = shell_jobs.EvidenceReadScope
-            def observe(directory):
-                scope = original(directory)
+            def observe(directory, **kwargs):
+                # Explicitly exercise the shared strategy for this small fixture.
+                self.assertTrue(kwargs["adaptive"])
+                scope = original(directory, adaptive=False)
                 scopes.append(scope)
                 return scope
             with patch.object(shell_jobs, "EvidenceReadScope", side_effect=observe):
