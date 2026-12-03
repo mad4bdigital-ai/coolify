@@ -15,7 +15,7 @@ import shlex
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import JSONResponse
-from transport_diagnostics import TransportDiagnostics
+from transport_diagnostics import TransportDiagnostics, durable_transport_evidence
 from registry import inventory_response
 from ssh_binding import probe_authenticated_ssh
 from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
@@ -70,7 +70,8 @@ class RegistryFastMCP(FastMCP):
 
     def streamable_http_app(self):
         app = super().streamable_http_app()
-        app.add_middleware(TransportDiagnostics, before_shutdown=self.before_shutdown)
+        app.add_middleware(TransportDiagnostics, before_shutdown=self.before_shutdown,
+                           evidence=durable_transport_evidence())
         return app
 
 
@@ -1227,6 +1228,12 @@ def recheck_adaptive_workflow_verifier(plan_id: str, task_id: str) -> dict:
 
 
 @server.tool()
+def get_transport_evidence(limit: int = 50, batch_id: str = "") -> dict:
+    """Read bounded retained failure and service lifecycle observations; no replay or receipt inference."""
+    return durable_transport_evidence().report(limit, batch_id)
+
+
+@server.tool()
 def list_ssh_keys() -> dict:
     """List mounted SSH key choices without exposing secret contents."""
     return {"choices": list(available_keys()), "key_material_included": False}
@@ -1435,11 +1442,13 @@ def main():
             from cache_budget import configure_advisory_caches
             from shell_jobs import local_compute_capacity
             configure_advisory_caches(local_compute_capacity(), role="service_owner")
+            durable_transport_evidence().append({"event": "service_started"})
             recovery = recover_active_jobs()
             print("shell_job_recovery=" + repr(recovery), flush=True)
             try:
                 asyncio.run(run_registry_service())
             finally:
+                durable_transport_evidence().append({"event": "service_shutdown_observed"})
                 # The service still owns the store, and asyncio.run has joined
                 # its executor. Persist only settlements already eligible under
                 # the existing evidence rules. This is not a worker drain or

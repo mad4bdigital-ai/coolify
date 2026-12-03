@@ -5463,6 +5463,8 @@ def prepare_batch_request_identity(kind, items, operation_id="", default_key_nam
 
 def replay_batch(batch_id, request_identity, *, page_limit=None):
     """Return an existing batch for the same request without dispatch or preflight."""
+    from transport_diagnostics import observe_batch_reference
+    observe_batch_reference(batch_id)
     try:
         manifest = _load_batch_manifest(batch_id)
     except BatchError as exc:
@@ -5607,6 +5609,8 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
     This is not an MCP shell-command interface. The same batch identifier
     and payload never dispatch twice, including after a partial submission.
     """
+    from transport_diagnostics import observe_batch_reference
+    observe_batch_reference(batch_id)
     _validate_batch_page(0, page_limit)
     directory = _batch_path(batch_id)
     if not isinstance(jobs, list) or not jobs:

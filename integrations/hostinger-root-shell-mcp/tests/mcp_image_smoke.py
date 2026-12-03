@@ -39,6 +39,9 @@ async def smoke():
                             "recheck_adaptive_workflow_verifier", "reconcile_adaptive_workflow_claim", "get_root_containment_capabilities",
                             "prove_root_systemd_readiness", "observe_shell_remote_state", "get_shell_remote_receipt", "read_shell_remote_output", "cleanup_shell_remote_output"}
                 assert required <= tools.keys(), required - tools.keys()
+                evidence = response(await session.call_tool("get_transport_evidence", {}))
+                assert evidence["contract"] == "registry.persistent-transport-evidence.v1"
+                assert not evidence["application_execution_verified"] and not evidence["automatic_retry"]
                 # Exercise the advisory inspectors through the installed MCP SDK.
                 assert {"inspect_native_request_contract", "inspect_shell_request_contract",
                         "inspect_shell_batch_contract", "inspect_readback_request_contract"} <= tools.keys()

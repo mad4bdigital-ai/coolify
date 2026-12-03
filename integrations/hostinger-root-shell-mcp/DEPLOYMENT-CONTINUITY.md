@@ -308,3 +308,21 @@ Decision: retain the existing session and read-only provider credential path. Fu
 ## Shared credential binding broker — first integration
 
 Coolify and repository-validation adapters share `credential_broker.py` for bounded, descriptor-verified, private-file token reads. Each adapter retains its own fixed path, configuration, remote endpoint, scope validation, provider-specific error contract and admission rules. No credentials are copied, searched across providers, cached or issued by the broker. Atomic operator-managed replacement is observed on the next read; actual expiry/revocation remains a remote provider decision. The existing operation catalog adds local credential-binding observations; BOUND means local configuration is readable, never successful authentication or permission. No OAuth signing key, caller-supplied secret/path, new service, auto-fallback or authorization grant is supported. The Coolify denial/backpressure gate is unchanged. Hostinger and SSH use their existing contracts and are not migrated in this increment. Provisioning a dedicated Coolify credential remains necessary.
+
+
+### Retained transport observations
+
+The existing transport middleware now retains observed non-success responses
+and service start/shutdown observations in a bounded 128-record atomic ring
+on the existing job volume. Internal batch-call references are captured only
+when the same request context is available, including propagated to_thread
+contexts. References are not receipt or application-effect proof. The new
+get_transport_evidence read-only tool supports bounded batch filtering. Source
+file SHA and process instance are recorded; deployment and commit hints are
+optional and not verified image identity. No request/response bodies, raw
+headers, commands, credentials, or automatic replay are stored. Successful
+responses remain log-only. Abrupt death before publication, upstream failures
+before reaching this backend, missing context propagation and ring eviction
+limit coverage; missing events never establish non-execution. No new volume,
+worker or scheduler is introduced. Live gateway/container events still require
+independent observation and correlation.

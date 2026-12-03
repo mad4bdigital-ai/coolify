@@ -3,8 +3,11 @@ import asyncio
 import hashlib
 import json
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
-from transport_diagnostics import TransportDiagnostics, classify_transport
+from transport_diagnostics import TransportDiagnostics, classify_transport, PersistentTransportEvidence, observe_batch_reference
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
@@ -68,6 +71,46 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(record["response_complete"])
         self.assertEqual(record["exception_type"], "OSError")
         self.assertNotIn("private", str(logs.output))
+
+    async def test_failure_retained_with_observed_batch_and_no_payload(self):
+        from shell_jobs import _write
+        with tempfile.TemporaryDirectory() as directory:
+            journal = PersistentTransportEvidence(directory, _write)
+            self.assertTrue(journal.append({"event": "service_started"}))
+            async def receive():
+                return {"type": "http.disconnect"}
+            async def send(message):
+                pass
+            async def app(scope, receive, send):
+                await asyncio.to_thread(observe_batch_reference, "a" * 32)
+                await receive()
+                raise OSError("private payload")
+            with self.assertLogs("uvicorn.error", level="WARNING"):
+                with self.assertRaises(OSError):
+                    await TransportDiagnostics(app, evidence=journal)(
+                        {"type": "http", "path": "/mcp", "method": "POST",
+                         "headers": [(b"authorization", b"private-token")]}, receive, send)
+            reopened = PersistentTransportEvidence(directory, _write)
+            result = reopened.report(batch_id="a" * 32)
+            self.assertEqual(result["matching_count"], 1)
+            self.assertEqual(result["records"][0]["category"], "TRANSPORT_INCOMPLETE")
+            self.assertFalse(result["application_execution_verified"])
+            self.assertNotIn("private", reopened.path.read_text())
+            self.assertEqual(reopened.report()["retained_count"], 2)
+
+    async def test_bounded_retention_and_corrupt_store_fail_closed(self):
+        from shell_jobs import _write
+        with tempfile.TemporaryDirectory() as directory:
+            journal = PersistentTransportEvidence(directory, _write)
+            with patch("transport_diagnostics._LIMIT", 2):
+                for _ in range(3):
+                    self.assertTrue(journal.append({"event": "service_started"}))
+                self.assertEqual(journal.report(limit=2)["evicted_count"], 1)
+            journal.path.write_text('{"private": "data"}')
+            self.assertEqual(journal.report()["state"], "UNAVAILABLE")
+            with self.assertLogs("uvicorn.error", level="WARNING"):
+                self.assertFalse(journal.append({"event": "service_started"}))
+            self.assertEqual(journal.path.read_text(), '{"private": "data"}')
 
     async def test_disconnect_after_final_body_is_not_early_disconnect(self):
         async def receive():
