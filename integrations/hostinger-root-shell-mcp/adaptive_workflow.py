@@ -2103,8 +2103,42 @@ def set_autorun(plan_id, enabled):
         return _view(record)
 
 
+def _reconcile_inactive_plan(directory):
+    """Refresh retained receipts for a non-dispatching plan under the existing lock.
+
+    Pause controls admission, not observation of an already submitted claim.
+    Keep the saved autorun control and acceptance bindings unchanged.
+    Never submit a worker or verify a new remote effect here.
+    """
+    with _lock():
+        record = _load(directory)
+        if record.get("autorun", {}).get("enabled"):
+            return None
+        tasks = {task["id"]: task for task in record["intent"]["tasks"]}
+        active = [name for name, node in record["nodes"].items()
+                  if node["state"] in ACTIVE]
+        if not active:
+            return None
+        changed = []
+        for name in active:
+            if _refresh_attempt(record, tasks[name], record["nodes"][name]):
+                changed.append(name)
+        if changed:
+            record["revision"] += 1
+            _save(directory, record)
+            _wake_scheduler()
+        return {"plan_id": record["plan_id"], "revision": record["revision"],
+                "reconciliation": {"state": "RECEIPTS_REFRESHED" if changed else "NO_NEW_EVIDENCE",
+                                   "observed_tasks": len(active), "changed_tasks": changed,
+                                   "checkpoint_changed": bool(changed),
+                                   "execution_dispatched": False,
+                                   "remote_readback_performed": False,
+                                   "automatic_retry": False},
+                "dispatch": {"submitted_intents": []}}
+
+
 async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, observe_remote=None, identify_readback=None, observe_dependencies=None, report_scan_errors=False):
-    """One service-owned scan; only explicitly enabled immutable plans dispatch."""
+    """Reconcile retained claims; only explicitly enabled immutable plans dispatch."""
     base = jobs.ROOT / "_workflows"
     if not base.is_dir():
         return []
@@ -2119,6 +2153,10 @@ async def autonomous_tick(submit_shell, submit_readback, *, submit_native=None, 
         try:
             record = _load(directory)
             if not record.get("autorun", {}).get("enabled"):
+                if any(node["state"] in ACTIVE for node in record["nodes"].values()):
+                    reconciled = _reconcile_inactive_plan(directory)
+                    if reconciled is not None:
+                        reports.append(reconciled)
                 continue
             reports.append(await advance(directory.name, submit_shell, submit_readback, autonomous=True, submit_native=submit_native, observe_remote=observe_remote, identify_readback=identify_readback, observe_dependencies=observe_dependencies))
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -2161,6 +2199,7 @@ def _scheduler_checkpoint_signature(reports):
 
 def _scheduler_made_progress(reports, previous, current):
     return bool(any(report.get("dispatch", {}).get("submitted_intents")
+                    or report.get("reconciliation", {}).get("checkpoint_changed")
                     for report in (reports or []))
                 or (previous is not None and current is not None and current != previous))
 

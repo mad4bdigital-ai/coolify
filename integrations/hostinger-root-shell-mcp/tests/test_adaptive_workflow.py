@@ -668,6 +668,86 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.advance()
         self.assertEqual(len(self.calls), 2)
 
+    async def test_paused_receipt_reconciles_without_followup_dispatch(self):
+        self.create([read("a"), read("b", ["a"])])
+        await self.advance()
+        paused = w.set_autorun(self.id, False)
+        self.finish(self.calls[0])
+        reports = await w.autonomous_tick(self.submit, self.submit)
+        view = w.inspect(self.id)
+        self.assertEqual(view["nodes"]["a"]["state"], "completed")
+        self.assertEqual(view["nodes"]["b"]["state"], "pending")
+        self.assertEqual(view["autorun"], paused["autorun"])
+        self.assertEqual(view["revision"], paused["revision"] + 1)
+        self.assertEqual(reports[0]["reconciliation"]["changed_tasks"], ["a"])
+        self.assertTrue(w._scheduler_made_progress(reports, None, None))
+        self.assertEqual(await w.autonomous_tick(self.submit, self.submit), [])
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_late_shell_receipt_keeps_verifier_pending_and_pause(self):
+        self.create([write("a")])
+        w.set_autorun(self.id, True)
+        async def lost(bid, args):
+            self.calls.append(bid)
+            raise OSError("lost response")
+        await w.autonomous_tick(lost, self.submit)
+        before = w.inspect(self.id)
+        self.assertEqual(before["nodes"]["a"]["state"], "unknown")
+        self.assertFalse(before["autorun"]["enabled"])
+        self.finish(self.calls[0])
+        reports = await w.autonomous_tick(lost, self.submit)
+        after = w.inspect(self.id)
+        self.assertEqual(after["nodes"]["a"]["phase"], "verify")
+        self.assertEqual(after["nodes"]["a"]["state"], "pending")
+        self.assertEqual(after["autorun"], before["autorun"])
+        self.assertEqual(len(after["nodes"]["a"]["attempts"]), 1)
+        self.assertFalse(reports[0]["reconciliation"]["execution_dispatched"])
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_inactive_claim_preserves_changed_acceptance_contract(self):
+        self.create([read("a")])
+        await self.advance()
+        self.finish(self.calls[0])
+        before = (w._directory(self.id) / "checkpoint.json").read_bytes()
+        with patch.object(w, "_acceptance_contract_state", return_value="CHANGED"):
+            reports = await w.autonomous_tick(self.submit, self.submit)
+        self.assertEqual(reports[0]["reconciliation"]["state"], "NO_NEW_EVIDENCE")
+        self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_native_repository_receipt_reconciliation_uses_registered_verifier(self):
+        import json
+        import os
+        import repository_validation_provider as provider
+        from unittest.mock import AsyncMock
+        scope = {"target_id": "fixture", "scope_id": "fixture:repository",
+                 "repository": "fixture-org/fixture", "repository_id": 123, "workflow_id": 456}
+        args = {"operation": provider.OPERATION, "target_id": scope["target_id"],
+                "scope_id": scope["scope_id"], "run_id": 789, "run_attempt": 1,
+                "expected_commit": "a"*40}
+        response = {"repository": {"id": 123}, "head_repository": {"id": 123},
+                    "workflow_id": 456, "id": 789, "run_attempt": 1,
+                    "head_sha": "a"*40, "status": "completed", "conclusion": "success"}
+        with patch.dict(os.environ, {"REGISTRY_REPOSITORY_VALIDATION_SCOPES": json.dumps([scope])}), patch.object(provider, "_token", return_value="fixture-only"):
+            self.create([{"id": "ci", "kind": "native", "args": args}])
+            await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+            self.finish(self.calls[0])
+            evidence = self.records[self.calls[0]]["items"][0]["execution_evidence"]
+            with patch.object(provider, "_fetch", AsyncMock(return_value=response)) as fetch:
+                receipt = await provider.execute(args)
+                evidence.update(application_effect_state="VERIFIED",
+                                native_receipt={**receipt, "run_attempt": 2})
+                await w.autonomous_tick(self.submit, self.submit, submit_native=self.submit)
+                self.assertEqual(w.inspect(self.id)["nodes"]["ci"]["state"], "unknown")
+                evidence["native_receipt"] = receipt
+                reports = await w.autonomous_tick(self.submit, self.submit, submit_native=self.submit)
+                fetch.assert_awaited_once()
+            self.assertEqual(w.inspect(self.id)["nodes"]["ci"]["state"], "verified")
+            self.assertEqual(reports[0]["reconciliation"]["changed_tasks"], ["ci"])
+            self.assertFalse(w.inspect(self.id)["autorun"]["enabled"])
+            self.assertEqual(len(self.calls), 1)
+            self.assertFalse(receipt["test_assertions_verified"])
+
     async def test_autorun_unknown_mutation_stops_without_redispatch(self):
         self.create([write("a")])
         w.set_autorun(self.id, True)

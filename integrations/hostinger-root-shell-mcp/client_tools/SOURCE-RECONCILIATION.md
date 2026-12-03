@@ -95,3 +95,10 @@ Status: implementation of the initial native readback is complete in source; liv
 - Resume the deferred items above after live verification, using the existing engines and immutable checkpoints, without creating another scheduler.
 
 The initial catalog operation is deliberately a readback only. A successful CI result, a preserved historical test observation, and a successful live provider readback have distinct meanings. None authorizes source deletion, skipping CI, or deployment by itself.
+
+
+### Autonomous reconciliation — retained receipt integration
+
+Implemented in the existing Adaptive Workflow scheduler: non-dispatching plans with active claims now reconcile retained receipts under the existing coordinator lock, including late native repository validation receipts. Acceptance bindings and autorun controls are preserved; an unavailable or changed acceptance contract cannot settle the claim. No new remote observation, worker, retry, or follow-up task is dispatched from this path. The existing scheduler backoff and durable revision tracking remain in use.
+
+Offline acceptance: the Adaptive Workflow suite includes paused-plan recovery, unknown shell outcome recovery without dispatching its verifier, changed acceptance contract retention, and native repository readback receipt identity mismatch followed by exact receipt settlement. This completes the autonomous retained-receipt reconciliation slice. The remaining autonomous source discovery/validation execution lifecycle is deferred until the live provider configuration and reviewed isolated runner contract are available. Live deployment and observation remain unverified for this revision.
