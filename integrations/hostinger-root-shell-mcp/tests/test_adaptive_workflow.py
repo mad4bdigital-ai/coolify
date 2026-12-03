@@ -99,6 +99,28 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before, (w._directory(self.id) / "checkpoint.json").read_bytes())
         self.assertEqual(len(self.calls), 1)
 
+    async def test_deployment_active_identity_union(self):
+        identities = {"state": "PARTIAL", "observed_count": 2, "truncated": False,
+                      "items": [{"job_id": "a"*32, "state": "running", "execution_state": "UNKNOWN"},
+                                {"job_id": "b"*32, "state": "recovery_required",
+                                 "execution_state": "RUNNING_REPORTED"}]}
+        health = {"health": "attention_required", "jobs_seen": 3,
+                  "state_counts": {"running": 1, "recovery_required": 1, "unknown": 1},
+                  "execution_state_counts": {"RUNNING_REPORTED": 1, "UNKNOWN": 2},
+                  "jobs_with_evidence_gaps": 1, "capacity": {"capacity_available": True},
+                  "active_job_identities": identities}
+        snapshot = {"checkpoint_snapshot": {"complete": True, "task_states": {},
+                                             "autorun_enabled_plans": 0}}
+        with patch.object(jobs, "local_health_summary", return_value=health), patch.object(
+                w, "_checkpoint_and_wave_telemetry", return_value=snapshot):
+            report = w.deployment_observation()
+        self.assertEqual(report["active_jobs_observed"], 2)
+        self.assertEqual(report["execution_continuity"]["active_job_identities"], identities)
+        self.assertEqual(report["execution_continuity"]["state"], "ACTIVE_OBSERVED")
+        self.assertFalse(report["remote_process_tree_verified"])
+        self.assertFalse(report["deployment_authorized"])
+        self.assertFalse(report["mutation_performed"])
+
     async def test_deployment_observation_never_certifies_unavailable_snapshot(self):
         health = {"health": "unavailable", "jobs_seen": 0, "state_counts": {},
                   "execution_state_counts": {}, "jobs_with_evidence_gaps": 0, "capacity": None}
