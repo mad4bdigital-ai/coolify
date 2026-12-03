@@ -5409,6 +5409,159 @@ def prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot
         return {**base, "state": "PREPARATION_UNAVAILABLE"}
 
 
+# One bounded manifest per preparation; explicit new preparation for a new round.
+_RELEASE_INVENTORY_MAX_CONNECTIONS = 64
+_RELEASE_INVENTORY_MAX_BYTES = 4 * 1024 * 1024
+_RELEASE_INVENTORY_FRESH_SECONDS = 300
+
+
+def _read_release_inventory_manifest(fd, name, binding):
+    try:
+        record_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(record_fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size > _RELEASE_INVENTORY_MAX_BYTES):
+            raise ValueError("manifest_integrity")
+        record = json.loads(stream.read(_RELEASE_INVENTORY_MAX_BYTES + 1))
+    body = {k: v for k, v in record.items() if k != "manifest_sha256"}
+    if (record.get("manifest_sha256") != _batch_request_digest(body)
+            or body.get("contract") != "registry.release-inventory-manifest.v1"
+            or body.get("binding") != binding
+            or not isinstance(body.get("entries"), list)
+            or len(body["entries"]) > _RELEASE_INVENTORY_MAX_CONNECTIONS
+            or body.get("remote_settlement_verified") is not False
+            or body.get("deployment_authorized") is not False):
+        raise ValueError("manifest_binding_or_integrity")
+    return record
+
+
+def _release_inventory_manifest_projection(record, keys, now):
+    entries = record["entries"] if record else []
+    ids = [item["row"]["connection_binding_sha256"] for item in entries]
+    if ids != keys[:len(ids)] or len(ids) > len(keys):
+        raise ValueError("manifest_sequence_conflict")
+    stale = []
+    unresolved = []
+    active = []
+    for item in entries:
+        row = item["row"]
+        key = row["connection_binding_sha256"]
+        captured = item["observed_at_epoch"]
+        if (type(captured) not in (float, int) or not 0 <= captured <= now
+                or item["row_sha256"] != _batch_request_digest(row)):
+            raise ValueError("manifest_observation_integrity")
+        if now - captured > _RELEASE_INVENTORY_FRESH_SECONDS:
+            stale.append(key)
+        observation = row.get("observation", {})
+        if row["state"] != "OBSERVED" or observation.get("state") != "OBSERVED":
+            unresolved.append(key)
+        elif observation.get("loaded_units"):
+            # Even a loaded inactive unit still needs exact invocation review.
+            active.append(key)
+    remaining = len(keys) - len(ids)
+    state = ("STALE" if stale else "INCOMPLETE" if remaining else
+             "REVIEW_REQUIRED" if unresolved or active else "COLLECTED_HOLD_ONLY")
+    return {"state": state, "retained_connections": len(keys),
+            "collected_connections": len(ids), "missing_connections": remaining,
+            "stale_connections": stale, "unconfirmed_connections": unresolved,
+            "connections_with_loaded_units": active,
+            "next_after": ids[-1] if ids else "",
+            "remote_settlement_verified": False, "deployment_authorized": False}
+
+
+def release_inventory_manifest(fence_id, candidate_sha, transaction_id, snapshot, *, apply=False, limit=2):
+    """Operator-local bounded collection or read-only revalidation, never release.
+
+    No caller-supplied observations. SSH is outside the root admission lock.
+    The saved prefix is compared before publication to reject concurrent writers.
+    """
+    if (not _valid_fence_identity(fence_id, 32) or not _valid_fence_identity(candidate_sha, 40)
+            or not _valid_fence_identity(transaction_id, 32) or not _valid_fence_identity(snapshot, 64)
+            or type(apply) is not bool or type(limit) is not int or not 1 <= limit <= 4):
+        raise ValueError("invalid_release_inventory_manifest_request")
+    base = {"contract": "registry.release-inventory-manifest-observation.v1",
+            "transaction_id": transaction_id, "candidate_sha": candidate_sha,
+            "state": "UNCONFIRMED", "remote_settlement_verified": False,
+            "remote_process_tree_verified": False, "deployment_authorized": False,
+            "mutation_performed": False, "automatic_retry": False}
+    name = "_release-inventory-manifest-" + transaction_id + ".json"
+    try:
+        preparation = prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)
+        if preparation["state"] != "PREPARATION_MATCHED":
+            return {**base, "reason": "release_preparation_unmatched"}
+        fence = _read_deployment_fence()
+        root = ROOT.stat()
+        if not fence or fence["fence_id"] != fence_id or fence["candidate_sha"] != candidate_sha:
+            return {**base, "reason": "inventory_binding_changed"}
+        groups = _deployment_connection_groups()
+        keys = sorted(groups["groups"])
+        if len(keys) > _RELEASE_INVENTORY_MAX_CONNECTIONS:
+            return {**base, "reason": "manifest_connection_limit"}
+        inventory_snapshot = _batch_request_digest({"root": [root.st_dev, root.st_ino],
+                                                     "fence": fence, "inventory": groups})
+        binding = {"candidate_sha": candidate_sha, "transaction_id": transaction_id,
+                   "fence_sha256": _batch_request_digest(fence),
+                   "preparation_sha256": preparation["preparation_sha256"],
+                   "inventory_snapshot": inventory_snapshot}
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            before = _read_release_inventory_manifest(fd, name, binding)
+        finally:
+            os.close(fd)
+        projection = _release_inventory_manifest_projection(before, keys, time.time())
+        # A stale round must be explicitly replaced by a new transaction, not
+        # silently refreshed into a mixture of observation generations.
+        if not apply or projection["state"] != "INCOMPLETE":
+            if prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)["state"] != "PREPARATION_MATCHED":
+                return {**base, "reason": "release_preparation_changed"}
+            if _read_deployment_fence() != fence or _deployment_connection_groups() != groups:
+                return {**base, "reason": "inventory_binding_changed"}
+            return {**base, **projection, "manifest_sha256": before["manifest_sha256"] if before else None}
+        start = time.time()
+        page = deployment_remote_inventory_page(candidate_sha, projection["next_after"], limit,
+                                               inventory_snapshot)
+        expected = keys[projection["collected_connections"]:projection["collected_connections"] + limit]
+        if (page.get("state") != "OBSERVED_PAGE" or page.get("snapshot") != inventory_snapshot
+                or page.get("fence_sha256") != binding["fence_sha256"]
+                or [r["connection_binding_sha256"] for r in page["items"]] != expected):
+            return {**base, "reason": "inventory_page_unconfirmed"}
+        entries = list(before["entries"]) if before else []
+        entries.extend({"row": row, "row_sha256": _batch_request_digest(row),
+                        "observed_at_epoch": start} for row in page["items"])
+        body = {"contract": "registry.release-inventory-manifest.v1", "binding": binding,
+                "entries": entries, "remote_settlement_verified": False, "deployment_authorized": False}
+        record = {**body, "manifest_sha256": _batch_request_digest(body)}
+        if len(json.dumps(record).encode()) > _RELEASE_INVENTORY_MAX_BYTES:
+            return {**base, "reason": "manifest_size_limit"}
+        if prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot)["state"] != "PREPARATION_MATCHED":
+            return {**base, "reason": "release_preparation_changed"}
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {**base, "reason": "admission_lock_busy"}
+            opened = os.fstat(fd)
+            if ((opened.st_dev, opened.st_ino) != (root.st_dev, root.st_ino)
+                    or _read_deployment_fence() != fence
+                    or _deployment_connection_groups() != groups
+                    or _read_release_inventory_manifest(fd, name, binding) != before):
+                return {**base, "reason": "manifest_concurrent_change"}
+            final = _release_inventory_manifest_projection(record, keys, time.time())
+            _write(ROOT / name, record)
+            os.fsync(fd)
+            return {**base, **final, "manifest_sha256": record["manifest_sha256"],
+                    "mutation_performed": True}
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {**base, "reason": "manifest_integrity_or_observation_unavailable"}
+
+
 def historical_evidence_page(after="", limit=100, snapshot=""):
     """Optimistically validate a complete projection and bind every page to it.
 

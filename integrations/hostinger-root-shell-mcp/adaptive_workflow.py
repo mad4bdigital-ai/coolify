@@ -224,11 +224,13 @@ def assess_release_eligibility(fence_id, candidate_sha, transaction_id, snapshot
         # or zero-row snapshot is allowed to remove this mandatory blocker.
         local_blockers = list(blockers)
         blockers.append("independent_remote_settlement_required")
+        manifest = jobs.release_inventory_manifest(fence_id, candidate_sha, transaction_id, snapshot)
         return {**base, "state": "HOLD", "snapshot_consistent": True,
                 "preparation_sha256": first["preparation_sha256"],
                 "settlement_snapshot": snapshot, "local_observation": one,
                 "retained_evidence_routes": first["evidence_routes"],
                 "settlement_coverage": coverage,
+                "remote_inventory_manifest": manifest,
                 "local_readiness": "NO_LOCAL_BLOCKERS_OBSERVED" if not local_blockers else "BLOCKED",
                 "blockers": blockers}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

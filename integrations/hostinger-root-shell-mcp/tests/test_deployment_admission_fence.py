@@ -622,3 +622,56 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
                          "deployment_fence_required_or_mismatch")
         with self.assertRaises(ValueError):
             jobs.deployment_remote_inventory_page(self.sha, limit=5)
+
+
+    def test_release_inventory_manifest_accumulates_exact_pages_and_expires(self):
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        keys = ["1"*64, "2"*64]
+        groups = {"bindings": {}, "groups": {key: {"anchor_job_id": None, "jobs": []} for key in keys}}
+        def page(candidate, after, limit, token):
+            key = keys[0] if not after else keys[1]
+            return {"state": "OBSERVED_PAGE", "snapshot": token,
+                    "fence_sha256": jobs._batch_request_digest(jobs._read_deployment_fence()),
+                    "items": [{"connection_binding_sha256": key, "state": "NO_RECEIPT_BOUND_ANCHOR"}]}
+        with patch.object(jobs, "_deployment_connection_groups", return_value=groups), patch.object(
+                jobs, "deployment_remote_inventory_page", side_effect=page) as remote, patch.object(
+                jobs.time, "time", return_value=1000) as clock:
+            preview = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot)
+            self.assertEqual(preview["missing_connections"], 2)
+            remote.assert_not_called()
+            first = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot, apply=True, limit=1)
+            self.assertEqual(first["collected_connections"], 1)
+            self.assertTrue(first["mutation_performed"])
+            second = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot, apply=True, limit=1)
+            self.assertEqual(second["state"], "REVIEW_REQUIRED")
+            self.assertEqual(second["unconfirmed_connections"], keys)
+            self.assertFalse(second["deployment_authorized"])
+            repeated = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot, apply=True)
+            self.assertFalse(repeated["mutation_performed"])
+            self.assertEqual(remote.call_count, 2)
+            clock.return_value = 1301
+            stale = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot, apply=True)
+            self.assertEqual(stale["state"], "STALE")
+            self.assertEqual(stale["stale_connections"], keys)
+            self.assertEqual(remote.call_count, 2)
+            path = self.root / ("_release-inventory-manifest-" + tx + ".json")
+            path.write_text("{}")
+            self.assertEqual(jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot)["state"],
+                             "UNCONFIRMED")
+
+    def test_release_inventory_manifest_requires_preparation_and_rejects_drift(self):
+        self.change("pause")
+        snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]
+        tx = "d"*32
+        self.assertEqual(jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot)["reason"],
+                         "release_preparation_unmatched")
+        jobs.prepare_deployment_release(self.identity, self.sha, tx, snapshot, apply=True)
+        groups = {"bindings": {}, "groups": {"1"*64: {"anchor_job_id": None, "jobs": []}}}
+        with patch.object(jobs, "_deployment_connection_groups", return_value=groups), patch.object(
+                jobs, "deployment_remote_inventory_page", return_value={"state": "UNCONFIRMED"}):
+            report = jobs.release_inventory_manifest(self.identity, self.sha, tx, snapshot, apply=True)
+            self.assertEqual(report["reason"], "inventory_page_unconfirmed")
+            self.assertFalse((self.root / ("_release-inventory-manifest-" + tx + ".json")).exists())
