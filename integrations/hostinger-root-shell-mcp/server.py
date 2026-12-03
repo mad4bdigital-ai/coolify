@@ -363,6 +363,23 @@ def _root_shell_argv(command, key_path):
 
 
 @server.tool()
+def inspect_shell_request_contract(command: str, key_name: str, timeout_seconds: int = 60,
+                                   mode: str = "direct", verification: dict | None = None) -> dict:
+    """Inspect a new shell request's technical contract only; no dispatch or authorization."""
+    from shell_jobs import inspect_shell_request_contract as inspect
+    return inspect(command, key_name, timeout_seconds, mode, verification)
+
+
+@server.tool()
+def inspect_shell_batch_contract(items: list[dict[str, str | int]], default_key_name: str = "",
+                                 default_timeout_seconds: int | None = None,
+                                 effect_expectations: list[dict | None] | None = None) -> dict:
+    """Inspect technical input errors in a new batch; no execution or modification."""
+    from shell_jobs import inspect_shell_batch_contract as inspect
+    return inspect(items, default_key_name, default_timeout_seconds, effect_expectations)
+
+
+@server.tool()
 def prepare_shell_request_identity(command: str, key_name: str, timeout_seconds: int = 60,
                                    mode: str = "direct", operation_id: str = "",
                                    verification: dict | None = None) -> dict:

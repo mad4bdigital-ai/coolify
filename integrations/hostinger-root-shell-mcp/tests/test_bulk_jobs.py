@@ -347,6 +347,45 @@ class BulkJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.prepare_batch_request_identity("shell", items,
                 default_timeout_seconds=value)["state"], "UNCLAIMED")
 
+    def test_shell_contract_inspection_is_non_dispatching(self):
+        with patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            result = shell_jobs.inspect_shell_request_contract("printf fixture", "fixture", 60)
+            self.assertEqual(result["state"], "CONTRACT_VALIDATED")
+            self.assertFalse(result["execution_authorized"])
+            self.assertFalse(result["request_modified"])
+            self.assertNotIn("printf fixture", json.dumps(result))
+            self.assertEqual(list(shell_jobs.ROOT.iterdir()), [])
+            spawn.assert_not_called()
+
+    def test_shell_inspection_reports_existing_timeout_contract(self):
+        result = shell_jobs.inspect_shell_request_contract("printf fixture", "fixture", 301)
+        self.assertEqual(result["effective_timeout_seconds"], 300)
+        self.assertTrue(result["timeout_adjusted_by_existing_contract"])
+        for timeout in (True, "60", 1.5):
+            self.assertEqual(shell_jobs.inspect_shell_request_contract("printf fixture", "fixture", timeout)["state"], "INVALID")
+        self.assertEqual(shell_jobs.inspect_shell_request_contract("printf fixture", "fixture", 86401, "async")["state"], "INVALID")
+
+    def test_batch_inspection_reports_member_errors_without_mutation(self):
+        items = [{"command": "printf fixture"}, {"command": ""},
+                 {"command": "printf fixture", "timeout_seconds": 0},
+                 {"command": "printf fixture", "unexpected": "private-value"}]
+        original = json.dumps(items)
+        result = shell_jobs.inspect_shell_batch_contract(items, "fixture")
+        self.assertEqual(result["state"], "INVALID")
+        self.assertEqual(result["issues"], [{"member_index": 1, "reason": "invalid_shell_command"},
+                                           {"member_index": 2, "reason": "invalid_readback_timeout"},
+                                           {"member_index": 3, "reason": "invalid_shell_item"}])
+        self.assertEqual(json.dumps(items), original)
+        self.assertNotIn("private-value", json.dumps(result))
+        self.assertFalse(result["automatic_retry"])
+
+    def test_batch_inspection_keeps_admission_separate(self):
+        result = shell_jobs.inspect_shell_batch_contract([{"command": "printf fixture"}], "fixture")
+        self.assertEqual(result["state"], "CONTRACT_VALIDATED")
+        self.assertFalse(result["key_availability_verified"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertEqual(list(shell_jobs.ROOT.iterdir()), [])
+
     def test_batch_identity_preserves_existing_manifest_digests(self):
         items = [{"operation": "fixture", "timeout_seconds": 20}]
         examples = (

@@ -4092,6 +4092,64 @@ def batch_request_identity(kind, items, default_key_name="", default_timeout_sec
     raise ValueError("invalid_batch_request_kind")
 
 
+def inspect_shell_request_contract(command, key_name, timeout_seconds, mode="direct", verification=None):
+    """Inspect technical input shape only; no command rewriting or admission."""
+    base = {"contract": "registry.shell-request-contract-inspection.v1",
+            "execution_performed": False, "execution_authorized": False,
+            "request_modified": False, "automatic_retry": False}
+    if type(timeout_seconds) is not int:
+        return {**base, "state": "INVALID", "reason": "invalid_shell_timeout"}
+    try:
+        identity = shell_request_identity(command, key_name, timeout_seconds, mode, verification)
+    except (ValueError, TypeError, KeyError):
+        return {**base, "state": "INVALID", "reason": "shell_request_validation_failed"}
+    return {**base, "state": "CONTRACT_VALIDATED",
+            "effective_timeout_seconds": identity["timeout_seconds"],
+            "timeout_adjusted_by_existing_contract": timeout_seconds != identity["timeout_seconds"],
+            "authorization_verified": False}
+
+
+def inspect_shell_batch_contract(items, default_key_name="", default_timeout_seconds=None,
+                                 effect_expectations=None):
+    """Inspect batch input without allocating identifiers or reading credentials."""
+    base = {"contract": "registry.shell-batch-contract-inspection.v1",
+            "execution_performed": False, "execution_authorized": False,
+            "request_modified": False, "automatic_retry": False}
+    if not isinstance(items, list) or not items:
+        return {**base, "state": "INVALID", "reason": "empty_or_invalid_batch"}
+    if type(default_key_name) is not str:
+        return {**base, "state": "INVALID", "reason": "invalid_default_key_name"}
+    try:
+        if default_timeout_seconds is not None:
+            validate_job_timeout(default_timeout_seconds)
+        batch_request_identity("shell", items, default_key_name, default_timeout_seconds,
+                               effect_expectations)
+    except (ValueError, TypeError, KeyError):
+        return {**base, "state": "INVALID", "reason": "batch_contract_validation_failed"}
+    issues = []
+    for index, item in enumerate(items):
+        reason = None
+        if not isinstance(item, dict) or not all(type(k) is str and type(v) in (str, int)
+                                                  for k, v in item.items()):
+            reason = "invalid_batch_shape"
+        elif set(item) - {"command", "key_name", "timeout_seconds"}:
+            reason = "invalid_shell_item"
+        elif type(item.get("command")) is not str or not item["command"].strip() or chr(0) in item["command"]:
+            reason = "invalid_shell_command"
+        elif type(item.get("key_name", default_key_name)) is not str:
+            reason = "invalid_shell_key_name"
+        elif "timeout_seconds" in item:
+            try:
+                validate_job_timeout(item["timeout_seconds"])
+            except ValueError:
+                reason = "invalid_readback_timeout"
+        if reason:
+            issues.append({"member_index": index, "reason": reason})
+    return {**base, "state": "INVALID" if issues else "CONTRACT_VALIDATED",
+            "member_count": len(items), "issues": issues,
+            "authorization_verified": False, "key_availability_verified": False}
+
+
 def _prepare_operation_identity(identity, operation_id, next_tool, recovery_tool, *, single):
     """Observe an opaque operation token without reserving or dispatching it."""
     operation_id = operation_id or uuid.uuid4().hex
