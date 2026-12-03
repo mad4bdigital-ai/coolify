@@ -249,3 +249,19 @@ container start. Raw/custom/preview/build-server/additional-server/preserved
 repository paths are explicitly not covered by the volume check. CI retains a
 separate patch and digest manifest; production installation and automated shared
 proxy recovery are not performed by this workflow.
+
+
+### Standalone shared proxy network exclusion
+
+Live inspection found Redis attached only to the internal OAuth network, but
+Coolify's shared proxy was also attached to that network and the backend
+internal network. The standalone proxy reconnect loop enumerates all managed
+container networks, independently of the Compose parser. Explicit internal
+networks labelled com.coolify.proxy.exclude=true are now skipped by that loop;
+ordinary networks and unlabelled internal networks keep their previous behavior.
+Registry marks its locally declared private networks. The external split backend
+network must be independently provisioned with the corresponding label if this
+policy is required. The exact 4.7.10 candidate includes the helper and isolated
+command fixture. This does not detach an existing proxy endpoint, change Swarm,
+or establish live network isolation. A controlled rollout and effective network
+inspection are still required; do not disconnect a shared proxy blindly.

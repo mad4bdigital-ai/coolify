@@ -424,14 +424,22 @@ function connectProxyToNetworks(Server $server)
         return $commands->flatten();
     }
 
+    return proxyStandaloneNetworkConnectCommands();
+}
+
+/** Commands for standalone managed networks; opt-in privacy survives proxy restart. */
+function proxyStandaloneNetworkConnectCommands()
+{
     return collect([
         'for network in $(docker inspect $(docker ps -a --filter label=coolify.managed=true --format "{{.ID}}") --format=\'{{range $network, $_ := .NetworkSettings.Networks}}{{println $network}}{{end}}\' 2>/dev/null | sort -u); do',
         '    if [ -z "$network" ] || [ "$network" = "bridge" ] || [ "$network" = "host" ] || [ "$network" = "none" ] || [ "$network" = "default" ]; then',
         '        continue',
         '    fi',
-        '    if docker network inspect "$network" >/dev/null 2>&1; then',
-        '        docker network connect "$network" coolify-proxy >/dev/null 2>&1 || true',
+        '    policy=$(docker network inspect --format \'{{.Internal}} {{index .Labels "com.coolify.proxy.exclude"}}\' "$network" 2>/dev/null) || continue',
+        '    if [ "$policy" = "true true" ]; then',
+        '        continue',
         '    fi',
+        '    docker network connect "$network" coolify-proxy >/dev/null 2>&1 || true',
         'done',
     ]);
 }

@@ -16,6 +16,8 @@ on:
       - 'app/Services/ApplicationRuntimeDiagnostics.php'
       - 'app/Services/ProxyRouteAcceptance.php'
       - 'tests/Unit/ProxyRouteAcceptanceTest.php'
+      - 'tests/Unit/ProxyPrivateNetworkPolicyTest.php'
+      - 'bootstrap/helpers/proxy.php'
       - 'app/Support/ComposeExternalVolumePreflight.php'
       - 'app/Jobs/ApplicationDeploymentJob.php'
       - 'tests/Unit/ComposeExternalVolumePreflightTest.php'
@@ -36,6 +38,8 @@ on:
       - 'app/Services/ApplicationRuntimeDiagnostics.php'
       - 'app/Services/ProxyRouteAcceptance.php'
       - 'tests/Unit/ProxyRouteAcceptanceTest.php'
+      - 'tests/Unit/ProxyPrivateNetworkPolicyTest.php'
+      - 'bootstrap/helpers/proxy.php'
       - 'app/Support/ComposeExternalVolumePreflight.php'
       - 'app/Jobs/ApplicationDeploymentJob.php'
       - 'tests/Unit/ComposeExternalVolumePreflightTest.php'
@@ -189,7 +193,7 @@ jobs:
       - name: Run native Parser integration on disposable SQLite
         run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
       - name: Verify deployment ingress acceptance classification
-        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php
+        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ProxyPrivateNetworkPolicyTest.php
       - name: Verify external volume preflight
         run: vendor/bin/pest tests/Unit/ComposeExternalVolumePreflightTest.php
       - name: Verify native MCP Docker runtime diagnostics
@@ -221,6 +225,7 @@ jobs:
           python integrations/hostinger-root-shell-mcp/client_tools/compat/prepare_deployment_acceptance_backport.py --source "$GITHUB_WORKSPACE" --target "$GITHUB_WORKSPACE/coolify-compat-target" > "$RUNNER_TEMP/deployment-acceptance-compatibility.json"
           cat "$RUNNER_TEMP/deployment-acceptance-compatibility.json"
           php -l coolify-compat-target/app/Jobs/ApplicationDeploymentJob.php
+          php -l coolify-compat-target/bootstrap/helpers/proxy.php
           php -l coolify-compat-target/app/Services/ProxyRouteAcceptance.php
           php -l coolify-compat-target/app/Support/ComposeExternalVolumePreflight.php
       - name: Install locked target test dependencies
@@ -234,13 +239,13 @@ jobs:
         run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
       - name: Verify exact target ingress and protected volume contracts
         working-directory: coolify-compat-target
-        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ProxyPrivateNetworkPolicyTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
       - name: Retain exact target deployment acceptance candidate
         working-directory: coolify-compat-target
         run: |
-          git add -N app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
-          git diff --check -- app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
-          git diff -- app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php > "$RUNNER_TEMP/deployment-acceptance-compatibility.patch"
+          git add -N tests/Unit/ProxyPrivateNetworkPolicyTest.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+          git diff --check -- bootstrap/helpers/proxy.php tests/Unit/ProxyPrivateNetworkPolicyTest.php app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+          git diff -- bootstrap/helpers/proxy.php tests/Unit/ProxyPrivateNetworkPolicyTest.php app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php > "$RUNNER_TEMP/deployment-acceptance-compatibility.patch"
       - uses: actions/upload-artifact@v4
         with:
           name: deployment-acceptance-compatibility

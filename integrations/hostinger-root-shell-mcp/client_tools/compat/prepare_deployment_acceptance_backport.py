@@ -8,10 +8,13 @@ from prepare_runtime_diagnostics_backport import TARGET, blob, git, replace_once
 
 JOB = "app/Jobs/ApplicationDeploymentJob.php"
 BASELINE = "aa13e7a75135e90068f62af0b295ac5abdfb54c3"
+PROXY = "bootstrap/helpers/proxy.php"
+PROXY_BASELINE = "9f4a9528a0f403060f6976af7ac160b6c764a749"
 NEW = (
     "app/Services/ProxyRouteAcceptance.php",
     "app/Support/ComposeExternalVolumePreflight.php",
     "tests/Unit/ProxyRouteAcceptanceTest.php",
+    "tests/Unit/ProxyPrivateNetworkPolicyTest.php",
     "tests/Unit/ComposeExternalVolumePreflightTest.php",
 )
 
@@ -65,6 +68,17 @@ def prepare(source, target):
     insert = "    /**\n     * Gives each Compose service its env files"
     target_job = replace_once(target_job, insert, ingress + volume + insert)
     changes[JOB] = target_job
+    proxy = target / PROXY
+    if proxy.is_symlink() or blob(proxy.read_bytes()) != PROXY_BASELINE:
+        raise ValueError("proxy_helper_baseline_changed")
+    native_proxy = (source / PROXY).read_text(encoding="utf-8")
+    target_proxy = proxy.read_text(encoding="utf-8")
+    begin = "function connectProxyToNetworks(Server $server)"
+    end = "/**\n * Ensures all required networks exist"
+    # Replace only the standalone branch, preserving the target Swarm path.
+    old = between(target_proxy, "    return collect([\n        'for network in $(docker inspect", end)
+    new = between(native_proxy, "    return proxyStandaloneNetworkConnectCommands();", end)
+    changes[PROXY] = replace_once(target_proxy, old, new)
     for name, value in changes.items():
         p = target / name
         p.parent.mkdir(parents=True, exist_ok=True)
