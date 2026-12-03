@@ -265,3 +265,17 @@ policy is required. The exact 4.7.10 candidate includes the helper and isolated
 command fixture. This does not detach an existing proxy endpoint, change Swarm,
 or establish live network isolation. A controlled rollout and effective network
 inspection are still required; do not disconnect a shared proxy blindly.
+
+
+### Recovery: defer network-label migration on existing deployments
+
+Webhook deployment of 5a5574b attempted to recreate existing Compose networks
+because their labels changed. Docker rejected removal of oauth-private while
+coolify-proxy retained an active endpoint; the application was reported Exited.
+Restore the prior network declarations in both Compose variants to avoid
+triggering label-driven replacement. Keep the proxy exclusion helper and its
+compatibility candidate for a later controlled migration. Labels must not be
+introduced into an existing project until the exact network identity, attached
+endpoints, ingress route and control-plane compatibility are verified, and a
+safe handoff is planned. No automatic disconnect, network removal or volume
+replacement. Source restoration alone does not attest service recovery.

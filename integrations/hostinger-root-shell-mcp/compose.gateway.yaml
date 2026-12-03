@@ -74,5 +74,3 @@ networks:
     name: "${REGISTRY_PRIVATE_NETWORK:?Existing private internal network required}"
   oauth-private:
     internal: true
-    labels:
-      com.coolify.proxy.exclude: "true"

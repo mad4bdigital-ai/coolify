@@ -165,9 +165,5 @@ networks:
     name: coolify
   shell-private:
     internal: true
-    labels:
-      com.coolify.proxy.exclude: "true"
   oauth-private:
     internal: true
-    labels:
-      com.coolify.proxy.exclude: "true"
