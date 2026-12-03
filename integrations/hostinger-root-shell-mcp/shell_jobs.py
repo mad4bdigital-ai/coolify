@@ -687,7 +687,7 @@ class EvidenceReadScope:
         # Its result is never used as execution evidence or a policy grant.
         self.pair_done = True
         try:
-            entry = self._budget.lookup(self._owner, path.name)
+            entry = self._budget.lookup(self._owner, path.name, measure=False)
             if entry is None:
                 return
             signature, _ = entry
@@ -1114,6 +1114,9 @@ def _historical_reservation_accounting(directory, *, read_scope=None):
             "automatic_retry": False}
 
 
+_discovery_cache_observation = None
+
+
 def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     include_compute=False, new_job_memory_bytes=None):
     """Expose capacity metadata without reading commands, logs or credentials."""
@@ -1226,6 +1229,9 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
             "total_memory_reservation_bytes": reserved_memory,
             "remote_execution_verified": False, "release_performed": False,
             "scope": "local_capacity_scan_not_transactional"}
+        from cache_budget import advisory_cache_telemetry
+        result["advisory_cache_telemetry"] = advisory_cache_telemetry(
+            compute, copy.deepcopy(_discovery_cache_observation))
         result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
         result["evidence_paired_review"] = _evidence_paired_review.snapshot()
         result["evidence_runtime_checkpoint"] = copy.deepcopy(_evidence_checkpoint_summary)
@@ -2431,6 +2437,7 @@ def settlement_schedule(base, previous, report, compute):
 
 async def local_compaction_loop(interval, min_age_seconds, max_streams):
     """Reuse one service-owned loop; keep compaction on its original cadence."""
+    global _discovery_cache_observation
     settlement_interval = interval
     discovery = SettlementDiscoveryCache()
     next_settlement = time.monotonic() + interval
@@ -2450,6 +2457,12 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                 discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery)
+                _discovery_cache_observation = {**settlement["discovery_cache"],
+                    "observed_at": time.time(),
+                    "estimated_bytes": len(discovery.entries) * discovery.ESTIMATED_ENTRY_BYTES,
+                    "limit_bytes": discovery.entry_limit * discovery.ESTIMATED_ENTRY_BYTES,
+                    "checked": settlement["discovery_checked"],
+                    "unchanged": settlement["discovery_unchanged"]}
                 compute = await asyncio.to_thread(local_compute_capacity)
                 settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
                 logging.getLogger(__name__).info(
@@ -2458,6 +2471,7 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                     settlement["discovery_checked"], settlement["discovery_unchanged"],
                     len(discovery.entries), discovery.entry_limit, discovery.budget_reason)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                _discovery_cache_observation = None
                 settlement_interval = interval
                 logging.getLogger(__name__).warning(
                     "local settlement deferred exception_type=%s", type(exc).__name__)

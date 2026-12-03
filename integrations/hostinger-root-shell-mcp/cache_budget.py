@@ -35,6 +35,7 @@ class StaticSourceMemo:
     def __init__(self, limit=MAX_SOURCE_BYTES, max_entries=192):
         self.limit = limit
         self.max_entries = max_entries
+        self.counters = dict(hits=0, misses=0, evictions=0, rejected=0)
         self.entries = OrderedDict()
         self.estimated_bytes = 0
         self.lock = Lock()
@@ -50,6 +51,12 @@ class StaticSourceMemo:
                                 or len(self.entries) > self.max_entries):
             _, (_, size) = self.entries.popitem(last=False)
             self.estimated_bytes -= size
+            self.counters['evictions'] += 1
+
+    def snapshot(self):
+        with self.lock:
+            return {"limit_bytes": self.limit, "estimated_bytes": self.estimated_bytes,
+                    "entries": len(self.entries), "counters": dict(self.counters)}
 
     def configure(self, limit):
         with self.lock:
@@ -63,8 +70,10 @@ class StaticSourceMemo:
             with self.lock:
                 entry = self.entries.get(key)
                 if entry is not None:
+                    self.counters['hits'] += 1
                     self.entries.move_to_end(key)
                     return entry[0]
+                self.counters['misses'] += 1
             result = function(raw)
             size = 512 + self.estimate(raw) + self.estimate(result)
             with self.lock:
@@ -75,6 +84,8 @@ class StaticSourceMemo:
                     self.entries[key] = (result, size)
                     self.estimated_bytes += size
                     self._evict()
+                else:
+                    self.counters['rejected'] += 1
             return result
         return observe
 
@@ -87,6 +98,7 @@ class JsonProjectionBudget:
 
     def __init__(self, limit=MAX_JSON_BYTES):
         self.limit = min(MAX_JSON_BYTES, max(0, limit))
+        self.counters = dict(lookups=0, candidates=0, evictions=0, rejected=0, released=0, invalidated=0)
         self.entries = OrderedDict()
         self.estimated_bytes = 0
         self.lock = Lock()
@@ -118,11 +130,15 @@ class JsonProjectionBudget:
             while self.entries and self.estimated_bytes > self.limit:
                 _, (_, _, size) = self.entries.popitem(last=False)
                 self.estimated_bytes -= size
+                self.counters['evictions'] += 1
 
-    def lookup(self, owner, name):
+    def lookup(self, owner, name, *, measure=True):
         with self.lock:
             key = (owner, name)
             entry = self.entries.get(key)
+            if measure:
+                self.counters['lookups'] += 1
+                self.counters['candidates'] += entry is not None
             if entry is None:
                 return None
             self.entries.move_to_end(key)
@@ -130,7 +146,9 @@ class JsonProjectionBudget:
 
     def discard(self, owner, name):
         with self.lock:
-            self._remove((owner, name))
+            if (owner, name) in self.entries:
+                self._remove((owner, name))
+                self.counters['invalidated'] += 1
 
     def retain(self, owner, name, signature, value):
         with self.lock:
@@ -138,13 +156,16 @@ class JsonProjectionBudget:
             self._remove(key)
             size = self.estimate(value, self.limit)
             if size > self.limit:
+                self.counters['rejected'] += 1
                 return False
             while self.entries and self.estimated_bytes + size > self.limit:
                 _, (_, _, old_size) = self.entries.popitem(last=False)
                 self.estimated_bytes -= old_size
+                self.counters['evictions'] += 1
             try:
                 saved = deepcopy(value)
             except RecursionError:
+                self.counters['rejected'] += 1
                 return False
             self.entries[key] = (signature, saved, size)
             self.estimated_bytes += size
@@ -155,6 +176,7 @@ class JsonProjectionBudget:
             for key in list(self.entries):
                 if key[0] is owner:
                     self._remove(key)
+                    self.counters['released'] += 1
 
     def names(self, owner):
         with self.lock:
@@ -163,7 +185,19 @@ class JsonProjectionBudget:
     def snapshot(self):
         with self.lock:
             return {"limit_bytes": self.limit, "estimated_bytes": self.estimated_bytes,
-                    "entries": len(self.entries)}
+                    "entries": len(self.entries), "counters": dict(self.counters)}
 
 
 JSON_PROJECTION_BUDGET = JsonProjectionBudget()
+
+
+def advisory_cache_telemetry(compute, discovery=None):
+    """Independent process-local snapshots; no cache mutation or new scans."""
+    return {"contract": "registry.advisory-cache-telemetry.v1",
+            "scope": "process_local_non_transactional",
+            "actual_memory_verified": False,
+            "recommended_budget": cache_budget_plan(compute),
+            "source": SOURCE_MEMO.snapshot(),
+            "json_projection": JSON_PROJECTION_BUDGET.snapshot(),
+            "discovery_last_observation": discovery,
+            "execution_authorized": False}

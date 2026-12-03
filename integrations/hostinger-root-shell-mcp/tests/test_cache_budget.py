@@ -36,6 +36,31 @@ class CacheBudgetTests(unittest.TestCase):
         self.assertEqual(pool.snapshot()["estimated_bytes"], 0)
         self.assertFalse(pool.retain(b, "status.json", (2,), value))
 
+    def test_telemetry_distinguishes_eviction_rejection_and_invalidation(self):
+        pool = JsonProjectionBudget(limit=4096)
+        owner = object()
+        self.assertTrue(pool.retain(owner, "status.json", (1,), {"v": 1}))
+        self.assertIsNotNone(pool.lookup(owner, "status.json"))
+        pool.discard(owner, "status.json")
+        self.assertIsNone(pool.lookup(owner, "status.json"))
+        self.assertTrue(pool.retain(owner, "status.json", (2,), {"v": 2}))
+        pool.configure(0)
+        self.assertFalse(pool.retain(owner, "status.json", (3,), {"v": 3}))
+        report = pool.snapshot()
+        self.assertEqual(report["estimated_bytes"], 0)
+        self.assertEqual(report["counters"], dict(lookups=2, candidates=1, evictions=1,
+                          rejected=1, released=0, invalidated=1))
+        report["counters"]["lookups"] = 99
+        self.assertEqual(pool.snapshot()["counters"]["lookups"], 2)
+
+    def test_telemetry_is_advisory_and_preserves_unknown_discovery(self):
+        from cache_budget import advisory_cache_telemetry
+        report = advisory_cache_telemetry({})
+        self.assertIsNone(report["discovery_last_observation"])
+        self.assertFalse(report["actual_memory_verified"])
+        self.assertFalse(report["execution_authorized"])
+        self.assertEqual(report["recommended_budget"]["total_estimated_bytes"], 0)
+
     def test_concurrent_projection_budget(self):
         from concurrent.futures import ThreadPoolExecutor
         pool = JsonProjectionBudget(limit=4096)

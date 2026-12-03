@@ -321,6 +321,19 @@ class DurableJobTests(unittest.TestCase):
             cache.begin(root / "other")
             self.assertFalse(cache.entries)
 
+    @staticmethod
+    def _memory_for_discovery_entries(count):
+        from cache_budget import cache_budget_plan, MEMORY_RESERVE_BYTES, ESTIMATED_ENTRY_BYTES
+        lo, hi = MEMORY_RESERVE_BYTES, MEMORY_RESERVE_BYTES + count * ESTIMATED_ENTRY_BYTES * 128
+        while lo < hi:
+            mid = (lo + hi) // 2
+            plan = cache_budget_plan({"available_memory_bytes": mid})
+            if plan["discovery_bytes"] // ESTIMATED_ENTRY_BYTES >= count:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
     def test_adaptive_discovery_budget_expands_and_shrinks(self):
         cache = shell_jobs.SettlementDiscoveryCache()
         cache.configure({"available_memory_bytes": 2 * 1024**3})
@@ -328,7 +341,7 @@ class DurableJobTests(unittest.TestCase):
         cache.configure({"available_memory_bytes": 64 * 1024**3})
         self.assertEqual(cache.entry_limit, 15360)
         cache.entries = {str(i): ("fixture",) for i in range(50)}
-        cache.configure({"available_memory_bytes": 256 * 1024**2 + 64 * 27306})
+        cache.configure({"available_memory_bytes": self._memory_for_discovery_entries(10)})
         self.assertEqual(cache.entry_limit, 10)
         self.assertEqual(len(cache.entries), 10)
         for value in (None, -1, True, 1.5, 0, 256 * 1024**2):
@@ -344,9 +357,7 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "completed"})
                 shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "completed"})
             cache = shell_jobs.SettlementDiscoveryCache()
-            # The unified budget now reserves 20% for source memoization
-            # and 5% for JSON projections; choose a two-entry discovery budget.
-            cache.configure({"available_memory_bytes": 256 * 1024**2 + 2 * 96 * 2048})
+            cache.configure({"available_memory_bytes": self._memory_for_discovery_entries(2)})
             first = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
             self.assertEqual(first["discovery_cache"]["retained_entries"], 2)
             second = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
