@@ -216,6 +216,13 @@ jobs:
         run: |
           python integrations/hostinger-root-shell-mcp/client_tools/compat/prepare_runtime_diagnostics_backport.py --source "$GITHUB_WORKSPACE" --target "$GITHUB_WORKSPACE/coolify-compat-target" > "$RUNNER_TEMP/runtime-diagnostics-compatibility.json"
           cat "$RUNNER_TEMP/runtime-diagnostics-compatibility.json"
+      - name: Prepare exact target ingress and volume acceptance candidate
+        run: |
+          python integrations/hostinger-root-shell-mcp/client_tools/compat/prepare_deployment_acceptance_backport.py --source "$GITHUB_WORKSPACE" --target "$GITHUB_WORKSPACE/coolify-compat-target" > "$RUNNER_TEMP/deployment-acceptance-compatibility.json"
+          cat "$RUNNER_TEMP/deployment-acceptance-compatibility.json"
+          php -l coolify-compat-target/app/Jobs/ApplicationDeploymentJob.php
+          php -l coolify-compat-target/app/Services/ProxyRouteAcceptance.php
+          php -l coolify-compat-target/app/Support/ComposeExternalVolumePreflight.php
       - name: Install locked target test dependencies
         working-directory: coolify-compat-target
         run: composer install --no-interaction --prefer-dist --no-progress
@@ -225,6 +232,22 @@ jobs:
       - name: Verify exact target MCP diagnostics and read-only discovery
         working-directory: coolify-compat-target
         run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+      - name: Verify exact target ingress and protected volume contracts
+        working-directory: coolify-compat-target
+        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+      - name: Retain exact target deployment acceptance candidate
+        working-directory: coolify-compat-target
+        run: |
+          git add -N app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+          git diff --check -- app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+          git diff -- app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php > "$RUNNER_TEMP/deployment-acceptance-compatibility.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment-acceptance-compatibility
+          path: |
+            ${{ runner.temp }}/deployment-acceptance-compatibility.json
+            ${{ runner.temp }}/deployment-acceptance-compatibility.patch
+          if-no-files-found: error
       - name: Retain exact target diagnostic compatibility candidate
         working-directory: coolify-compat-target
         run: |

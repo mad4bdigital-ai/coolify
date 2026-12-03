@@ -236,3 +236,16 @@ an operator action. Container FINISHED is independent of ingress acceptance.
 The separate public CI observation verifies DNS-facing routes; neither probe
 alone proves authenticated MCP access. Control-plane installation is required
 for the new deployment observation.
+
+
+### Exact 4.7.10 deployment acceptance backport
+
+The live compatibility image previously contained the private-network parser
+only. This candidate composes the existing exact-version diagnostics patch with
+a separate exact-baseline deployment job patch. It retains the upstream image
+scan and deployment phase, and inserts the managed single-server external-volume
+preflight before image pull/start and the optional route observation after
+container start. Raw/custom/preview/build-server/additional-server/preserved
+repository paths are explicitly not covered by the volume check. CI retains a
+separate patch and digest manifest; production installation and automated shared
+proxy recovery are not performed by this workflow.
