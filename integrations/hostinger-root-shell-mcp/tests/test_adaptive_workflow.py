@@ -1039,6 +1039,34 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(source_length=len(raw)):
                 self.assertEqual(_python_symbol_observation(raw), original(raw))
 
+    def test_advisory_source_observations_are_scoped_and_fresh(self):
+        import readback_operations as rb
+        with patch.object(rb, "_implementation_sources", side_effect=[
+                {"fixture": "a"}, {"fixture": "b"}, {"fixture": "c"}]) as observe:
+            with rb.advisory_source_observation():
+                first = rb.implementation_fingerprint(("fixture",))
+                self.assertEqual(rb.implementation_fingerprint({"fixture"}), first)
+                self.assertEqual(observe.call_count, 1)
+            with rb.advisory_source_observation():
+                second = rb.implementation_fingerprint(("fixture",))
+                self.assertNotEqual(first, second)
+            third = rb.implementation_fingerprint(("fixture",))
+            self.assertNotEqual(second, third)
+            self.assertEqual(observe.call_count, 3)
+
+    def test_advisory_source_scope_does_not_cache_failures_or_mix_resources(self):
+        import readback_operations as rb
+        with patch.object(rb, "_implementation_sources", side_effect=[
+                ValueError("fixture drift"), {"fixture": "a"}, {"fixture": "b"}]) as observe:
+            with rb.advisory_source_observation():
+                with self.assertRaisesRegex(ValueError, "fixture drift"):
+                    rb.implementation_fingerprint(("fixture",))
+                plain = rb.implementation_fingerprint(("fixture",))
+                wp = rb.implementation_fingerprint(("fixture",), wordpress=True)
+                self.assertNotEqual(plain, wp)
+                self.assertEqual(rb.implementation_fingerprint(("fixture",)), plain)
+                self.assertEqual(observe.call_count, 3)
+
     def test_python_source_normalization_preserves_code_changes(self):
         from readback_operations import _normalized_python_source
         self.assertEqual(_normalized_python_source(b"def f():\n    return 1\n"),
