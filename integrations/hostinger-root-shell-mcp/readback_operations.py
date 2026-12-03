@@ -85,33 +85,86 @@ def _normalized_python_source(raw):
     return ast.dump(ast.parse(raw), annotate_fields=True, include_attributes=False)
 
 
-def implementation_fingerprint(modules, *, wordpress=False):
-    """Observe trusted packaged sources, not a proof of semantic equivalence.
+from functools import lru_cache
 
-    Module names are supplied exclusively by registered adapter code. Hash
-    whole shared modules conservatively; indirect dependencies outside this
-    declared source scope and runtime configuration are not attested.
+
+@lru_cache(maxsize=64)
+def _python_source_observation(raw):
+    """Cache only content-keyed static observations, never file metadata."""
+    import ast
+    import hashlib
+    tree = ast.parse(raw)
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imports.add(node.module.split(".")[0])
+    digest = hashlib.sha256(ast.dump(tree, annotate_fields=True,
+                                    include_attributes=False).encode()).hexdigest()
+    return digest, tuple(sorted(imports))
+
+
+def _source_module_fingerprints(root, modules):
+    """Walk static local imports, including lazy imports and cycles.
+
+    The runtime is a flat packaged module directory. External packages,
+    dynamic import expressions and runtime dispatch are not attested.
+    """
+    pending = set(modules)
+    entries = {}
+    observed = {}
+
+    def identity(path):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("acceptance_source_unavailable")
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    while pending:
+        module = min(pending)
+        pending.remove(module)
+        if module in entries:
+            continue
+        if not isinstance(module, str) or not module.isidentifier():
+            raise ValueError("acceptance_source_unavailable")
+        path = root / (module + ".py")
+        before = identity(path)
+        raw = path.read_bytes()
+        if before != identity(path):
+            raise ValueError("acceptance_source_changed")
+        digest, imports = _python_source_observation(raw)
+        entries[module] = digest
+        observed[path] = before
+        for name in imports:
+            candidate = root / (name + ".py")
+            if name not in entries and (candidate.exists() or candidate.is_symlink()):
+                pending.add(name)
+
+    # Reject observed file changes during discovery rather than returning a
+    # mixed snapshot. This is not an attestation of running Python objects.
+    for path, before in observed.items():
+        if before != identity(path):
+            raise ValueError("acceptance_source_changed")
+    return entries
+
+
+def implementation_fingerprint(modules, *, wordpress=False):
+    """Observe registered source scope plus transitive static local imports.
+
+    Whole-module fallback is intentionally conservative. A changed fingerprint
+    does not establish semantic incompatibility, nor authorize automatic replay.
     """
     import hashlib
     import json
     from pathlib import Path
     root = Path(__file__).resolve().parent
-    entries = {}
-    for module in sorted(set(modules)):
-        path = root / (module + ".py")
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("acceptance_source_unavailable")
-        before = path.stat()
-        raw = path.read_bytes()
-        after = path.stat()
-        if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
-            raise ValueError("acceptance_source_changed")
-        entries[module] = hashlib.sha256(_normalized_python_source(raw).encode()).hexdigest()
+    entries = _source_module_fingerprints(root, modules)
     if wordpress:
         from wordpress_scripts import _SCRIPTS, script_body
         for name in sorted(_SCRIPTS):
             entries["wordpress/" + name] = hashlib.sha256(script_body(name).encode()).hexdigest()
-    return hashlib.sha256(json.dumps({"contract": "registry.acceptance-source-observation.v1",
+    return hashlib.sha256(json.dumps({"contract": "registry.acceptance-source-observation.v2",
         "sources": entries}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

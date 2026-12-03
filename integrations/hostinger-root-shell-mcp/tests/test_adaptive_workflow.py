@@ -739,6 +739,41 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(_normalized_python_source(b"def f():\n    return 1\n"),
                             _normalized_python_source(b"def f():\n    return 2\n"))
 
+    def test_transitive_source_discovery_handles_lazy_imports_and_cycles(self):
+        from readback_operations import _source_module_fingerprints
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.py").write_text("from b import work\n")
+            (root / "b.py").write_text("def work():\n    import c\n")
+            (root / "c.py").write_text("import a\nVALUE = 1\n")
+            (root / "unrelated.py").write_text("VALUE = 1\n")
+            first = _source_module_fingerprints(root, ["a"])
+            self.assertEqual(set(first), {"a", "b", "c"})
+            (root / "unrelated.py").write_text("VALUE = 2\n")
+            self.assertEqual(first, _source_module_fingerprints(root, ["a"]))
+            (root / "c.py").write_text("import a\nVALUE = 1 # comment\n")
+            self.assertEqual(first, _source_module_fingerprints(root, ["a"]))
+            (root / "c.py").write_text("import a\nVALUE = 2\n")
+            second = _source_module_fingerprints(root, ["a"])
+            self.assertEqual(first["a"], second["a"])
+            self.assertNotEqual(first["c"], second["c"])
+            (root / "c.py").unlink()
+            self.assertNotEqual(second, _source_module_fingerprints(root, ["a"]))
+
+    def test_transitive_source_rejects_symlink_and_invalid_source(self):
+        from readback_operations import _source_module_fingerprints
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.py").write_text("import b\n")
+            (root / "other.py").write_text("VALUE = 1\n")
+            (root / "b.py").symlink_to(root / "other.py")
+            with self.assertRaisesRegex(ValueError, "acceptance_source_unavailable"):
+                _source_module_fingerprints(root, ["a"])
+            (root / "b.py").unlink()
+            (root / "b.py").write_text("def broken(")
+            with self.assertRaises(SyntaxError):
+                _source_module_fingerprints(root, ["a"])
+
     async def test_acceptance_binding_defers_changed_task_without_rewriting_intent(self):
         self.create([read("a"), read("b")])
         before = w._load(w._directory(self.id))
