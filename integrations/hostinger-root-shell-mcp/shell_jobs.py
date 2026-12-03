@@ -2065,6 +2065,9 @@ def local_health_summary():
     from collections import Counter
     states, issues = Counter(), Counter()
     execution_states, receipt_states = Counter(), Counter()
+    active_ids = []
+    active_count = 0
+    scan_complete = False
     report = {
         "contract": "registry.shell-job-health.v1",
         "scope": "local_records_only",
@@ -2077,6 +2080,8 @@ def local_health_summary():
         "execution_state_counts": {},
         "receipt_state_counts": {},
         "capacity": None,
+        "active_job_identities": {"state": "UNAVAILABLE", "items": [],
+                                  "observed_count": 0, "truncated": False},
     }
     try:
         if not ROOT.is_dir():
@@ -2114,6 +2119,12 @@ def local_health_summary():
             states[state if state in JOB_STATES else "unknown"] += 1
             record_issues = data["diagnostics"]["issues"]
             evidence = data["execution_evidence"]
+            if state in ("queued", "running") or evidence["execution_state"] in ("ACCEPTED", "RUNNING_REPORTED"):
+                active_count += 1
+                # Bound response size, not the scan or the count.
+                if len(active_ids) < 100:
+                    active_ids.append({"job_id": directory.name, "state": state,
+                                       "execution_state": evidence["execution_state"]})
             execution_states[evidence["execution_state"]] += 1
             receipt_states[evidence["receipt_state"]] += 1
             if record_issues:
@@ -2122,11 +2133,17 @@ def local_health_summary():
     except OSError:
         report.update(health="unavailable", reason="job_store_unreadable")
     else:
+        scan_complete = True
         if report["capacity"] is None:
             report.update(health="unavailable", reason="capacity_unreadable")
         else:
             report["health"] = ("attention_required" if issues or not report["capacity"]["capacity_available"]
                                 else "no_local_record_issues_observed")
+    report["active_job_identities"] = {
+        "state": "OBSERVED" if scan_complete and not issues.get("STATUS_RECORD_UNREADABLE") else "PARTIAL",
+        "items": sorted(active_ids, key=lambda row: row["job_id"]),
+        "observed_count": active_count, "truncated": active_count > len(active_ids),
+    }
     report["state_counts"] = dict(states)
     report["issue_counts"] = dict(issues)
     report["execution_state_counts"] = dict(execution_states)
