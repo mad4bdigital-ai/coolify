@@ -70,3 +70,28 @@ The registered `repository_validation_readback` operation uses the existing Nati
 The optional provider is not dispatch-ready by default. Configure `REGISTRY_REPOSITORY_VALIDATION_SCOPES` as a JSON array of objects with `target_id`, `scope_id`, `repository` (owner/name), `repository_id` and `workflow_id`. Provision a least-privilege GitHub Actions read token in the read-only secret mount `/run/secrets/repository-validation/token`, with no group/other permissions and ownership compatible with the service account. Do not place credentials in the scope array, repository, workflow arguments or logs.
 
 Acceptance requires the independently retrieved run attempt to match the configured repository and head repository, workflow ID, run ID, attempt, exact head SHA, completed status and successful conclusion. This is an observation of a workflow's result, not proof of each test assertion, complete reconciliation, deployment or cleanup authority. No workflow creation, dispatch, rerun, arbitrary shell execution or automatic retry is exposed. Live configuration and a real provider readback still require deployment and verification. Local full-domain validation and historical evidence review retain their existing contracts.
+
+
+## Catalog-first release backlog and handover
+
+Status: implementation of the initial native readback is complete in source; live activation and closure remain separate acceptance milestones. Release priority is a tested, deployable catalog, not additional planning engines.
+
+| Deferred work | Resume when | Acceptance evidence |
+| --- | --- | --- |
+| Autonomous reconciliation and native execution of repository tests | Scoped repository provider is live and an isolated, authorized execution contract exists | Existing Durable Jobs/Adaptive Workflow lifecycle, resource admission, exact revision, durable claim and full independent receipt; no arbitrary shell or blind replay |
+| Historical validation evidence reuse across revisions | Complete source, dependency, runtime and receipt context is available | Existing receipt/context verifier identifies exact candidates; required CI remains mandatory |
+| Performance and parallelism improvements | Live measurements show a bottleneck | Measured improvement under existing adaptive resource arbitration and no evidence loss |
+| Remaining historical WordPress source reconciliation | Catalog release and provider smoke verification complete | Resume batch 148 ledger (44 of 89 reviewed, 45 pending at handover; counts are observations, not engine constants); review each candidate and preserve originals until separately justified cleanup |
+| Remote test execution | Dedicated isolated runner is provisioned and reviewed | Exact cohort admission, original runner assertions, full durable receipts and no production access |
+| Historical unresolved execution evidence | Existing recovery engine can obtain independent evidence | Reconcile each claim without replay, false settlement or cleanup; deployment continuity does not establish remote settlement |
+
+### Release checklist
+
+- Confirm exact release candidate CI, including offline tests, architecture/dependency audit, Docker build, isolated MCP tool smoke and container/OAuth state replacement tests.
+- Observe active jobs/workflows immediately before deployment. Preserve the existing persistent job/migration and OAuth state volumes. Do not treat missing local activity as remote settlement. Record unresolved evidence debt and defer replacement if active work or persistence cannot be safely preserved.
+- Deploy only the intended Registry application and verify the deployed commit, health, catalog discovery and persistence of retained evidence. A disabled optional provider is not a live execution failure of the base catalog.
+- After catalog publication, provision the dedicated Actions read credential and operator-owned repository/workflow scopes. Pass the scope configuration into the container and mount the private token read-only using deployment configuration; the default Compose service does not yet provision this optional secret mount. Never embed a token in Git or reuse unrelated credentials.
+- Verify an actual exact workflow run and attempt through the registered native operation. This confirms workflow-result readback, not the execution of repository tests. Do not enable autonomous repository dispatch until a separately reviewed execution contract exists.
+- Resume the deferred items above after live verification, using the existing engines and immutable checkpoints, without creating another scheduler.
+
+The initial catalog operation is deliberately a readback only. A successful CI result, a preserved historical test observation, and a successful live provider readback have distinct meanings. None authorizes source deletion, skipping CI, or deployment by itself.
