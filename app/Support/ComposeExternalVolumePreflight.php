@@ -48,4 +48,44 @@ final class ComposeExternalVolumePreflight
 
         return array_values(array_unique($names));
     }
+
+    /**
+     * Identify a candidate, not proof of OAuth content or permission to bind.
+     * Only exact project and logical volume labels qualify. Foreign consumers
+     * and multiple matches are excluded; names or prefixes alone never qualify.
+     */
+    public static function registryStateCandidate(array $observations, string $project): ?string
+    {
+        $matches = [];
+        foreach ($observations as $row) {
+            $name = $row['name'] ?? null;
+            if (! is_string($name) || ! preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9_.-]+\z/D', $name)
+                || $name === 'mad4b-registry-oauth-state-configuration-required'
+                || ($row['project'] ?? null) !== $project
+                || ($row['logical'] ?? null) !== 'oauth-state') {
+                continue;
+            }
+            // Ambiguous ownership must not be converted into a usable candidate.
+            if (! isset($row['consumers']) || ! is_array($row['consumers'])) {
+                return null;
+            }
+            foreach ($row['consumers'] as $consumer) {
+                if (($consumer['project'] ?? null) !== $project || ($consumer['service'] ?? null) !== 'oauth-redis') {
+                    return null;
+                }
+            }
+            $matches[] = $name;
+        }
+
+        return count($matches) === 1 ? $matches[0] : null;
+    }
+
+    public static function needsRegistryStateDiscovery(string $resolved): bool
+    {
+        $config = json_decode($resolved, true, flags: JSON_THROW_ON_ERROR);
+        $volume = $config['volumes']['oauth-state'] ?? [];
+
+        return ($volume['external'] ?? false) === true
+            && ($volume['name'] ?? null) === 'mad4b-registry-oauth-state-configuration-required';
+    }
 }

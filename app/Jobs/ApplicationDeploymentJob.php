@@ -980,6 +980,9 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
         try {
             $resolved = instant_remote_process([executeInDocker($this->deployment_uuid, $command)], $this->server);
+            if (is_string($resolved) && \App\Support\ComposeExternalVolumePreflight::needsRegistryStateDiscovery($resolved)) {
+                $this->report_registry_state_volume_candidate();
+            }
             $names = \App\Support\ComposeExternalVolumePreflight::names($resolved);
         } catch (\Throwable) {
             // Do not include rendered configuration or interpolation values in logs.
@@ -1002,6 +1005,61 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         $this->application_deployment_queue->addLogEntry('External Compose volumes verified on the deployment destination.');
+    }
+
+    /**
+     * Read-only recovery hint for this application's protected OAuth state.
+     * Never create, mount, migrate or select state from another project.
+     */
+    private function report_registry_state_volume_candidate(): void
+    {
+        $project = $this->application->uuid;
+        try {
+            $list = instant_remote_process([
+                'docker volume ls --filter '.escapeshellarg('label=com.docker.compose.project='.$project)
+                .' --filter '.escapeshellarg('label=com.docker.compose.volume=oauth-state')
+                ." --format '{{.Name}}'",
+            ], $this->mainServer, timeout: 15);
+            if (! is_string($list) || strlen($list) > 16384) {
+                throw new \RuntimeException('inventory_unavailable');
+            }
+            $volumes = preg_split('/\R/', $list, -1, PREG_SPLIT_NO_EMPTY);
+            if (count($volumes) > 16) {
+                throw new \RuntimeException('inventory_limit');
+            }
+            $observations = [];
+            foreach ($volumes as $volume) {
+                if (! preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9_.-]+\z/D', $volume)) {
+                    throw new \RuntimeException('invalid_volume_name');
+                }
+                $format = '{"name":{{json .Name}},"project":{{json (index .Labels "com.docker.compose.project")}},"logical":{{json (index .Labels "com.docker.compose.volume")}}}';
+                $raw = instant_remote_process(['docker volume inspect --format '.escapeshellarg($format).' '.escapeshellarg($volume)], $this->mainServer, timeout: 15);
+                $row = json_decode((string) $raw, true, flags: JSON_THROW_ON_ERROR);
+                if (($row['name'] ?? null) !== $volume) {
+                    throw new \RuntimeException('volume_identity_changed');
+                }
+                $ids = instant_remote_process(['docker ps -a --no-trunc --filter '.escapeshellarg('volume='.$volume)." --format '{{.ID}}'"], $this->mainServer, timeout: 15);
+                if (! is_string($ids) || strlen($ids) > 16384) {
+                    throw new \RuntimeException('consumers_unavailable');
+                }
+                $row['consumers'] = [];
+                foreach (preg_split('/\R/', $ids, -1, PREG_SPLIT_NO_EMPTY) as $id) {
+                    if (! preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                        throw new \RuntimeException('invalid_container_identity');
+                    }
+                    $consumerFormat = '{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}}}';
+                    $consumer = instant_remote_process(['docker inspect --type container --format '.escapeshellarg($consumerFormat).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+                    $row['consumers'][] = json_decode((string) $consumer, true, flags: JSON_THROW_ON_ERROR);
+                }
+                $observations[] = $row;
+            }
+            $candidate = \App\Support\ComposeExternalVolumePreflight::registryStateCandidate($observations, $project);
+            $this->application_deployment_queue->addLogEntry($candidate === null
+                ? 'Protected OAuth state discovery: no uniquely attributable candidate. Do not create or attach replacement state automatically.'
+                : 'Protected OAuth state discovery: candidate '.$candidate.'. Verify prior OAuth persistence and exclusive ownership before configuring REGISTRY_OAUTH_STATE_VOLUME.');
+        } catch (\Throwable) {
+            $this->application_deployment_queue->addLogEntry('Protected OAuth state discovery unavailable. Existing state has not been modified.');
+        }
     }
 
     private function pull_docker_compose_images(): void

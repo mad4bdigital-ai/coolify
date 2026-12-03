@@ -40,3 +40,27 @@ test('deployment preflight runs before pulling or stopping the active applicatio
     expect($start)->not->toBeFalse()->and($pull)->not->toBeFalse()->and($stop)->not->toBeFalse()
         ->and($start)->toBeLessThan($pull)->and($pull)->toBeLessThan($stop);
 });
+
+
+test('registry state discovery requires one exact project and logical volume candidate', function () {
+    $owned = ['name' => 'preserved-oauth-state', 'project' => 'project-a', 'logical' => 'oauth-state', 'consumers' => []];
+    $foreign = ['name' => 'foreign-state', 'project' => 'project-b', 'logical' => 'oauth-state', 'consumers' => []];
+    expect(ComposeExternalVolumePreflight::registryStateCandidate([$owned, $foreign], 'project-a'))->toBe('preserved-oauth-state')
+        ->and(ComposeExternalVolumePreflight::registryStateCandidate([$foreign], 'project-a'))->toBeNull()
+        ->and(ComposeExternalVolumePreflight::registryStateCandidate([$owned, array_replace($owned, ['name' => 'other-state'])], 'project-a'))->toBeNull();
+});
+
+test('registry state discovery rejects a foreign consumer and never infers ownership by name', function () {
+    $owned = ['name' => 'project-a_oauth-state', 'project' => 'project-a', 'logical' => 'oauth-state', 'consumers' => [
+        ['project' => 'project-b', 'service' => 'oauth-redis'],
+    ]];
+    expect(ComposeExternalVolumePreflight::registryStateCandidate([$owned], 'project-a'))->toBeNull()
+        ->and(ComposeExternalVolumePreflight::registryStateCandidate([array_replace($owned, ['project' => null, 'consumers' => []])], 'project-a'))->toBeNull();
+});
+
+test('registry state discovery only runs for the reserved unresolved external declaration', function () {
+    $config = ['services' => ['app' => []], 'volumes' => ['oauth-state' => ['external' => true, 'name' => 'mad4b-registry-oauth-state-configuration-required']]];
+    expect(ComposeExternalVolumePreflight::needsRegistryStateDiscovery(json_encode($config)))->toBeTrue();
+    $config['volumes']['oauth-state']['name'] = 'verified-state';
+    expect(ComposeExternalVolumePreflight::needsRegistryStateDiscovery(json_encode($config)))->toBeFalse();
+});
