@@ -9,5 +9,7 @@
   "patch": "coolify-4.7.10-private-networks.patch",
   "fixture": "coolify-4.7.10-network-render-fixture.php",
   "full_application_parser_verified": false,
-  "deployment_authorized": false
+  "deployment_authorized": false,
+  "patch_sha256": "9298aa456cee115a21c7ffdf32fe185c0af2e112b2058a4b364f2d995e9883c7",
+  "fixture_sha256": "91767832b25caed74f8b80b352151fa6537fd2d11c958239bcf41a237342a072"
 }

@@ -35,12 +35,17 @@ def inspect_package(root, baseline=None):
             or manifest.get("deployment_authorized") is not False
             or any(not isinstance(manifest.get(key), str)
                    or not re.fullmatch(r"[0-9a-f]{64}", manifest[key])
-                   for key in ("baseline_sha256", "candidate_sha256"))
+                   for key in ("baseline_sha256", "candidate_sha256",
+                               "patch_sha256", "fixture_sha256"))
             or manifest["baseline_sha256"] == manifest["candidate_sha256"]):
         raise ValueError("invalid_compatibility_manifest")
     patch = (root / manifest["patch"]).read_bytes()
-    fixture = (root / manifest["fixture"]).read_text()
-    if manifest["candidate_sha256"] not in fixture:
+    fixture = (root / manifest["fixture"]).read_bytes()
+    if _sha(patch) != manifest["patch_sha256"]:
+        raise ValueError("patch_artifact_digest_mismatch")
+    if _sha(fixture) != manifest["fixture_sha256"]:
+        raise ValueError("fixture_artifact_digest_mismatch")
+    if manifest["candidate_sha256"].encode("ascii") not in fixture:
         raise ValueError("fixture_candidate_digest_mismatch")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
@@ -52,6 +57,7 @@ def inspect_package(root, baseline=None):
             raise ValueError("unexpected_compatibility_patch_scope")
         result = {"contract": "registry.coolify-backport-observation.v1",
                   "state": "PACKAGE_STRUCTURE_VERIFIED", "patch_sha256": _sha(patch),
+                  "fixture_sha256": _sha(fixture), "artifact_digests_verified": True,
                   "baseline_verified": False, "candidate_verified": False,
                   "full_application_parser_verified": False, "deployment_authorized": False}
         if baseline is not None:

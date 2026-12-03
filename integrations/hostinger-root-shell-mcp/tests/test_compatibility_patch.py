@@ -23,15 +23,35 @@ class BackportQualificationTests(unittest.TestCase):
         after = b"new\n"
         manifest["baseline_sha256"] = hashlib.sha256(before).hexdigest()
         manifest["candidate_sha256"] = hashlib.sha256(after).hexdigest()
-        (root / MANIFEST).write_text(json.dumps(manifest))
         (root / manifest["patch"]).write_text(
             "--- a/bootstrap/helpers/parsers.php\n"
             "+++ b/bootstrap/helpers/parsers.php\n"
             "@@ -1 +1 @@\n-old\n+new\n")
         (root / manifest["fixture"]).write_text(manifest["candidate_sha256"])
+        self.refresh_artifact_digests(root, manifest)
         source = root / "original.php"
         source.write_bytes(before)
         return manifest, source
+
+    def refresh_artifact_digests(self, root, manifest):
+        for key in ("patch", "fixture"):
+            manifest[key + "_sha256"] = hashlib.sha256((root / manifest[key]).read_bytes()).hexdigest()
+        (root / MANIFEST).write_text(json.dumps(manifest))
+
+    def test_artifact_drift_without_baseline_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, _ = self.fixture(root)
+            patch = root / manifest["patch"]
+            original = patch.read_bytes()
+            patch.write_bytes(original.replace(b"+new", b"+changed"))
+            with self.assertRaisesRegex(ValueError, "patch_artifact_digest_mismatch"):
+                inspect_package(root)
+            patch.write_bytes(original)
+            fixture = root / manifest["fixture"]
+            fixture.write_bytes(fixture.read_bytes() + b"changed")
+            with self.assertRaisesRegex(ValueError, "fixture_artifact_digest_mismatch"):
+                inspect_package(root)
 
     def test_exact_application_preserves_supplied_original(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -54,9 +74,11 @@ class BackportQualificationTests(unittest.TestCase):
             patch = root / manifest["patch"]
             original = patch.read_text()
             patch.write_text(original.replace("+new", "+changed"))
+            self.refresh_artifact_digests(root, manifest)
             with self.assertRaisesRegex(ValueError, "candidate_digest_mismatch"):
                 inspect_package(root, source)
             patch.write_text(original.replace("bootstrap/helpers/parsers.php", "other.php"))
+            self.refresh_artifact_digests(root, manifest)
             with self.assertRaisesRegex(ValueError, "unexpected_compatibility_patch_scope"):
                 inspect_package(root, source)
 
@@ -65,6 +87,7 @@ class BackportQualificationTests(unittest.TestCase):
             root = Path(tmp)
             manifest, _ = self.fixture(root)
             (root / manifest["fixture"]).write_text("different")
+            self.refresh_artifact_digests(root, manifest)
             with self.assertRaisesRegex(ValueError, "fixture_candidate_digest_mismatch"):
                 inspect_package(root)
             manifest["deployment_authorized"] = True
