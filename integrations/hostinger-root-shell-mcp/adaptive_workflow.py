@@ -634,18 +634,23 @@ def extend(plan_id, extension_id, expected_revision, tasks, catalog, *, infer_de
         return {**_view(record), "extension": entry, "idempotent": False}
 
 
+def _closure(states):
+    return ("CLOSED" if states <= SUCCESS else
+            "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
+
+
 def _view(record):
     nodes = record["nodes"]
     counts = dict(Counter(node["state"] for node in nodes.values()))
-    states = set(counts)
-    closure = ("CLOSED" if states <= SUCCESS else
-               "ATTENTION_REQUIRED" if "unknown" in states or states <= TERMINAL else "OPEN")
+    closure = _closure(set(counts))
+    acceptance_states = {task["id"]: _acceptance_contract_state(record, task)
+                         for task in record["intent"]["tasks"]}
     return {"contract": CONTRACT, "plan_id": record["plan_id"], "revision": record["revision"],
             "closure": closure, "counts": counts, "nodes": nodes,
             "intent_sha256": record["intent_sha256"],
             "extension_count": len(record.get("extensions", {})),
-            "acceptance_contract_states": {task["id"]: _acceptance_contract_state(record, task)
-                                           for task in record["intent"]["tasks"]},
+            "acceptance_contract_states": acceptance_states,
+            "acceptance_source_review": _source_review(record, acceptance_states),
             "autorun": record.get("autorun", {"enabled": False, "state": "disabled"}),
             "application_effect_verified": False,
             "all_declared_acceptance_conditions_met": closure == "CLOSED",
@@ -654,9 +659,7 @@ def _view(record):
 
 
 def inspect(plan_id):
-    record = _load(_directory(plan_id))
-    view = _view(record)
-    return {**view, "acceptance_source_review": _source_review(record, view["acceptance_contract_states"])}
+    return _view(_load(_directory(plan_id)))
 
 
 def _source_review(record, states):
@@ -1413,7 +1416,7 @@ def _checkpoint_and_wave_telemetry():
             for record in records:
                 plans += 1
                 nodes = record["nodes"]
-                closures[_view(record)["closure"]] += 1
+                closures[_closure({node["state"] for node in record["nodes"].values()})] += 1
                 enabled += bool(record.get("autorun", {}).get("enabled"))
                 for task in record["intent"]["tasks"]:
                     node = nodes[task["id"]]
@@ -1717,7 +1720,7 @@ def set_autorun(plan_id, enabled):
     directory = _directory(plan_id)
     with _lock():
         record = _load(directory)
-        if enabled and _view(record)["closure"] != "OPEN":
+        if enabled and _closure({node["state"] for node in record["nodes"].values()}) != "OPEN":
             raise ValueError("workflow_requires_reconciliation_or_is_closed")
         control = {"enabled": enabled, "state": "waiting" if enabled else "paused"}
         if record.get("autorun") != control:
