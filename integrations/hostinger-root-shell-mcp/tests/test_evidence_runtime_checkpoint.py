@@ -48,6 +48,32 @@ class EvidenceRuntimeCheckpointTests(unittest.TestCase):
         self.assertEqual(after["comparison_state"], "PREVIOUS_INVALID")
         self.assertFalse(after["comparisons"])
 
+    def test_cache_learning_review_requires_current_budget_generation_and_fresh_pairs(self):
+        from evidence_read_pairing import PairedEvidenceReview, LEARNING_TTL_SECONDS
+        from unittest.mock import patch
+        review = PairedEvidenceReview(("historical",), ("status.json",))
+        telemetry = {"json_projection": {"limit_bytes": 1024, "generation": 1},
+                     "recommended_budget": {"json_projection_bytes": 1024}}
+        with patch("evidence_read_pairing.time.monotonic", return_value=100):
+            for _ in range(6):
+                review.record("historical", "status.json", 100, 70, context=(1024, 1))
+            result = review.learning_review(telemetry)
+            self.assertEqual(result["series"][0]["recommendation"], "REUSE_CANDIDATE_REVIEW")
+            self.assertFalse(result["live_policy_changed"])
+            self.assertFalse(result["execution_authorized"])
+            drift = {"comparisons": [{"route": "historical", "record": "status.json",
+                                       "state": "RECALIBRATION_REVIEW"}]}
+            self.assertEqual(review.learning_review(telemetry, drift)["series"][0]["recommendation"],
+                             "RECALIBRATION_REVIEW")
+            telemetry["json_projection"]["generation"] = 2
+            self.assertFalse(review.learning_review(telemetry)["series"])
+            telemetry["json_projection"]["generation"] = 1
+            telemetry["recommended_budget"]["json_projection_bytes"] = 0
+            self.assertEqual(review.learning_review(telemetry)["state"], "MEMORY_BUDGET_UNAVAILABLE")
+            telemetry["recommended_budget"]["json_projection_bytes"] = 1024
+        with patch("evidence_read_pairing.time.monotonic", return_value=101 + LEARNING_TTL_SECONDS):
+            self.assertFalse(review.learning_review(telemetry)["series"])
+
     def test_invalid_histogram_rejected(self):
         metrics = sample(10000)
         metrics["series"][0]["samples"] += 1

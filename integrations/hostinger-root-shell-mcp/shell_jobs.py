@@ -607,10 +607,16 @@ def persist_evidence_runtime_checkpoint():
                           else "moderate" if load / cpu < 1 else "high")}
         report = checkpoint(metrics, context, _evidence_runtime_epoch, EvidenceRuntimeMetrics,
                             previous=_evidence_checkpoint_baseline)
+        from cache_budget import advisory_cache_telemetry
+        report.pop("checkpoint_sha256")
+        report["cache_learning_review"] = _evidence_paired_review.learning_review(
+            advisory_cache_telemetry(compute), report)
+        report["checkpoint_sha256"] = evidence_runtime_checkpoint.digest(report)
         persist_checkpoint(path, report)
         _evidence_checkpoint_summary = {key: report[key] for key in
             ("checkpoint_sha256", "observed_at", "comparison_state", "comparisons",
-             "paired_performance_comparison", "live_policy_changed", "execution_authorized")}
+             "paired_performance_comparison", "live_policy_changed", "execution_authorized",
+             "cache_learning_review")}
         return copy.deepcopy(_evidence_checkpoint_summary)
 
 
@@ -691,7 +697,9 @@ class EvidenceReadScope:
             if entry is None:
                 return
             signature, _ = entry
-            first_ns, first_digest = self.pair_first[path.name]
+            first_ns, first_digest, budget_context = self.pair_first[path.name]
+            if self._budget.context() != budget_context:
+                return
             if self.signature(path) != signature:
                 return
             start = time.perf_counter_ns()
@@ -701,8 +709,10 @@ class EvidenceReadScope:
             if (self.signature(path) != signature
                     or hashlib.sha256(raw.encode()).hexdigest() != first_digest):
                 return
-            _evidence_paired_review.record(self.route, path.name,
-                first_ns + direct_ns, self.pair_cold[path.name] + hit_ns)
+            if self._budget.context() == budget_context:
+                _evidence_paired_review.record(self.route, path.name,
+                    first_ns + direct_ns, self.pair_cold[path.name] + hit_ns,
+                    context=budget_context)
         except (OSError, ValueError, TypeError, KeyError, UnicodeError):
             return
 
@@ -723,6 +733,7 @@ class EvidenceReadScope:
         if measure_first:
             self.pair_first.pop(path.name, None)
             self.pair_cold.pop(path.name, None)
+            budget_context = self._budget.context()
             direct_start = time.perf_counter_ns()
         raw = path.read_text()
         value = json.loads(raw)
@@ -737,8 +748,8 @@ class EvidenceReadScope:
         if (before is not None and self.signature(path) == before
                 and self._release.alive
                 and self._budget.retain(self._owner, path.name, before, value)):
-            if measure_first:
-                self.pair_first[path.name] = (direct_first_ns, hashlib.sha256(raw.encode()).hexdigest())
+            if measure_first and self._budget.context() == budget_context:
+                self.pair_first[path.name] = (direct_first_ns, hashlib.sha256(raw.encode()).hexdigest(), budget_context)
         return value
 
 
@@ -1235,6 +1246,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
         result["evidence_runtime_metrics"] = _evidence_runtime_metrics.snapshot()
         result["evidence_paired_review"] = _evidence_paired_review.snapshot()
         result["evidence_runtime_checkpoint"] = copy.deepcopy(_evidence_checkpoint_summary)
+        result["cache_learning_review"] = _evidence_paired_review.learning_review(
+            result["advisory_cache_telemetry"], result["evidence_runtime_checkpoint"])
         result["settlement_observability"] = {
             "contract": "registry.settlement-observability.v1",
             "scope": "retained_validated_local_settlement_certificates",

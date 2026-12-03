@@ -98,6 +98,7 @@ class JsonProjectionBudget:
 
     def __init__(self, limit=MAX_JSON_BYTES):
         self.limit = min(MAX_JSON_BYTES, max(0, limit))
+        self.generation = 0
         self.counters = dict(lookups=0, candidates=0, evictions=0, rejected=0, released=0, invalidated=0)
         self.entries = OrderedDict()
         self.estimated_bytes = 0
@@ -126,7 +127,10 @@ class JsonProjectionBudget:
 
     def configure(self, limit):
         with self.lock:
-            self.limit = min(MAX_JSON_BYTES, max(0, limit))
+            new_limit = min(MAX_JSON_BYTES, max(0, limit))
+            if new_limit != self.limit:
+                self.generation += 1
+                self.limit = new_limit
             while self.entries and self.estimated_bytes > self.limit:
                 _, (_, _, size) = self.entries.popitem(last=False)
                 self.estimated_bytes -= size
@@ -182,9 +186,14 @@ class JsonProjectionBudget:
         with self.lock:
             return tuple(key[1] for key in self.entries if key[0] is owner)
 
+    def context(self):
+        with self.lock:
+            return self.limit, self.generation
+
     def snapshot(self):
         with self.lock:
-            return {"limit_bytes": self.limit, "estimated_bytes": self.estimated_bytes,
+            return {"limit_bytes": self.limit, "generation": self.generation,
+                    "estimated_bytes": self.estimated_bytes,
                     "entries": len(self.entries), "counters": dict(self.counters)}
 
 
