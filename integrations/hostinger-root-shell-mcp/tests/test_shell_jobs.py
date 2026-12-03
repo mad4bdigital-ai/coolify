@@ -1449,32 +1449,46 @@ class DurableJobTests(unittest.TestCase):
         import subprocess
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
              patch.object(shell_jobs, "_remote_wrapper", side_effect=lambda command, job_id, timeout: command):
-            started = shell_jobs.start([sys.executable, "-c",
-                "import time; time.sleep(2); print('survived restart')"], 15, "fixture")
+            # Keep the real worker active until the fresh interpreter finishes
+            # recovery, rather than assuming recovery always takes < 2 seconds.
+            release = Path(tmp) / "fixture-release"
+            program = (
+                "import sys,time; from pathlib import Path\n"
+                "release = Path(sys.argv[1])\n"
+                "deadline = time.monotonic() + 12\n"
+                "while not release.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(.02)\n"
+                "if not release.exists(): raise SystemExit(9)\n"
+                "print('survived restart')\n"
+            )
+            started = shell_jobs.start([sys.executable, "-c", program, str(release)], 15, "fixture")
             job = Path(tmp) / started["job_id"]
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                if shell_jobs.status(job.name).get("local_worker_identity_observed"):
-                    break
-                time.sleep(.02)
-            self.assertTrue(shell_jobs.status(job.name).get("local_worker_identity_observed"))
-            # Fail the fixture if recovery attempts any remote cancellation.
-            source = Path(shell_jobs.__file__).resolve().parent
-            script = ("import json, shell_jobs; from unittest.mock import patch; "
-                      "p=patch.object(shell_jobs.subprocess,'run',side_effect=AssertionError('unexpected cancel')); "
-                      "p.start(); print(json.dumps(shell_jobs.recover_active_jobs()))")
-            result = subprocess.run([sys.executable, "-c", script], cwd=source,
-                                    env={**os.environ, "SHELL_JOB_DIRECTORY": tmp},
-                                    capture_output=True, text=True, timeout=8, check=True)
-            recovered = json.loads(result.stdout)
-            self.assertEqual(recovered["preserved_active"], 1)
-            self.assertEqual(recovered["uncertain"], 0)
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                state = shell_jobs.status(job.name)
-                if state["state"] == "completed":
-                    break
-                time.sleep(.05)
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if shell_jobs.status(job.name).get("local_worker_identity_observed"):
+                        break
+                    time.sleep(.02)
+                self.assertTrue(shell_jobs.status(job.name).get("local_worker_identity_observed"))
+                # Fail the fixture if recovery attempts any remote cancellation.
+                source = Path(shell_jobs.__file__).resolve().parent
+                script = ("import json, shell_jobs; from unittest.mock import patch; "
+                          "p=patch.object(shell_jobs.subprocess,'run',side_effect=AssertionError('unexpected cancel')); "
+                          "p.start(); print(json.dumps(shell_jobs.recover_active_jobs()))")
+                result = subprocess.run([sys.executable, "-c", script], cwd=source,
+                                        env={**os.environ, "SHELL_JOB_DIRECTORY": tmp},
+                                        capture_output=True, text=True, timeout=8, check=True)
+                recovered = json.loads(result.stdout)
+                self.assertEqual(recovered["preserved_active"], 1)
+                self.assertEqual(recovered["uncertain"], 0)
+            finally:
+                release.touch()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    state = shell_jobs.status(job.name)
+                    if state["state"] in ("completed", "failed", "timed_out", "cancelled"):
+                        break
+                    time.sleep(.05)
             self.assertEqual(state["state"], "completed")
             self.assertEqual(state["stdout"], "survived restart" + chr(10))
 
