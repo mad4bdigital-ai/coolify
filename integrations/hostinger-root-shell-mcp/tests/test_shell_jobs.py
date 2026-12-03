@@ -478,6 +478,59 @@ class DurableJobTests(unittest.TestCase):
                               ("result.json", "error"): 1, ("result.json", "direct"): 1})
             self.assertFalse(snapshot["live_policy_changed"])
 
+    def test_paired_review_is_opt_in_and_bounded(self):
+        from evidence_read_pairing import PairedEvidenceReview
+        review = PairedEvidenceReview(("historical",), ("status.json", "result.json"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                shell_jobs, "_evidence_runtime_metrics", shell_jobs.EvidenceRuntimeMetrics()), patch.object(
+                shell_jobs, "_evidence_paired_review", review), patch.dict(
+                os.environ, {"SHELL_EVIDENCE_PAIRED_REVIEW": "1"}):
+            job = Path(tmp)
+            source = {"value": "x" * 64000}
+            (job / "status.json").write_text(json.dumps(source))
+            (job / "result.json").write_text(json.dumps(source))
+            scope = shell_jobs.EvidenceReadScope(job, adaptive=True, route="historical")
+            for _ in range(3):
+                for name in ("status.json", "result.json"):
+                    self.assertEqual(scope.read(job / name), source)
+            self.assertTrue(scope.pair_done)
+            self.assertEqual(sum(row["samples"] for row in review.snapshot()["series"]), 1)
+            self.assertFalse(review.snapshot()["live_policy_changed"])
+            self.assertEqual(scope.reads, 2)
+            self.assertEqual(scope.hits, 4)
+
+    def test_paired_review_requires_content_match(self):
+        from evidence_read_pairing import PairedEvidenceReview
+        review = PairedEvidenceReview(("historical",), ("status.json",))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                shell_jobs, "_evidence_runtime_metrics", shell_jobs.EvidenceRuntimeMetrics()), patch.object(
+                shell_jobs, "_evidence_paired_review", review), patch.dict(
+                os.environ, {"SHELL_EVIDENCE_PAIRED_REVIEW": "1"}):
+            job = Path(tmp)
+            source = {"value": "x" * 64000}
+            path = job / "status.json"
+            path.write_text(json.dumps(source))
+            scope = shell_jobs.EvidenceReadScope(job, adaptive=True, route="historical")
+            self.assertEqual(scope.read(path), source)
+            # Simulate a signature collision; byte comparison must reject it.
+            signature = scope.signature(path)
+            path.write_text(json.dumps({"value": "y" * 64000}))
+            with patch.object(scope, "signature", return_value=signature):
+                self.assertEqual(scope.read(path), source)
+            self.assertEqual(review.snapshot()["series"], [])
+
+    def test_paired_review_qualification_uses_total_cost_and_tail(self):
+        from evidence_read_pairing import PairedEvidenceReview
+        review = PairedEvidenceReview(("historical",), ("status.json",))
+        for _ in range(6):
+            review.record("historical", "status.json", 100, 70)
+        self.assertEqual(review.snapshot()["series"][0]["state"], "REUSE_REVIEW_CANDIDATE")
+        review.record("historical", "status.json", 100, 150)
+        self.assertEqual(review.snapshot()["series"][0]["state"], "DIRECT_PREFERRED_OR_GAIN_UNCERTAIN")
+        for _ in range(40):
+            review.record("historical", "status.json", 100, 70)
+        self.assertEqual(review.snapshot()["series"][0]["samples"], 32)
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
