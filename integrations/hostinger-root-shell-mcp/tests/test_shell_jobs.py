@@ -240,6 +240,87 @@ class DurableJobTests(unittest.TestCase):
         self.assertEqual(shell_jobs.settlement_schedule(300, 1200, {}, compute),
                          (300, "OBSERVATION_INCOMPLETE"))
 
+    def test_settlement_discovery_reuses_only_static_exclusions(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running"})
+            shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "interrupted"})
+            cache = shell_jobs.SettlementDiscoveryCache()
+            def tick():
+                return shell_jobs.local_settlement_tick(1, True, trigger="periodic", discovery_cache=cache)
+            with patch.object(shell_jobs, "_local_settlement_inputs",
+                              wraps=shell_jobs._local_settlement_inputs) as read:
+                self.assertEqual(tick()["discovery_checked"], 1)
+                self.assertEqual(tick()["discovery_unchanged"], 1)
+                self.assertEqual(tick()["discovery_unchanged"], 1)
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(tick()["discovery_checked"], 1)
+                self.assertEqual(read.call_count, 2)
+                # Manual observations are not served from discovery hints.
+                manual = shell_jobs.local_settlement_tick(1, False, discovery_cache=cache)
+                self.assertNotIn("discovery_unchanged", manual)
+                self.assertEqual(read.call_count, 3)
+            self.assertFalse((job / "local-settlement.json").exists())
+
+    def test_settlement_discovery_invalidates_changed_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running"})
+            shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "interrupted"})
+            cache = shell_jobs.SettlementDiscoveryCache()
+            shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
+            shell_jobs._write(job / "result.json", {"job_id": job.name, "state": "recovery_required"})
+            report = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
+            self.assertEqual(report["discovery_checked"], 1)
+            self.assertEqual(report["discovery_unchanged"], 0)
+            (job / "result.json").unlink()
+            (job / "result.json").symlink_to(job / "status.json")
+            report = shell_jobs.local_settlement_tick(1, trigger="periodic", discovery_cache=cache)
+            self.assertEqual(report["discovery_unchanged"], 0)
+            self.assertFalse(cache.entries)
+
+    def test_settlement_discovery_rechecks_live_worker_without_file_changes(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                                                    "worker_identity": identity})
+            shell_jobs._publish_result(job, {"state": "failed", "failure_stage": "worker_runtime",
+                "local_worker_exit_verified": False, "worker_failure_observation":
+                shell_jobs._worker_failure_observation(OSError(errno.EMFILE, "fixture"),
+                                                       "spawn_ssh_child", False)})
+            cache = shell_jobs.SettlementDiscoveryCache()
+            with patch.object(shell_jobs, "_observe_local_worker",
+                              return_value={"state": "MATCHED_WORKER_OBSERVED"}):
+                first = shell_jobs.local_settlement_tick(1, True, trigger="periodic", discovery_cache=cache)
+                self.assertEqual(first["persisted"], 0)
+                self.assertFalse(cache.entries)
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_NOT_MATCHED"}):
+                second = shell_jobs.local_settlement_tick(1, True, trigger="periodic", discovery_cache=cache)
+                self.assertEqual(second["discovery_checked"], 1)
+                self.assertEqual(second["persisted"], 1)
+            self.assertFalse(second["remote_execution_verified"])
+
+    def test_settlement_discovery_bounds_cache_and_resets_on_root_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = shell_jobs.SettlementDiscoveryCache()
+            cache.MAX_ENTRIES = 1
+            cache.begin(root)
+            for key in ("a", "b"):
+                job = root / key
+                job.mkdir()
+                (job / "status.json").write_text("{}")
+                (job / "result.json").write_text("{}")
+                cache.remember(job, cache.signature(job))
+            self.assertEqual(len(cache.entries), 1)
+            cache.begin(root / "other")
+            self.assertFalse(cache.entries)
+
     def test_invalid_job_id(self):
         with self.assertRaises(ValueError):
             shell_jobs.status("../../etc/passwd")
