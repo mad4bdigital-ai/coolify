@@ -666,6 +666,38 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["nodes"]["a"]["phase"], "verify")
         self.assertEqual(len(self.calls), 2)
 
+    async def test_rejected_task_preserves_independent_read_and_blocks_dependent(self):
+        self.create([read("rejected"), read("dependent", ["rejected"]), read("independent")])
+        rejected = []
+
+        async def submit(bid, args):
+            self.calls.append(bid)
+            if not rejected:
+                rejected.append(bid)
+                self.records[bid] = {"items": [{"job_id": bid,
+                    "admission": {"state": "rejected", "error": "fixture_permission_denied"},
+                    "execution_evidence": None}]}
+            else:
+                self.records[bid] = self.report(bid, "RUNNING_REPORTED", "PENDING")
+
+        await w.advance(self.id, submit, submit)
+        report = await w.advance(self.id, submit, submit)
+        self.assertEqual(report["nodes"]["rejected"]["state"], "rejected")
+        self.assertEqual(report["nodes"]["dependent"]["state"], "blocked_dependency")
+        self.assertEqual(report["nodes"]["dependent"]["attempts"], [])
+        self.assertEqual(report["nodes"]["independent"]["state"], "running")
+        self.assertEqual(report["failure_summary"]["counts"],
+                         {"admission_rejected": 1, "dependency_not_accepted": 1, "active": 1})
+        self.assertEqual(len(self.calls), 2)
+        self.finish(self.calls[-1])
+        report = await w.advance(self.id, submit, submit)
+        self.assertEqual(report["nodes"]["independent"]["state"], "completed")
+        self.assertEqual(report["closure"], "ATTENTION_REQUIRED")
+        self.assertEqual(report["failure_summary"]["counts"],
+                         {"accepted": 1, "admission_rejected": 1, "dependency_not_accepted": 1})
+        self.assertEqual(self.calls.count(rejected[0]), 1)
+        self.assertEqual(len(self.calls), 2)
+
     async def test_mismatch_does_not_release_dependency_or_retry_mutation(self):
         self.create([write("a"), read("b", ["a"])])
         await self.advance()
