@@ -824,10 +824,12 @@ class MaintenanceDirectoryInventory:
     def __init__(self):
         self.signature = None
         self.names = ()
+        self.estimated_bytes = 0
 
     def clear(self):
         self.signature = None
         self.names = ()
+        self.estimated_bytes = 0
 
     @staticmethod
     def root_signature(info):
@@ -837,8 +839,7 @@ class MaintenanceDirectoryInventory:
         # Include room for string objects, tuple references and sort workspace.
         # The budget is estimated, not an RSS measurement.
         from sys import getsizeof
-        used = getsizeof(self.names) + sum(getsizeof(name) for name in self.names)
-        if budget <= 0 or used > budget or self.signature != signature:
+        if budget <= 0 or self.estimated_bytes > budget or self.signature != signature:
             self.clear()
         if budget <= 0:
             return None
@@ -856,6 +857,7 @@ class MaintenanceDirectoryInventory:
         if self.root_signature(ROOT.stat()) != signature:
             return None
         self.names = tuple(sorted(selected))
+        self.estimated_bytes = estimated
         self.signature = signature
         return self.names
 
