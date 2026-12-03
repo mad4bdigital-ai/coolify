@@ -123,6 +123,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["active_jobs_observed"], 1)
         self.assertEqual(report["unknown_execution_jobs"], 2)
         self.assertEqual(report["active_workflow_tasks"], 1)
+        self.assertEqual(report["workflow_failure_summary"]["counts"], {"active": 1})
+        self.assertTrue(report["workflow_failure_summary"]["observation_complete"])
         self.assertEqual(report["autorun_enabled_plans"], 1)
         self.assertIn("active_execution_observed", report["reasons"])
         self.assertIn("unresolved_execution_evidence", report["reasons"])
@@ -162,6 +164,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["state"], "ATTENTION_REQUIRED")
         self.assertIn("workflow_observation_incomplete", report["reasons"])
         self.assertIn("job_store_observation_unavailable", report["reasons"])
+        self.assertIsNone(report["workflow_failure_summary"])
         self.assertFalse(report["deployment_authorized"])
         self.assertEqual(self.calls, [])
 
@@ -256,6 +259,34 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "invalid_workflow_retention_policy"):
                 w.maintain_retention(age, apply)
 
+    def test_failure_summary_is_observational_and_conserves_task_counts(self):
+        from copy import deepcopy
+        pairs = [
+            ("completed", None, "accepted"),
+            ("verified", None, "accepted"),
+            ("unknown", "dispatch_receipt_missing", "receipt_unconfirmed"),
+            ("rejected", "permission_denied", "admission_rejected"),
+            ("failed", "process_failure_reported", "execution_failed"),
+            ("verification_failed", "readback_mismatch", "acceptance_mismatch"),
+            ("blocked_dependency", "dependency_not_accepted", "dependency_not_accepted"),
+            ("pending", "resource_deferred", "resource_deferred"),
+            ("pending", "eligible_readback_retry", "existing_readback_retry_policy"),
+            ("pending", None, "pending"),
+            ("running", None, "active"),
+            ("dispatching", None, "active"),
+            ("unexpected", None, "unclassified"),
+        ]
+        from collections import Counter
+        record = {"nodes": {str(i): {"state": state, "reason": reason}
+                            for i, (state, reason, _) in enumerate(pairs)}}
+        before = deepcopy(record)
+        summary = w._failure_summary(record)
+        self.assertEqual(summary["counts"], dict(Counter(label for _, _, label in pairs)))
+        self.assertEqual(record, before)
+        for key in ("dispatch_authorized", "retry_authorized", "state_changed",
+                    "client_side_rejections_observable"):
+            self.assertIs(summary[key], False)
+
     async def test_telemetry_counts_dispatch_without_request_data(self):
         from collections import Counter
         import json
@@ -287,6 +318,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         snapshot = report["checkpoint_snapshot"]
         self.assertEqual(snapshot["readable_plans"], 1)
         self.assertEqual(snapshot["task_states"], {"completed": 1, "running": 1})
+        self.assertEqual(snapshot["failure_summary"]["counts"], {"accepted": 1, "active": 1})
+        self.assertTrue(snapshot["failure_summary"]["observation_complete"])
         self.assertEqual(snapshot["attempts"], 2)
         manual = report["wave_metrics"]["by_entry_point"]["manual"]
         self.assertEqual(manual["waves"], 2)
@@ -305,6 +338,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         result = w.telemetry()["checkpoint_snapshot"]
         self.assertEqual(result["readable_plans"], 1)
         self.assertEqual(result["invalid_plans"], 1)
+        self.assertEqual(result["failure_summary"]["counts"], {"pending": 1})
+        self.assertFalse(result["failure_summary"]["observation_complete"])
         self.assertFalse(result["complete"])
         self.assertEqual((other / "checkpoint.json").read_text(), "malformed")
         self.assertEqual(self.calls, [])
