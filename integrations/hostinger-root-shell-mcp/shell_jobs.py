@@ -1071,7 +1071,7 @@ def _pressure_admission_block(capacity):
     return None
 
 
-def _retained_reservation_reason(directory, metadata, receipt, status_valid, receipt_valid, settlement):
+def _retained_reservation_reason(directory, metadata, receipt, status_valid, receipt_valid, settlement, *, observed_activity=None):
     """Classify the existing retention decision, never authorize release."""
     if not status_valid:
         return "STATUS_INVALID_OR_UNAVAILABLE"
@@ -1079,7 +1079,11 @@ def _retained_reservation_reason(directory, metadata, receipt, status_valid, rec
         return "RECEIPT_INVALID_OR_CONFLICTING"
     if settlement.get("settlement_evidence_state") == "INVALID":
         return "SETTLEMENT_EVIDENCE_INVALID"
-    if _local_worker_admission_activity(directory, metadata, receipt):
+    # Reuse this scan's activity observation for the diagnostic reason only.
+    # The disposition itself has already retained the reservation.
+    if observed_activity is None:
+        observed_activity = _local_worker_admission_activity(directory, metadata, receipt)
+    if observed_activity:
         return "ACTIVE_OR_QUEUED_LOCAL_WORKER"
     if receipt is None:
         return "LOCAL_FINAL_RECEIPT_MISSING"
@@ -1143,7 +1147,7 @@ def _reservation_record(directory, *, read_scope=None):
     return metadata, receipt, status_valid, receipt_valid, budget, memory_budget
 
 
-def _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid):
+def _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid, *, observed_activity=None):
     if status_valid and receipt_valid:
         if _local_drain_evidence(directory):
             return {"state": "NOT_RESERVED", "reason": "LOCAL_DRAIN_AVAILABLE"}
@@ -1158,7 +1162,8 @@ def _reservation_disposition(directory, metadata, receipt, status_valid, receipt
     else:
         settlement = {}
     return {"state": "RETAINED", "reason": _retained_reservation_reason(
-        directory, metadata, receipt, status_valid, receipt_valid, settlement)}
+        directory, metadata, receipt, status_valid, receipt_valid, settlement,
+        observed_activity=observed_activity)}
 
 
 def _historical_reservation_accounting(directory, *, read_scope=None):
@@ -1222,9 +1227,11 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
     publication_ages = []
     for directory in _capacity_job_directories(exclude_job_id=exclude_job_id):
         metadata, receipt, status_valid, receipt_valid, budget, memory_budget = _reservation_record(directory)
+        observed_activity = None
         if status_valid and receipt_valid:
             if observe_pressure:
-                if _local_worker_admission_activity(directory, metadata, receipt):
+                observed_activity = _local_worker_admission_activity(directory, metadata, receipt)
+                if observed_activity:
                     active_workers += 1
                 pressure = _recent_worker_pressure(directory, metadata, receipt,
                                                    pressure_now, pressure_window, pressure_context)
@@ -1232,7 +1239,8 @@ def resource_status(*, new_job_reservation_bytes=None, exclude_job_id=None,
                     kind, age = pressure
                     pressure_counts[kind] = pressure_counts.get(kind, 0) + 1
                     pressure_age = age if pressure_age is None else min(pressure_age, age)
-        disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid)
+        disposition = _reservation_disposition(directory, metadata, receipt, status_valid, receipt_valid,
+                                               observed_activity=observed_activity)
         if disposition["state"] == "NOT_RESERVED":
             if observe_pressure and disposition.get("settlement_evidence_state") == "PERSISTED":
                 publication = disposition.get("publication_observation", {})
