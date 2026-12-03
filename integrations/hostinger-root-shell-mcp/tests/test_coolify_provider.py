@@ -391,10 +391,29 @@ class CoolifyCLIProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(bad.returncode, 0)
 
     def test_no_route_switch_for_denial_or_uncertain_failure(self):
-        for reason in ("provider_authentication_or_access_denied", "provider_rate_limited",
-                       "provider_unavailable", "provider_token_missing", "provider_discovery_failed"):
-            self.assertEqual(cp.cli_route_hint({"reason": reason})["state"], "NOT_SELECTED")
-        hint = cp.cli_route_hint({"reason": "provider_endpoint_not_configured"})
-        self.assertEqual(hint["state"], "EXPLICIT_ROOT_AUTHORITY_REQUIRED")
-        self.assertFalse(hint["automatic_fallback"])
-        self.assertFalse(hint["live_readiness_verified"])
+        with patch.object(cp, "admission_block", return_value=None):
+            for reason in ("provider_authentication_or_access_denied", "provider_rate_limited",
+                           "provider_unavailable", "invalid_provider_token",
+                           "provider_token_permissions_invalid", "provider_binding_unavailable",
+                           "provider_discovery_failed", "invalid_provider_endpoint"):
+                observation = {"reason": reason, "state": "UNAVAILABLE", "configured": False}
+                self.assertEqual(cp.cli_route_hint(observation)["state"], "NOT_SELECTED")
+            for reason in ("provider_endpoint_not_configured", "provider_token_missing"):
+                observation = {"reason": reason, "state": "UNAVAILABLE", "configured": False}
+                hint = cp.cli_route_hint(observation)
+                self.assertEqual(hint["state"], "EXPLICIT_ROOT_AUTHORITY_REQUIRED")
+                self.assertEqual(hint["operation"], "application_inventory")
+                self.assertEqual(hint["basis"], reason)
+                self.assertFalse(hint["authorization_inferred"])
+                self.assertFalse(hint["automatic_fallback"])
+                self.assertFalse(hint["live_readiness_verified"])
+                for invalid in ({"configured": True}, {"state": "DISCOVERED"}):
+                    self.assertEqual(cp.cli_route_hint({**observation, **invalid})["state"], "NOT_SELECTED")
+
+    def test_missing_local_binding_does_not_hide_persisted_provider_block(self):
+        for reason in ("provider_endpoint_not_configured", "provider_token_missing"):
+            observation = {"reason": reason, "state": "UNAVAILABLE", "configured": False}
+            for block in ("provider_authentication_or_access_denied", "provider_rate_limited",
+                          "provider_unavailable", "provider_backpressure_state_invalid"):
+                with patch.object(cp, "admission_block", return_value=block):
+                    self.assertEqual(cp.cli_route_hint(observation)["state"], "NOT_SELECTED")

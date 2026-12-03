@@ -501,10 +501,22 @@ async def observe_cli_applications(execute, key_name, request_id):
 
 
 def cli_route_hint(native_observation):
-    """Describe a separate route, never initiate it or override a denial."""
+    """Advertise the existing explicit CLI read only for missing local setup.
+
+    Never infer root authority from OAuth, select a different credential after
+    provider denial, dispatch a job, or claim that CLI and MCP scopes match.
+    A persisted admission block also suppresses the hint when configuration
+    becomes missing after an earlier failure.
+    """
     reason = native_observation.get("reason")
-    if reason == "provider_endpoint_not_configured":
+    if (reason in ("provider_endpoint_not_configured", "provider_token_missing")
+            and native_observation.get("configured") is False
+            and native_observation.get("state") == "UNAVAILABLE"
+            and admission_block() is None):
         return {"state": "EXPLICIT_ROOT_AUTHORITY_REQUIRED",
                 "tool": "get_root_coolify_application_inventory",
-                "automatic_fallback": False, "live_readiness_verified": False}
+                "operation": "application_inventory",
+                "basis": reason,
+                "automatic_fallback": False, "live_readiness_verified": False,
+                "authorization_inferred": False}
     return {"state": "NOT_SELECTED", "automatic_fallback": False}
