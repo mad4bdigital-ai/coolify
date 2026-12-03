@@ -96,7 +96,28 @@ def deployment_observation():
     capacity = health.get("capacity")
     if capacity is None or not capacity.get("capacity_available"):
         reasons.append("capacity_unconfirmed_or_insufficient")
+    # Keep evidence debt visible without treating historical uncertainty as
+    # proof of either active execution or safe service replacement.
+    observations_complete = (health["health"] != "unavailable"
+                             and snapshot is not None and snapshot["complete"])
+    continuity_state = ("ACTIVE_OBSERVED" if active_jobs or active_tasks else
+                        "UNAVAILABLE" if not observations_complete else
+                        "AUTORUN_ENABLED" if enabled else
+                        "NO_LOCAL_ACTIVE_EXECUTION_OBSERVED")
+    evidence_debt = bool(unknown or uncertain_tasks or health["jobs_with_evidence_gaps"])
+    evidence_state = ("UNRESOLVED" if evidence_debt else
+                      "NO_LOCAL_GAPS_OBSERVED" if observations_complete else "UNAVAILABLE")
     return {"contract": "registry.deployment-observation.v1",
+            "execution_continuity": {"state": continuity_state,
+                                     "local_observation_complete": observations_complete,
+                                     "remote_settlement_verified": False},
+            "execution_evidence_debt": {"state": evidence_state,
+                                        "unknown_execution_jobs": unknown,
+                                        "unknown_workflow_tasks": uncertain_tasks,
+                                        "jobs_with_evidence_gaps": health["jobs_with_evidence_gaps"],
+                                        "counts_may_overlap": True},
+            "application_effect_verification": {"state": "NOT_EVALUATED",
+                                                "verified": False},
             "scope": "local_advisory_snapshot", "observed_at_epoch": time.time(),
             "state": "ATTENTION_REQUIRED" if reasons else "NO_LOCAL_BLOCKERS_OBSERVED",
             "reasons": reasons, "jobs_seen": health["jobs_seen"],
