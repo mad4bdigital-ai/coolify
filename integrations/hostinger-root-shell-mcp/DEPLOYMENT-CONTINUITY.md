@@ -404,3 +404,8 @@ The existing job status projection now supports the explicit read-only `assess_r
 ## Persistent candidate-bound scope history
 
 Optional `persist=true` saves a successfully observed terminal empty cgroup to a private first-writer record in the existing job directory. Publication rechecks the exact paused fence, directory, input and execution evidence under the admission lock. The assessment reports matching historical evidence, never fresh settlement or release authority. Missing units remain unconfirmed. Automatic observation before collection remains outstanding. Default observation stays read-only.
+
+
+## Automatic stop-hook scope observation
+
+New systemd jobs with simple absolute private storage paths attach a best-effort ExecStopPost hook to their existing transient service. It checks the matching normal-exit receipt and invocation, cgroup v2 identity and two observer-only process samples with no child cgroups. Its first-writer remote record is returned alongside the normal receipt using the existing recovery SSH call and saved separately. Missing, malformed or mismatched hook observations do not invalidate the normal receipt or authorize release. The hook is inside the observed cgroup and never proves it was empty, nor that escaped processes or application effects settled. No new scheduler or service; --collect remains enabled. A receipt recovered before the hook record exists may require a later explicit readback; live compatibility and end-to-end capture remain to be qualified.

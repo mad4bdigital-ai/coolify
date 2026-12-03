@@ -280,3 +280,51 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             run.side_effect = changed
             self.assertEqual(jobs.observe_deployment_job_scope(self.sha, job_id)["reason"],
                              "observation_binding_changed")
+
+
+    def test_stop_scope_hook_syntax_and_observer_only_contract(self):
+        import hashlib
+        import shlex
+        job_id, invocation = "1"*32, "2"*32
+        digest = hashlib.sha256(b"fixture").hexdigest()
+        boot = "12345678-1234-1234-1234-123456789abc"
+        script = jobs._systemd_stop_scope_script("fixture", job_id)
+        subprocess.run(["bash", "-n"], input=script.encode(), check=True)
+        outer = shlex.split(jobs._systemd_job_wrapper("fixture", job_id, 60))[-1]
+        subprocess.run(["bash", "-n"], input=outer.encode(), check=True)
+        self.assertIn("ExecStopPost=-/bin/bash", outer)
+        self.assertIn("--collect", outer)
+        raw = f"MAD4B_STOP_SCOPE_V1 {job_id} {digest} {invocation} {boot} OBSERVER_ONLY\n".encode()
+        report = jobs._parse_stop_scope(raw, job_id, digest, invocation)
+        self.assertEqual(report["state"], "STOP_HOOK_OBSERVER_ONLY")
+        self.assertFalse(report["containment_scope_empty_observed"])
+        self.assertFalse(report["deployment_authorized"])
+        self.assertIsNone(jobs._parse_stop_scope(raw, job_id, digest, "3"*32))
+        self.assertIsNone(jobs._parse_stop_scope(raw + b"extra", job_id, digest, invocation))
+
+    def test_stop_scope_recovered_with_existing_receipt_and_projected_separately(self):
+        from unittest.mock import Mock
+        job_id, invocation, digest = "1"*32, "2"*32, "3"*64
+        boot = "12345678-1234-1234-1234-123456789abc"
+        directory = self.root / job_id
+        directory.mkdir()
+        metadata = {"job_id": job_id, "containment_backend": "systemd", "remote_intent_sha256": digest}
+        payload = {**metadata, "argv": ["ssh", "root@fixture", "fixture-command"]}
+        (directory / "input.json").write_text(json.dumps(payload))
+        (directory / "status.json").write_text(json.dumps(metadata))
+        raw = (f"MAD4B_REMOTE_RECEIPT_V1 {job_id} {digest} {invocation} 0\n"
+               f"MAD4B_STOP_SCOPE_V1 {job_id} {digest} {invocation} {boot} OBSERVER_ONLY\n").encode()
+        with patch.object(jobs.subprocess, "run", return_value=Mock(returncode=0, stdout=raw)) as run:
+            result = jobs.recover_remote_receipt(job_id)
+            self.assertEqual(result["state"], "REMOTE_EXIT_RECORDED")
+            run.assert_called_once()
+        data = {**metadata, "diagnostics": {"issues": []}, "execution_evidence": {
+            "execution_state": "COMPLETED", "receipt_state": "AVAILABLE",
+            "remote_receipt_state": "AVAILABLE", "remote_invocation_id": invocation}}
+        with patch.object(jobs, "status", return_value=data):
+            row = jobs._deployment_settlement_rows()[0]
+            self.assertEqual(row["stop_scope_observation"], "STOP_HOOK_OBSERVER_ONLY")
+            self.assertEqual(row["containment_state"], "UNCONFIRMED")
+            self.assertFalse(row["remote_process_tree_verified"])
+            data["execution_evidence"]["remote_invocation_id"] = "4"*32
+            self.assertNotIn("stop_scope_observation", jobs._deployment_settlement_rows()[0])

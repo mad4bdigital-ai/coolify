@@ -2027,16 +2027,61 @@ def _remote_storage_claim_script(job_id):
     )
 
 
+def _systemd_stop_scope_script(command, job_id):
+    """Best-effort observation inside ExecStopPost; never certify an empty scope."""
+    unit = _systemd_unit(job_id)
+    digest = hashlib.sha256(command.encode()).hexdigest()
+    return (
+        'set -eu; umask 077; exec >/dev/null 2>&1; root=$(dirname -- "$0"); '
+        '[[ -d "$root" && ! -L "$root" && -O "$root" '
+        '&& "$(stat -c %a "$root")" = 700 ]] || exit 0; '
+        'invocation="\u0024{INVOCATION_ID:-}"; '
+        '[[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || exit 0; '
+        'receipt="$root/receipt"; [[ -f "$receipt" && ! -L "$receipt" && -O "$receipt" '
+        '&& "$(stat -c %a "$receipt")" = 600 ]] || exit 0; '
+        'IFS=" " read -r marker job intent seen rc extra < "$receipt" || exit 0; '
+        '[[ "$marker" = MAD4B_REMOTE_RECEIPT_V1 && "$job" = ' + job_id +
+        ' && "$intent" = ' + digest + ' && "$seen" = "$invocation" && -z "$extra" '
+        '&& "$rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] || exit 0; '
+        '(( rc <= 255 )) || exit 0; '
+        'cg="/sys/fs/cgroup/system.slice/' + unit + '"; '
+        '[[ "$(stat -f -c %T /sys/fs/cgroup)" = cgroup2fs && -d "$cg" && ! -L "$cg" ]] || exit 0; '
+        'IFS= read -r actual < /proc/self/cgroup || exit 0; '
+        '[[ "$actual" = "0::/system.slice/' + unit + '" ]] || exit 0; '
+        'shopt -s nullglob dotglob; '
+        'only_observer() { local pid count=0; local -a children=("$cg"/*/); '
+        '(( \u0024{#children[@]} == 0 )) || return 1; '
+        'while IFS= read -r pid; do [[ "$pid" = "$" ]] || return 1; '
+        'count=$((count+1)); done < "$cg/cgroup.procs"; [[ "$count" = 1 ]]; }; '
+        'identity=$(stat -Lc "%d:%i" "$cg/cgroup.procs"); '
+        'only_observer || exit 0; '
+        '[[ "$(stat -Lc "%d:%i" "$cg/cgroup.procs")" = "$identity" ]] || exit 0; '
+        'only_observer || exit 0; '
+        'IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 0; '
+        '[[ "$boot" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 0; '
+        'tmp=$(mktemp "$root/stop-scope.XXXXXXXX"); '
+        'printf "MAD4B_STOP_SCOPE_V1 %s %s %s %s OBSERVER_ONLY\n" '
+        + job_id + ' ' + digest + ' "$invocation" "$boot" > "$tmp"; '
+        'ln -- "$tmp" "$root/stop-scope" || :; rm -f -- "$tmp"; exit 0'
+    )
+
+
 def _systemd_job_wrapper(command, job_id, timeout):
     unit = _systemd_unit(job_id)
     script = _systemd_receipt_script(command, job_id)
+    stop_script = _systemd_stop_scope_script(command, job_id)
     # The exclusive directory claim precedes systemd submission. An
     # existing job ID is never dispatched a second time.
     outer = (
         "set -eu; umask 077; " + _private_marker_setup(create=True)
         + _remote_storage_claim_script(job_id)
         + 'printf "%s" ' + shlex.quote(script) + ' > "$root/run.sh"; '
-        + 'exec systemd-run --quiet --wait --pipe --collect '
+        # Only simple absolute paths are used in the transient property.
+        # Unusual enrolled homes retain the existing execution path.
+        + 'hook=(); if [[ "$root" =~ ^/[a-zA-Z0-9_./-]+$ ]]; then '
+        'printf "%s" ' + shlex.quote(stop_script) + ' > "$root/stop-scope.sh"; '
+        'hook=("--property=ExecStopPost=-/bin/bash $root/stop-scope.sh"); fi; '
+        + 'exec systemd-run --quiet --wait --pipe --collect "\u0024{hook[@]}" '
         '--unit=' + unit + ' --property=Type=exec '
         '--property=Description=' + shlex.quote("MAD4B durable job " + job_id) + ' '
         '--property=RuntimeMaxSec=' + str(timeout) + 's '
@@ -2425,6 +2470,9 @@ def _remote_receipt_argv(argv, job_id, *, legacy=False):
         'f="$root/receipt"; test -f "$f" && test ! -L "$f" '
         '&& test -O "$f" && test "$(stat -c %a "$f")" = 600 || exit 4; '
         'head -c 513 -- "$f"'
+        + ('' if legacy else '; s="$root/stop-scope"; '
+           'if [[ -f "$s" && ! -L "$s" && -O "$s" && "$(stat -c %a "$s")" = 600 ]]; '
+           'then head -c 513 -- "$s" || :; fi')
     )
     return argv[:-1] + ["bash -lc " + shlex.quote(script)]
 
@@ -2447,6 +2495,51 @@ def _parse_remote_receipt(raw, job_id, digest):
         return {"invocation_id": invocation, "command_sha256": digest,
                 "remote_command_exit_code": exit_code}
     except (UnicodeError, ValueError):
+        return None
+
+
+def _parse_stop_scope(raw, job_id, digest, invocation):
+    import re
+    if not isinstance(raw, bytes) or len(raw) > 512:
+        return None
+    match = re.fullmatch(
+        rb"MAD4B_STOP_SCOPE_V1 ([0-9a-f]{32}) ([0-9a-f]{64}) ([0-9a-f]{32}) "
+        rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) OBSERVER_ONLY\n", raw)
+    if (not match or tuple(x.decode("ascii") for x in match.groups()[:3])
+            != (job_id, digest, invocation)):
+        return None
+    return {"contract": "registry.stop-scope-observation.v1", "job_id": job_id,
+            "command_sha256": digest, "invocation_id": invocation,
+            "remote_boot_id": match[4].decode("ascii"), "state": "STOP_HOOK_OBSERVER_ONLY",
+            "containment_scope_empty_observed": False, "remote_process_tree_verified": False,
+            "remote_settlement_verified": False, "deployment_authorized": False}
+
+
+def _read_stop_scope(directory, data, evidence):
+    """Read only a matching historical lifecycle observation, never a certificate."""
+    try:
+        fd = os.open(directory / "remote-stop-scope.json",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_size > 4096):
+                return None
+            record = json.loads(stream.read(4097))
+        body = {k: v for k, v in record.items() if k != "evidence_sha256"}
+        if (body.get("contract") != "registry.stop-scope-observation.v1"
+                or body.get("job_id") != directory.name
+                or body.get("command_sha256") != data.get("remote_intent_sha256")
+                or body.get("invocation_id") != evidence.get("remote_invocation_id")
+                or body.get("state") != "STOP_HOOK_OBSERVER_ONLY"
+                or any(body.get(k) is not False for k in (
+                    "containment_scope_empty_observed", "remote_process_tree_verified",
+                    "remote_settlement_verified", "deployment_authorized"))
+                or record.get("evidence_sha256") != _batch_request_digest(body)):
+            return None
+        return record
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -2478,9 +2571,16 @@ def recover_remote_receipt(job_id):
         volatile = legacy and payload.get("legacy_receipt_store") is None
         remote = subprocess.run(_remote_receipt_argv(argv, job_id, legacy=True) if volatile
                                 else _remote_receipt_argv(argv, job_id), capture_output=True, timeout=15)
-        parsed = _parse_remote_receipt(remote.stdout, job_id, digest) if remote.returncode == 0 else None
+        raw = remote.stdout
+        scope_raw = b""
+        if systemd and isinstance(raw, bytes):
+            first, sep, rest = raw.partition(b"\n")
+            if sep and rest.startswith(b"MAD4B_STOP_SCOPE_V1 "):
+                raw, scope_raw = first + sep, rest
+        parsed = _parse_remote_receipt(raw, job_id, digest) if remote.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         parsed = None
+        scope_raw = b""
     if parsed is None:
         return {**base, "reason": "remote_receipt_unavailable"}
     if legacy and parsed["invocation_id"] != payload["legacy_receipt_invocation"]:
@@ -2508,6 +2608,15 @@ def recover_remote_receipt(job_id):
             existing = json.loads(target.read_text())
             if existing != result:
                 return {**base, "reason": "remote_receipt_conflict"}
+        if systemd:
+            scope = _parse_stop_scope(scope_raw, job_id, digest, parsed["invocation_id"])
+            if scope is not None:
+                try:
+                    record = {**scope, "evidence_sha256": _batch_request_digest(scope)}
+                    if _publish_local_evidence(directory, "remote-stop-scope.json", record):
+                        _notify_evidence_change()
+                except (OSError, ValueError):
+                    pass  # optional history must not invalidate a normal exit receipt
         return result
     finally:
         temp.unlink(missing_ok=True)
@@ -4674,6 +4783,12 @@ def _deployment_settlement_rows(fence=None):
                             row["scope_evidence_sha256"] = saved["evidence_sha256"]
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass
+            if (data.get("containment_backend") == "systemd"
+                    and row["remote_exit_state"] == "REMOTE_EXIT_RECORDED"):
+                stop_scope = _read_stop_scope(directory, data, evidence)
+                if stop_scope:
+                    row["stop_scope_observation"] = stop_scope["state"]
+                    row["stop_scope_evidence_sha256"] = stop_scope["evidence_sha256"]
             if execution in ("ACCEPTED", "RUNNING_REPORTED"):
                 route = "wait_existing_execution"
             elif remote == "INVALID":
