@@ -1130,9 +1130,17 @@ class BulkJobTests(unittest.TestCase):
         # Only bypass the SSH command wrapper: admission, Popen, subprocess
         # output draining, receipt persistence and reads are all real.
         with patch.object(shell_jobs, "_remote_wrapper",
-                          side_effect=lambda command, job_id, timeout: command):
+                          side_effect=lambda command, job_id, timeout: command), \
+             patch.dict("os.environ", {"SHELL_ADMISSION_PROFILE": "1"}), \
+             patch.object(shell_jobs, "_admission_profile_totals", {}):
             with ThreadPoolExecutor(max_workers=count) as pool:
                 reports = list(pool.map(lambda entry: shell_jobs.start_batch(*entry), batches))
+            profile = shell_jobs.admission_profile_snapshot()
+        for stage in shell_jobs._ADMISSION_STAGES:
+            self.assertEqual(profile["stages"][stage]["samples"], count * batch_size)
+            self.assertGreaterEqual(profile["stages"][stage]["total_ns"], 0)
+        self.assertFalse(profile["execution_authorized"])
+        print("bulk_admission_profile: " + json.dumps(profile, sort_keys=True))
 
         self.assertEqual(sum(report["submission_counts"]["submitted"] for report in reports),
                          count * batch_size)
