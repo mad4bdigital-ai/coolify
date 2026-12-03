@@ -518,3 +518,57 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
         self.assertEqual(jobs.settlement_coverage_observation()["known_gap_markers"]["pruned_job_history"],
                          "RECORDED")
         self.assertFalse(jobs.settlement_coverage_observation()["remote_settlement_verified"])
+
+
+    def test_remote_scope_inventory_parser_is_bounded_and_strict(self):
+        import shlex
+        boot = "12345678-1234-1234-1234-123456789abc"
+        header = f"MAD4B_SCOPE_INVENTORY_V1 {boot}\n".encode()
+        line = f"mad4b-job-{'1'*32}.service loaded active running\n".encode()
+        parsed = jobs._parse_remote_scope_inventory(header + line)
+        self.assertEqual(parsed["units"]["1"*32]["active_state"], "active")
+        self.assertEqual(jobs._parse_remote_scope_inventory(header)["units"], {})
+        self.assertIsNone(jobs._parse_remote_scope_inventory(header + line*2))
+        self.assertIsNone(jobs._parse_remote_scope_inventory(header + line*129))
+        self.assertIsNone(jobs._parse_remote_scope_inventory(header + b"sshd.service loaded active running\n"))
+        argv = jobs._remote_scope_inventory_argv(["ssh", "root@fixture", "fixture-command"])
+        script = shlex.split(argv[-1])[-1]
+        subprocess.run(["bash", "-n"], input=script.encode(), check=True)
+        self.assertNotIn("fixture-command", script)
+        self.assertIn("list-units", script)
+
+    def test_remote_scope_inventory_reports_unmatched_names_without_certifying_settlement(self):
+        from unittest.mock import Mock
+        anchor, foreign, other = "1"*32, "2"*32, "3"*32
+        digest, invocation = "4"*64, "5"*32
+        boot = "12345678-1234-1234-1234-123456789abc"
+        for identity, host in ((anchor, "fixture"), (other, "other")):
+            directory = self.root / identity
+            directory.mkdir()
+            metadata = {"job_id": identity, "containment_backend": "systemd", "remote_intent_sha256": digest}
+            (directory / "status.json").write_text(json.dumps(metadata))
+            (directory / "input.json").write_text(json.dumps(
+                {**metadata, "argv": ["ssh", "root@" + host, "fixture-command"]}))
+        data = {"job_id": anchor, "containment_backend": "systemd", "remote_intent_sha256": digest,
+                "diagnostics": {"issues": []}, "execution_evidence": {
+                    "remote_receipt_state": "AVAILABLE", "remote_invocation_id": invocation}}
+        raw = (f"MAD4B_SCOPE_INVENTORY_V1 {boot}\n" +
+               "".join(f"mad4b-job-{identity}.service loaded active running\n"
+                       for identity in (anchor, foreign, other))).encode()
+        self.change("pause")
+        with patch.object(jobs, "status", return_value=data), patch.object(
+                jobs.subprocess, "run", return_value=Mock(returncode=0, stdout=raw)) as remote:
+            report = jobs.observe_deployment_remote_inventory(self.sha, anchor)
+            self.assertEqual(report["state"], "OBSERVED")
+            self.assertEqual(report["relation_counts"], {"RETAINED_NAME_MATCH_ONLY": 1,
+                "NO_RETAINED_SYSTEMD_JOB": 1, "DIFFERENT_RETAINED_CONNECTION": 1})
+            self.assertFalse(report["deployment_authorized"])
+            self.assertFalse(report["untracked_execution_excluded"])
+            remote.assert_called_once()
+            self.assertNotIn("fixture-command", remote.call_args.args[0][-1])
+            def changed(*args, **kwargs):
+                self.change("resume")
+                return Mock(returncode=0, stdout=raw)
+            remote.side_effect = changed
+            self.assertEqual(jobs.observe_deployment_remote_inventory(self.sha, anchor)["reason"],
+                             "inventory_binding_changed")

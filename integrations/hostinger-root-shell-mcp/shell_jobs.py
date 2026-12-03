@@ -2541,6 +2541,147 @@ def observe_deployment_job_scope(candidate_sha, job_id, persist=False):
         return {**base, "reason": "scope_observation_unavailable"}
 
 
+def _remote_scope_inventory_argv(argv):
+    """Fixed bounded enumeration; never execute the original command."""
+    script = (
+        'set -eu; set -o pipefail; export LC_ALL=C SYSTEMD_COLORS=0; '
+        'boot=$(cat /proc/sys/kernel/random/boot_id); '
+        'sample() { systemctl list-units --all --type=service --plain --no-legend --no-pager '
+        + shlex.quote("mad4b-job-*.service") + " | head -n 129 | awk 'NF {print $1, $2, $3, $4}' | sort; }; "
+        'first=$(sample); second=$(sample); '
+        '[[ "$first" = "$second" && "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ]] || exit 7; '
+        'printf "MAD4B_SCOPE_INVENTORY_V1 %s\n" "$boot"; '
+        'if [[ -n "$first" ]]; then printf "%s\n" "$first"; fi'
+    )
+    return argv[:-1] + ["bash -lc " + shlex.quote(script)]
+
+
+def _parse_remote_scope_inventory(raw):
+    import re
+    if not isinstance(raw, bytes) or len(raw) > 32768 or not raw.endswith(b"\n"):
+        return None
+    lines = raw.splitlines()
+    if not 1 <= len(lines) <= 129:
+        return None
+    header = re.fullmatch(rb"MAD4B_SCOPE_INVENTORY_V1 ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", lines[0])
+    if not header:
+        return None
+    units = {}
+    for line in lines[1:]:
+        match = re.fullmatch(rb"mad4b-job-([0-9a-f]{32})\.service ([a-z-]{1,32}) ([a-z-]{1,32}) ([a-z-]{1,32})", line)
+        if not match:
+            return None
+        identity, load, active, sub = (value.decode("ascii") for value in match.groups())
+        if identity in units:
+            return None
+        units[identity] = {"load_state": load, "active_state": active, "sub_state": sub}
+    return {"remote_boot_id": header[1].decode("ascii"), "units": units}
+
+
+def _scope_inventory_local(transport):
+    """Read retained systemd job bindings; no network discovery or key search."""
+    bindings = {}
+    count = 0
+    for directory in ROOT.iterdir():
+        count += 1
+        if count > 2048:
+            raise ValueError("scope_inventory_local_limit")
+        if not _valid_fence_identity(directory.name, 32):
+            continue
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("scope_inventory_invalid_directory")
+        metadata = _read_evidence_json(directory / "status.json", None)
+        if metadata.get("job_id") != directory.name:
+            raise ValueError("scope_inventory_invalid_identity")
+        if metadata.get("containment_backend") != "systemd":
+            continue
+        payload = _read_evidence_json(directory / "input.json", None)
+        argv = payload.get("argv")
+        if (payload.get("containment_backend") != "systemd"
+                or not _valid_fence_identity(payload.get("remote_intent_sha256"), 64)
+                or metadata.get("remote_intent_sha256") != payload["remote_intent_sha256"]
+                or not isinstance(argv, list) or len(argv) < 3
+                or not all(isinstance(arg, str) for arg in argv)
+                or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+            raise ValueError("scope_inventory_invalid_binding")
+        bindings[directory.name] = {
+            "connection_matches": argv[:-1] == transport,
+            "input_sha256": _batch_request_digest(payload)}
+    return bindings
+
+
+def observe_deployment_remote_inventory(candidate_sha, job_id):
+    """Enumerate one receipt-bound connection's loaded Registry-named units.
+
+    Names are candidates for correlation, never proof of invocation ownership.
+    No signal, original command, arbitrary host, credential discovery or release.
+    """
+    base = {"contract": "registry.deployment-remote-inventory.v1",
+            "candidate_sha": candidate_sha, "anchor_job_id": job_id,
+            "state": "UNCONFIRMED", "scope": "one_exact_retained_ssh_connection_loaded_systemd_units",
+            "remote_settlement_verified": False, "remote_process_tree_verified": False,
+            "untracked_execution_excluded": False, "deployment_authorized": False,
+            "automatic_retry": False, "mutation_performed": False}
+    if not _valid_fence_identity(candidate_sha, 40) or not _valid_fence_identity(job_id, 32):
+        return {**base, "reason": "invalid_inventory_identity"}
+    try:
+        if not ROOT.is_dir() or ROOT.is_symlink():
+            raise ValueError("invalid_job_store")
+        root = ROOT.stat()
+        fence = _read_deployment_fence()
+        if not fence or fence["candidate_sha"] != candidate_sha:
+            return {**base, "reason": "deployment_fence_required_or_mismatch"}
+        directory = _path(job_id)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("invalid_job_directory")
+        data = status(job_id, include_logs=False)
+        evidence = data["execution_evidence"]
+        payload = _read_evidence_json(directory / "input.json", None)
+        argv = payload.get("argv")
+        if (data.get("job_id") != job_id or data["diagnostics"]["issues"]
+                or data.get("containment_backend") != "systemd"
+                or evidence.get("remote_receipt_state") != "AVAILABLE"
+                or not _valid_fence_identity(evidence.get("remote_invocation_id"), 32)
+                or not isinstance(argv, list) or len(argv) < 3
+                or not all(isinstance(arg, str) for arg in argv)
+                or argv[0] != "ssh" or not argv[-2].startswith("root@")
+                or payload.get("remote_intent_sha256") != data.get("remote_intent_sha256")):
+            return {**base, "reason": "exact_systemd_receipt_required"}
+        bindings = _scope_inventory_local(argv[:-1])
+        if (bindings.get(job_id) != {"connection_matches": True,
+                                    "input_sha256": _batch_request_digest(payload)}):
+            return {**base, "reason": "anchor_binding_unconfirmed"}
+        response = subprocess.run(_remote_scope_inventory_argv(argv), capture_output=True, timeout=15)
+        observed = _parse_remote_scope_inventory(response.stdout) if response.returncode == 0 else None
+        if observed is None:
+            return {**base, "reason": "remote_inventory_unavailable_or_unstable"}
+        final = status(job_id, include_logs=False)
+        end = ROOT.stat()
+        if (_read_deployment_fence() != fence or ROOT.is_symlink()
+                or (root.st_dev, root.st_ino) != (end.st_dev, end.st_ino)
+                or final.get("job_id") != job_id or final["diagnostics"]["issues"]
+                or final["execution_evidence"] != evidence
+                or _scope_inventory_local(argv[:-1]) != bindings):
+            return {**base, "reason": "inventory_binding_changed"}
+        rows = []
+        for identity, unit in sorted(observed["units"].items()):
+            binding = bindings.get(identity)
+            relation = ("NO_RETAINED_SYSTEMD_JOB" if binding is None else
+                        "DIFFERENT_RETAINED_CONNECTION" if not binding["connection_matches"] else
+                        "RETAINED_NAME_MATCH_ONLY")
+            rows.append({"job_id": identity, **unit, "relation": relation,
+                         "invocation_identity_verified": False})
+        from collections import Counter
+        return {**base, "state": "OBSERVED", "remote_boot_id": observed["remote_boot_id"],
+                "fence_sha256": _batch_request_digest(fence),
+                "connection_binding_sha256": _batch_request_digest(argv[:-1]),
+                "retained_binding_snapshot": _batch_request_digest(bindings),
+                "retained_same_connection_jobs": sum(b["connection_matches"] for b in bindings.values()),
+                "loaded_units": rows, "relation_counts": dict(Counter(r["relation"] for r in rows))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+        return {**base, "reason": "inventory_observation_unavailable"}
+
+
 def _remote_receipt_argv(argv, job_id, *, legacy=False):
     _path(job_id)
     prefix = ('base=/tmp/mad4b-shell-jobs; test -d "$base" && test ! -L "$base" '

@@ -919,6 +919,16 @@ async def observe_registry_deployment_job_scope(candidate_sha: str, job_id: str,
 
 
 @server.tool()
+async def observe_registry_deployment_remote_inventory(candidate_sha: str, job_id: str) -> dict:
+    """Read loaded Registry-named units on one exact receipt-bound connection.
+
+    Advisory name correlation only; no arbitrary target, replay, or release.
+    """
+    from shell_jobs import observe_deployment_remote_inventory
+    return await asyncio.to_thread(observe_deployment_remote_inventory, candidate_sha, job_id)
+
+
+@server.tool()
 def assess_registry_deployment_settlement(candidate_sha: str, after: str = "",
                                           limit: int = 100, snapshot: str = "") -> dict:
     """Inspect retained execution evidence against an exact paused candidate.

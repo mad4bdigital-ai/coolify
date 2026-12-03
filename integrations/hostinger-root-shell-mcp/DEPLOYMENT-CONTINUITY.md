@@ -456,3 +456,8 @@ to the existing historical cursor. No new scheduler, persistent queue, extra
 per-job SSH dispatch, or execution retry is introduced. This accelerates
 candidate discovery; it does not guarantee immediate remote receipt availability
 under saturation or establish application effects.
+
+
+## Independent receipt-bound remote unit inventory
+
+`observe_registry_deployment_remote_inventory` uses an exact paused candidate and retained systemd receipt to enumerate Registry-named loaded services on one previously bound SSH connection. Two matching bounded systemctl listings and a boot-ID check precede a local fence/binding recheck. Results distinguish a retained name on the same connection, a name retained on a different connection, and a name with no retained systemd job. Name matching is not invocation verification; different connection arguments may still reach the same host. No signals, original command, caller-defined host, credential discovery, new scheduler or deployment authority. Local inventory is capped at 2048 entries and remote inventory at 128 units; overflow is unconfirmed. Collected units, escaped descendants, other hosts, unregistered execution and external processes remain outside scope. Live qualification and full settlement remain separate.
