@@ -92,6 +92,9 @@ async def smoke():
                 assert retention["contract"] == "registry.workflow-retention.v1"
                 assert retention["apply"] is False and retention["counts"]["removed"] == 0
                 assert retention["execution_dispatched"] is False
+                capacity = response(await session.call_tool("get_bulk_resource_capacity", {}))
+                assert capacity["storage_state"] == "not_initialized"
+                assert "compute" in capacity
                 cleanup = response(await session.call_tool("cleanup_shell_remote_output", {"job_id": "invalid"}))
                 assert cleanup["error"] == "remote_cleanup_unavailable"
                 output = response(await session.call_tool("read_shell_remote_output",
@@ -155,8 +158,24 @@ async def smoke():
                 assert observation["deployment_authorized"] is False
                 assert observation["mutation_performed"] is False
                 capacity = response(await session.call_tool("get_bulk_resource_capacity", {}))
-                assert capacity["storage_state"] == "not_initialized"
-                assert "compute" in capacity
+                assert "capacity_available" in capacity and "compute" in capacity
+                assert observation["direct_execution"]["state"] == "NO_MARKERS_OBSERVED"
+                # Actual installed SDK: a persisted pause blocks guarded tools
+                # but never hides deployment status or retained receipt reads.
+                import stat
+                fence = Path(directory) / "jobs" / "_deployment-admission-fence.json"
+                fence.write_text(json.dumps({"contract": "registry.deployment-admission-fence.v1",
+                                             "fence_id": "a"*32, "candidate_sha": "b"*40}))
+                fence.chmod(stat.S_IRUSR | stat.S_IWUSR)
+                try:
+                    paused = response(await session.call_tool("get_coolify_provider_capabilities", {}))
+                    assert paused["error"] == "deployment_admission_paused"
+                    status = response(await session.call_tool("get_registry_deployment_status", {}))
+                    assert status["deployment_admission_fence"]["state"] == "PAUSED"
+                    receipt = response(await session.call_tool("get_shell_remote_receipt", {"job_id": "invalid"}))
+                    assert receipt["error"] == "remote_receipt_unavailable"
+                finally:
+                    fence.unlink()
                 batch_id = uuid.uuid4().hex
                 request = {"batch_id": batch_id, "operations": [
                     {"target_id": "fixture", "scope_id": "fixture:site", "operation": "not_registered"},

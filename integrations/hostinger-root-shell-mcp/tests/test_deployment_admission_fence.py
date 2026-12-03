@@ -130,3 +130,27 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
         self.assertFalse({"get_shell_remote_receipt", "observe_shell_remote_state",
                           "get_registry_deployment_status", "get_job_batch",
                           "exec_root_shell"} & guarded)
+
+    def test_optional_cleanup_deferred_but_receipt_recovery_stays_available(self):
+        from unittest.mock import Mock
+        self.change("pause")
+        cleanup = Mock(return_value=[])
+        recovery = Mock(return_value={"fixture": True})
+        with patch.object(jobs, "remote_retention_tick", cleanup), patch.object(
+                jobs, "receipt_recovery_tick", recovery), patch.object(
+                jobs, "_optional_maintenance_slots", return_value=1):
+            cycle = {}
+            self.assertIsNone(jobs._execute_optional_maintenance(cleanup, _cycle=cycle))
+            self.assertEqual(cycle["state"], "RESOURCE_DEFERRED")
+            cleanup.assert_not_called()
+            self.assertEqual(jobs._execute_optional_maintenance(recovery), {"fixture": True})
+            recovery.assert_called_once_with()
+        self.assertEqual(jobs.direct_execution_observation()["outstanding_count"], 0)
+
+    def test_cleanup_wave_rechecks_fence_before_next_unit(self):
+        with patch.object(jobs, "_optional_maintenance_slots", return_value=2), patch.object(
+                jobs, "resource_status", return_value={}), patch.object(jobs, "_optional_work_slots", return_value=2):
+            admit = jobs._maintenance_wave_admission(deployment_sensitive=True)
+            self.assertTrue(admit())
+            self.change("pause")
+            self.assertFalse(admit())

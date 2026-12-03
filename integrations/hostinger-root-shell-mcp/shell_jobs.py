@@ -1303,6 +1303,17 @@ def _execute_optional_maintenance(callback, *args, _cycle=None, _shutdown=None, 
             return None
         if _cycle is not None:
             _cycle['state'] = 'COMPLETED'
+        # Cleanup starts new side effects; keep the admitted cycle visible
+        # until its actual worker thread returns, even if its awaiter cancels.
+        # Receipt recovery and local settlement deliberately remain available.
+        if callback in (remote_retention_tick, local_compaction_tick):
+            try:
+                with direct_execution_admission():
+                    return callback(*args, **kwargs)
+            except DeploymentAdmissionDeferred:
+                if _cycle is not None:
+                    _cycle["state"] = "RESOURCE_DEFERRED"
+                return None
         return callback(*args, **kwargs)
     finally:
         _optional_maintenance_lock.release()
@@ -2529,7 +2540,7 @@ def _receipt_recovery_slots(capacity):
     return _optional_work_slots(capacity, require_storage=True)
 
 
-def _maintenance_wave_admission(_stop_event=None):
+def _maintenance_wave_admission(_stop_event=None, *, deployment_sensitive=False):
     """One cycle-local budget for serial optional maintenance operations.
 
     Reuse live slots as the wave size; do not sample for each item in a wave.
@@ -2540,7 +2551,8 @@ def _maintenance_wave_admission(_stop_event=None):
 
     def admit():
         nonlocal remaining, deferred
-        if deferred or (_stop_event is not None and _stop_event.is_set()):
+        if (deferred or (_stop_event is not None and _stop_event.is_set())
+                or (deployment_sensitive and deployment_admission_block())):
             return False
         if not remaining:
             slots = _optional_maintenance_slots()
@@ -3067,7 +3079,7 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_
                 report = await asyncio.to_thread(_run_optional_maintenance, local_compaction_tick,
                                                  min_age_seconds, max_streams, True,
                                                  _discovery=compaction_cursor, _stop_event=stop_event,
-                                                 _admit=_maintenance_wave_admission(stop_event), _cycle=cycle,
+                                                 _admit=_maintenance_wave_admission(stop_event, deployment_sensitive=True), _cycle=cycle,
                                                      _shutdown=stop_event)
                 if report is not None and report.get("resource_deferred") is True:
                     cycle["state"] = "RESOURCE_DEFERRED"
@@ -3192,7 +3204,7 @@ async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams, 
         try:
             await asyncio.to_thread(_run_optional_maintenance, remote_retention_tick,
                                     min_age_seconds, max_streams,
-                                    _admit=_maintenance_wave_admission(stop_event),
+                                    _admit=_maintenance_wave_admission(stop_event, deployment_sensitive=True),
                                     _cycle=cycle, _observation=cycle, _shutdown=stop_event,
                                     _discovery=discovery, _stop_event=stop_event)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

@@ -1701,7 +1701,8 @@ async def _execute_dependency_observation_plan(plan, observe_dependencies):
         base = {"resource_group": group["resource_group"], "state": "UNAVAILABLE",
                 "tasks": {}, "dependency_absence_verified": False}
         try:
-            result = await observe_dependencies(group)
+            with jobs.direct_execution_admission():
+                result = await observe_dependencies(group)
             if (not isinstance(result, dict)
                     or result.get("resource_group") != group["resource_group"]
                     or result.get("contract") != "registry.docker-inventory.v1"
@@ -1886,7 +1887,8 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
         from remote_resources import dispatch_limit
         for target_id, scope_id in keys:
             try:
-                observation = await observe_remote(target_id, scope_id)
+                with jobs.direct_execution_admission():
+                    observation = await observe_remote(target_id, scope_id)
                 if not isinstance(observation, dict) or observation.get("state") not in ("OBSERVED", "UNAVAILABLE"):
                     raise ValueError("invalid_resource_observation")
                 if (observation.get("target_id", target_id) != target_id
