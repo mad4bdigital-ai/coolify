@@ -14,6 +14,8 @@ services:
       INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
       # Optional HTTPS MCP provider; credentials remain in a private file.
       COOLIFY_PROVIDER_MCP_URL: "${COOLIFY_PROVIDER_MCP_URL:-}"
+      # Optional existing Coolify team API token: runtime only, never a build arg.
+      COOLIFY_API_TOKEN: "${COOLIFY_API_TOKEN:-}"
       MIGRATION_CHUNK_WORKSPACE: "/run/mad4b/migration-chunks"
       SHELL_JOB_LOG_BYTES: "${SHELL_JOB_LOG_BYTES:-2097152}"
       SHELL_JOB_RESPONSE_BYTES: "${SHELL_JOB_RESPONSE_BYTES:-262144}"

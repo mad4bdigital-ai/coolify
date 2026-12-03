@@ -5,6 +5,31 @@ import coolify_provider as cp
 
 
 class CoolifyProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_runtime_credential(self):
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cp, "TOKEN_PATH", Path(tmp) / "token"), patch.dict(cp.os.environ, {"COOLIFY_PROVIDER_MCP_URL": "https://example.invalid/mcp", "COOLIFY_API_TOKEN": "fixture-runtime"}), patch.object(cp, "with_session", new=AsyncMock(return_value=[])):
+            self.assertEqual(cp.binding()[1], "fixture-runtime")
+            result = await cp.discover()
+            self.assertEqual(result["state"], "DISCOVERED")
+            self.assertEqual(result["authentication"]["credential_source"], "runtime_environment")
+            self.assertEqual(result["credential_binding"]["source"], "runtime_environment")
+            self.assertNotIn("fixture-runtime", str(result))
+
+    async def test_invalid_runtime_value_does_not_fall_back(self):
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cp, "TOKEN_PATH", Path(tmp) / "token"), patch.dict(cp.os.environ, {"COOLIFY_PROVIDER_MCP_URL": "https://example.invalid/mcp", "COOLIFY_API_TOKEN": "invalid token"}), patch.object(cp, "with_session", new=AsyncMock()) as session:
+            cp.TOKEN_PATH.write_text("fixture-file")
+            cp.TOKEN_PATH.chmod(0o600)
+            result = await cp.discover()
+            self.assertEqual(result["reason"], "invalid_provider_token")
+            self.assertFalse(result["configured"])
+            session.assert_not_awaited()
+            with patch.dict(cp.os.environ, {"COOLIFY_API_TOKEN": ""}):
+                self.assertEqual(cp.binding()[1], "fixture-file")
+                self.assertEqual(cp.credential_source(), "private_provider_file")
+
     async def test_unconfigured(self):
         with patch.object(cp, "binding", return_value=None):
             result = await cp.discover()

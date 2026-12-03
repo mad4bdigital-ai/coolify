@@ -326,3 +326,7 @@ before reaching this backend, missing context propagation and ring eviction
 limit coverage; missing events never establish non-execution. No new volume,
 worker or scheduler is introduced. Live gateway/container events still require
 independent observation and correlation.
+
+## Optional existing Coolify API token in runtime environment
+
+An operator may configure `COOLIFY_API_TOKEN` on the existing Registry application as a runtime-only secret, not a build-time variable. Use an existing authorized, team-scoped Coolify API token with read permission. `COOLIFY_PROVIDER_MCP_URL` remains required. No private provider volume is required with a non-empty environment value. The explicit runtime value wins; invalid values or provider denial do not fall back to another credential. If unset or empty, the previous private-file binding is retained. The broker reports source and local readiness, not token contents or verified authority. Environment secrets may be visible to privileged container/host inspection; the private-file option remains available. Never place the gateway sealing secret in this variable or print rendered Compose with actual credentials. Changing runtime environment requires application configuration activation. No token is issued or copied by this change.

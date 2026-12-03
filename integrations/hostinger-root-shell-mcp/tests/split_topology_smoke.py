@@ -10,15 +10,19 @@ env = {**os.environ, "SHELL_SSH_HOST": "192.0.2.1",
        "SHELL_OIDC_CLIENT_ID": "fixture-only", "SHELL_OIDC_CLIENT_SECRET": "fixture-only",
        "SHELL_PROXY_BASE_URL": "https://registry.example.invalid",
        "SHELL_TOKEN_SIGNING_SECRET": "fixture-only",
+       "COOLIFY_API_TOKEN": "",
        "REGISTRY_EXISTING_JOB_VOLUME": "fixture-job-volume",
        "REGISTRY_OAUTH_STATE_VOLUME": "fixture-auth-volume",
        "REGISTRY_PRIVATE_NETWORK": "fixture-private-network"}
 
 
-def render(path, project, *, provider=False):
+def render(path, project, *, provider=False, runtime_token=False):
     args = ["docker", "compose", "--project-name", project, "-f", str(ROOT / path)]
     settings = dict(env)
-    if provider:
+    if runtime_token:
+        settings.update(COOLIFY_PROVIDER_MCP_URL="https://coolify.example.invalid/mcp",
+                        COOLIFY_API_TOKEN="fixture-api-only")
+    elif provider:
         args += ["-f", str(ROOT / "compose.provider.yaml")]
         settings.update(COOLIFY_PROVIDER_MCP_URL="https://coolify.example.invalid/mcp",
                         COOLIFY_PROVIDER_SECRET_SOURCE="/fixture/provider")
@@ -71,6 +75,14 @@ def main():
         assert mount["source"] == "/fixture/provider" and mount["read_only"] is True
         assert mount["bind"]["create_host_path"] is False
         assert all("COOLIFY_PROVIDER_MCP_URL" not in v.get("environment", {})
+                   for name, v in configured["services"].items() if name != "shell-mcp")
+    for path in ("compose.yaml", "compose.backend.yaml"):
+        configured = render(path, "registry-runtime-token-fixture", runtime_token=True)
+        service = configured["services"]["shell-mcp"]
+        assert service["environment"]["COOLIFY_API_TOKEN"] == "fixture-api-only"
+        assert service["environment"]["COOLIFY_PROVIDER_MCP_URL"] == "https://coolify.example.invalid/mcp"
+        assert not any(v["target"] == "/run/secrets/coolify-provider" for v in service["volumes"])
+        assert all("COOLIFY_API_TOKEN" not in v.get("environment", {})
                    for name, v in configured["services"].items() if name != "shell-mcp")
     assert mcp["volumes"] == old["shell-mcp"]["volumes"]
     assert mcp["read_only"] is True and mcp["cap_drop"] == old["shell-mcp"]["cap_drop"]

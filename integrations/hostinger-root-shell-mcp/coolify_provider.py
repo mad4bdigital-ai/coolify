@@ -12,10 +12,15 @@ import re
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
-from credential_broker import CredentialError, read_private_token, observe_binding
+from credential_broker import CredentialError, read_private_token, read_environment_token, observe_binding
 
 TOKEN_PATH = Path("/run/secrets/coolify-provider/token")
+TOKEN_ENV = "COOLIFY_API_TOKEN"
 CANDIDATES = {"get_deployment": "uuid", "get_server": "uuid", "get_server_metrics": "server_uuid", "get_server_resources": "uuid"}
+
+
+def credential_source():
+    return "runtime_environment" if os.environ.get(TOKEN_ENV) else "private_provider_file"
 
 
 def binding():
@@ -27,7 +32,10 @@ def binding():
             or parts.query or parts.fragment or parts.path in ("", "/")):
         raise ValueError("invalid_provider_endpoint")
     try:
-        token = read_private_token(TOKEN_PATH)
+        # A configured runtime value is authoritative; do not try the file
+        # after an invalid token or an upstream authentication denial.
+        token = (read_environment_token(TOKEN_ENV) if credential_source() == "runtime_environment"
+                 else read_private_token(TOKEN_PATH))
     except CredentialError as exc:
         reasons = {"missing": "provider_token_missing",
                    "invalid_file": "provider_token_permissions_invalid",
@@ -64,7 +72,7 @@ async def discover_session(session):
 
 
 def credential_observation():
-    return observe_binding("coolify", binding)
+    return observe_binding("coolify", binding, source=credential_source())
 
 
 def configured():
@@ -263,7 +271,7 @@ def authentication_contract():
     return {"contract": "registry.coolify-authentication-boundary.v1",
             "ingress_authentication": "registry_oauth_gateway",
             "provider_authentication": "coolify_sanctum_team_token",
-            "credential_source": "private_provider_file",
+            "credential_source": credential_source(),
             "caller_identity_delegated": False,
             "token_exchange_supported": False,
             "signing_secret_reuse_supported": False,

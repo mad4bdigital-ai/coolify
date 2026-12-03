@@ -27,6 +27,10 @@ def read_private_token(path):
                 or info.st_mode & 0o077):
             raise CredentialError("invalid_file")
         raw = stream.read(4097)
+    return validate_token(raw)
+
+
+def validate_token(raw):
     if not 0 < len(raw) <= 4096:
         raise CredentialError("invalid_token")
     try:
@@ -38,13 +42,25 @@ def read_private_token(path):
     return token
 
 
-def observe_binding(provider, resolver):
+def read_environment_token(name):
+    """Read only the provider-declared runtime setting."""
+    value = os.environ.get(name)
+    if not value:
+        raise CredentialError("missing")
+    try:
+        raw = value.encode("ascii")
+    except UnicodeError:
+        raise CredentialError("invalid_token") from None
+    return validate_token(raw)
+
+
+def observe_binding(provider, resolver, *, source="private_provider_file"):
     """Local observation only. Never expose resolver output or exception text."""
     try:
         configured = bool(resolver())
     except (OSError, ValueError, TypeError):
         configured = False
     return {"provider": provider, "state": "BOUND" if configured else "UNAVAILABLE",
-            "source": "private_provider_file", "remote_authentication_verified": False,
+            "source": source, "remote_authentication_verified": False,
             "authorization_inferred": False, "automatic_fallback": False,
             "credential_issued": False, "credential_exposed": False}
