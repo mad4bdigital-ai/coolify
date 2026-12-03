@@ -3074,6 +3074,48 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn("private fixture content", json.dumps(report))
             self.assertEqual({str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
 
+    def test_historical_registered_catalog_context_distinguishes_identity_and_hint(self):
+        from native_operations import catalog
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            request = {"operation": "artifact_delivery", "target_id": "private-target",
+                       "scope_id": "private-scope", "artifact_sha256": "b"*64,
+                       "chunk_count": 1, "filename": "private.zip"}
+            shell_jobs._write(job / "input.json", {"native": request, "timeout": 60})
+            manifest = {"job_ids": [job.name], "request_contract": "registry.native-workflow-batch.v1",
+                        "request_sha256": shell_jobs._batch_request_digest(
+                            shell_jobs.batch_request_identity("native", [{**request, "timeout_seconds": 60}]))}
+            with patch("native_operations.execute", new=Mock()) as execute:
+                result = shell_jobs._historical_registered_operation(job.name, {"job_kind": "native"}, manifest)
+                execute.assert_not_called()
+            self.assertEqual(result["state"], "EXACT_REQUEST_MATCHED")
+            self.assertEqual(result["catalog_context"]["acceptance"], catalog()["artifact_delivery"]["acceptance"])
+            self.assertNotIn("private.zip", json.dumps(result))
+            self.assertNotIn("private-target", json.dumps(result))
+            self.assertFalse(result["original_acceptance_inferred"])
+            manifest["request_sha256"] = "f"*64
+            self.assertEqual(shell_jobs._historical_registered_operation(job.name, {"job_kind": "native"}, manifest)
+                             ["state"], "RETAINED_OPERATION_HINT")
+            request = {"operation": "query_inventory", "target_id": "private-target",
+                       "scope_id": "private-scope", "post_id": 0}
+            shell_jobs._write(job / "input.json", {"inventory": request, "timeout": 60})
+            manifest.update(request_contract="registry.scoped-readback-batch.v1",
+                            request_sha256=shell_jobs._batch_request_digest(
+                                shell_jobs.batch_request_identity("readback", [{k:v for k,v in request.items()
+                                                                                 if k != "post_id"}])))
+            result = shell_jobs._historical_registered_operation(job.name, {"job_kind": "inventory"}, manifest)
+            self.assertEqual(result["state"], "EXACT_REQUEST_MATCHED")
+            self.assertEqual(result["catalog_context"]["family"], "inventory")
+            self.assertFalse(result["effect_verified"])
+            shell_jobs._write(job / "input.json", {"argv": ["ssh", "fixture", "opaque"], "timeout": 60})
+            result = shell_jobs._historical_registered_operation(job.name, {"job_kind": "scoped_readback",
+                "readback_timing_context": {"operation": "core_version", "target_id": "private-target",
+                                            "scope_id": "private-scope"}}, manifest)
+            self.assertEqual(result["state"], "RETAINED_OPERATION_HINT")
+            self.assertEqual(result["catalog_context"]["family"], "wpcli")
+
     def test_historical_operation_semantics_require_exact_immutable_identity(self):
         import shlex
         from remote_resources import _CONTAINMENT_COMMAND

@@ -447,6 +447,11 @@ def cli_inventory_command():
         "coolify app list --format json | python3 -c " + shlex.quote(_CLI_PROJECTION))
 
 
+def historical_root_observation_catalog():
+    """Describe the existing fixed CLI observation, without accessing it."""
+    return {"coolify_application_inventory": cli_inventory_command()}
+
+
 def cli_inventory_projection(raw):
     rows = json.loads(raw)
     if not isinstance(rows, list):

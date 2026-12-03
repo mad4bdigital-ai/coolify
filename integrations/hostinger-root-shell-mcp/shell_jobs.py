@@ -4865,7 +4865,7 @@ def _historical_single_shell_observation(job_id, data, manifest):
             return {**base, "state": "INPUT_UNAVAILABLE"}
         payload = json.loads(path.read_text())
         argv = payload["argv"]
-        timeout = data["timeout_seconds"]
+        timeout = data.get("timeout_seconds", payload.get("timeout"))
         key = data["key_name"]
         if (not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh"
                 or not isinstance(argv[-1], str) or not isinstance(key, str)
@@ -4909,10 +4909,12 @@ def _historical_single_shell_observation(job_id, data, manifest):
         # Exact equality to an existing adapter's current command template
         # permits a narrowly scoped semantic hint. No arbitrary shell parsing
         # can establish a safe operation or an original acceptance predicate.
-        from remote_resources import _CONTAINMENT_COMMAND, _DOCKER_INVENTORY_COMMAND
-        recognized = {_CONTAINMENT_COMMAND: "root_containment_observation",
-                      _DOCKER_INVENTORY_COMMAND: "root_docker_inventory"}
-        operation = recognized.get(command)
+        import remote_resources
+        import coolify_provider
+        operations = {name for provider in (remote_resources, coolify_provider)
+                      for name, template in provider.historical_root_observation_catalog().items()
+                      if template == command}
+        operation = next(iter(operations)) if len(operations) == 1 else None
         return {**base, "state": "EXACT_REQUEST_MATCHED",
                 "request_contract": expected_contract,
                 "operation_family": "REGISTERED_ROOT_OBSERVATION" if operation else "OPAQUE_SHELL",
@@ -4928,6 +4930,81 @@ def _historical_direct_request_state(job_id, data, manifest):
     if data.get("job_kind") != "direct_shell":
         return "NOT_APPLICABLE"
     return _historical_single_shell_observation(job_id, data, manifest)["state"]
+
+
+def _historical_registered_operation(job_id, data, manifest):
+    """Project registered adapter context from retained structured intent.
+
+    Current catalog descriptions are advisory; they are not retroactive
+    acceptance contracts. No readiness checks, SSH, or provider invocation.
+    """
+    base = {"state": "NOT_APPLICABLE", "operation_family": "UNOBSERVED",
+            "original_acceptance_inferred": False, "effect_verified": False,
+            "execution_authorized": False, "automatic_retry": False}
+    kind = data.get("job_kind")
+    if kind not in ("native", "inventory", "scoped_readback"):
+        return base
+    try:
+        path = _path(job_id) / "input.json"
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+            return {**base, "state": "INPUT_UNAVAILABLE"}
+        payload = json.loads(path.read_text())
+        if kind == "native":
+            from native_operations import catalog
+            request = payload["native"]
+            operation = request["operation"]
+            spec = catalog().get(operation)
+            contract = "registry.native-workflow-batch.v1"
+            identity_kind = "native"
+        else:
+            from readback_operations import acceptance_contract_context
+            request = payload["inventory"] if kind == "inventory" else data["readback_timing_context"]
+            operation = request["operation"]
+            try:
+                spec = acceptance_contract_context(operation)
+            except ValueError:
+                spec = None
+            contract = "registry.scoped-readback-batch.v1"
+            identity_kind = "readback"
+        if not isinstance(request, dict) or any(not isinstance(request.get(k), str)
+                or not request[k] for k in ("operation", "target_id", "scope_id")):
+            return {**base, "state": "INPUT_UNAVAILABLE"}
+        if manifest.get("request_contract") not in (None, contract):
+            return {**base, "state": "REQUEST_CONTRACT_UNSUPPORTED"}
+        if spec is None:
+            return {**base, "state": "CATALOG_OPERATION_UNAVAILABLE"}
+        if kind == "native" and set(request) != {"operation", *spec["parameters"]}:
+            return {**base, "state": "CATALOG_SHAPE_CHANGED"}
+        # Single-member manifests can sometimes reconstruct the exact original
+        # item. Missing original options or a multi-member digest remain
+        # explicitly unconfirmed; never treat prepared arguments as original.
+        exact = False
+        if len(manifest["job_ids"]) == 1 and kind != "scoped_readback":
+            variants = [request]
+            timeout = payload.get("timeout")
+            if type(timeout) is int and 1 <= timeout <= 86400:
+                variants.append({**request, "timeout_seconds": timeout})
+            if kind == "inventory" and request.get("post_id") == 0:
+                variants += [{k: v for k, v in item.items() if k != "post_id"} for item in variants]
+            for item in variants:
+                defaults = (None, timeout) if identity_kind == "readback" and type(timeout) is int else (None,)
+                for default in defaults:
+                    identity = batch_request_identity(identity_kind, [item], default_timeout_seconds=default)
+                    if _batch_request_digest(identity) == manifest["request_sha256"]:
+                        exact = True
+        return {**base, "state": "EXACT_REQUEST_MATCHED" if exact else "RETAINED_OPERATION_HINT",
+                "operation_family": "REGISTERED_NATIVE" if kind == "native" else "REGISTERED_READBACK",
+                "operation_hint": operation,
+                "hint_source": "current_adapter_catalog",
+                "scope_identity_sha256": _batch_request_digest(
+                    {"target_id": request["target_id"], "scope_id": request["scope_id"]}),
+                "catalog_context": ({"provider": spec["provider"], "acceptance": spec["acceptance"],
+                    "acceptance_intent_model": spec["acceptance_intent_model"]}
+                    if kind == "native" else {"family": spec["family"],
+                    "acceptance_contract_version": spec["acceptance_contract_version"]})}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        return {**base, "state": "INPUT_UNAVAILABLE"}
 
 
 def _historical_batch_binding(job_id, data):
@@ -4951,7 +5028,9 @@ def _historical_batch_binding(job_id, data):
                     batch_request_identity("readback", [predicate["args"]])),
                 "expected_stdout_sha256": predicate["expected_stdout_sha256"],
                 "effect_verified": False, "execution_authorized": False, "automatic_retry": False}
-        semantic = _historical_single_shell_observation(job_id, data, manifest)
+        semantic = _historical_registered_operation(job_id, data, manifest)
+        if semantic["state"] == "NOT_APPLICABLE":
+            semantic = _historical_single_shell_observation(job_id, data, manifest)
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
                 **expectation,
                 "request_sha256": manifest["request_sha256"],

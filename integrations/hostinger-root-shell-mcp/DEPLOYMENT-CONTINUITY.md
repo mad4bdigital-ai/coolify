@@ -498,3 +498,17 @@ to the existing root containment and Docker observation templates expose only
 a semantic hint; other shell commands remain opaque. Bounded parsing does not
 execute commands or expose their text. No new historic acceptance predicate,
 remote effect, authorization, or release decision is inferred.
+
+
+### Dynamic historical operation catalog context
+
+Structured native and inventory requests reuse the registered adapter catalog;
+scoped readbacks use retained timing identity hints. Single-member manifest
+identity is reconstructed only when the exact digest matches a bounded set of
+retained argument/default variants. All other structured context is explicitly
+`RETAINED_OPERATION_HINT`, not immutable request proof. Root observation
+providers describe their own exact command templates, including the existing
+Coolify CLI application inventory. Arbitrary root shell stays opaque. No
+provider readiness, network I/O, command execution, original acceptance
+inference or release is performed. Current acceptance descriptions are not
+retroactive predicates; target and scope are projected as a digest only.

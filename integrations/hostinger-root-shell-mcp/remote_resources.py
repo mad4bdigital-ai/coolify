@@ -160,6 +160,12 @@ def parse_containment_observation(raw):
     return dict(zip(_CONTAINMENT_FIELDS, (v == "1" for v in fields[1:])))
 
 
+def historical_root_observation_catalog():
+    """Exact templates owned by this adapter; no command execution."""
+    return {"root_containment_observation": _CONTAINMENT_COMMAND,
+            "root_docker_inventory": _DOCKER_INVENTORY_COMMAND}
+
+
 async def observe_root_containment(execute, key_name="", request_id=""):
     """Use the existing root-shell authority and durable request lifecycle."""
     result = await execute(_CONTAINMENT_COMMAND, key_name, 20, request_id)
