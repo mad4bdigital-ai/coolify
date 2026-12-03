@@ -40,6 +40,13 @@ class TestOAuthClientRegistrationConfig(unittest.TestCase):
         self.assertIn("oauth-redis:\n        condition: service_healthy", self.service)
         self.assertIn("http://127.0.0.1:8000/healthz", self.other_services)
 
+    def test_external_oauth_volume_is_coolify_compatible_and_not_created(self):
+        match = re.search(r"(?m)^  oauth-state:\n    external: true\n(?:    #[^\n]*\n)*    name: \"([^\"]+)\"$", self.compose)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1),
+                         "${REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}")
+        self.assertIn("      - oauth-state:/data", self.compose)
+
     def test_oauth_protection_unchanged(self):
         self.assertIn('PROD_MODE: "true"', self.service)
         for required in (

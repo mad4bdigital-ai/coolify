@@ -134,7 +134,10 @@ volumes:
   # with a freshly generated project-prefixed volume.
   oauth-state:
     external: true
-    name: "${REGISTRY_OAUTH_STATE_VOLUME:?Protected OAuth state volume required}"
+    # Coolify validates external names before Compose interpolation and only
+    # accepts ${VAR} and ${VAR:-default}. The reserved fallback must never
+    # be provisioned; external:true makes missing configuration fail closed.
+    name: "${REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}"
 
 networks:
   shell-private:
