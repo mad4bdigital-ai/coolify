@@ -1,0 +1,60 @@
+name: MCP OAuth registration lifecycle
+on:
+  pull_request:
+    branches:
+      - feat/hostinger-root-shell-mcp
+      - feat/chatgpt-mcp-oauth
+    paths:
+      - 'integrations/hostinger-root-shell-mcp/**'
+      - 'integrations/coolify-mcp-oauth/**'
+      - '.github/workflows/mcp-oauth-registration-lifecycle.yml'
+  push:
+    branches:
+      - feat/hostinger-root-shell-mcp
+      - feat/chatgpt-mcp-oauth
+    paths:
+      - 'integrations/hostinger-root-shell-mcp/**'
+      - 'integrations/coolify-mcp-oauth/**'
+      - '.github/workflows/mcp-oauth-registration-lifecycle.yml'
+permissions:
+  contents: read
+jobs:
+  oauth-registration-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check selected integrations' OAuth configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          tested=0
+          for dir in integrations/hostinger-root-shell-mcp integrations/coolify-mcp-oauth; do
+            if [[ -f "$dir/tests/test_oauth_registration_config.py" ]]; then
+              python -m unittest discover -s "$dir/tests" -p 'test_oauth_registration_config.py' -v
+              tested=$((tested + 1))
+            fi
+          done
+          test "$tested" -ge 1
+
+      - name: Verify full provider registry and independent grants
+        if: ${{ hashFiles('integrations/coolify-mcp-oauth/registry/test_independent_providers.py') != '' }}
+        working-directory: integrations/coolify-mcp-oauth/registry
+        run: python -m unittest discover -p 'test_*.py' -v
+
+      - name: Qualify normalized Compose identity topology
+        if: ${{ hashFiles('integrations/coolify-mcp-oauth/tests/validate_identity_topology.py') != '' }}
+        working-directory: integrations/coolify-mcp-oauth
+        env:
+          OIDC_CLIENT_ID: fixture-client
+          OIDC_CLIENT_SECRET: fixture-secret-not-live
+          PROXY_BASE_URL: https://fixture.example.invalid
+          UPSTREAM_AUTHORIZATION_HEADER: Bearer fixture-not-live
+          TOKEN_SIGNING_SECRET: fixture-only-not-live-signing-secret
+          UPLOAD_SIGNING_SECRET: fixture-only-not-live-upload-secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose --file compose.yaml config --format json | python tests/validate_identity_topology.py
