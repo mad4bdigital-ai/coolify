@@ -1,0 +1,107 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client_tools"))
+from source_reconciliation import observe, classify, line_evidence
+from checkpoint_writer import publish
+
+
+class SourceReconciliation(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "fixture")
+        for path, text in {"old.txt": "move", "edited.txt": "old", "same.txt": "same"}.items():
+            (self.repo / path).write_text(text)
+        self.git("add", ".")
+        self.git("commit", "-qm", "historical")
+        self.old = self.git("rev-parse", "HEAD").strip()
+        self.git("branch", "historical")
+        self.git("mv", "old.txt", "new.txt")
+        (self.repo / "edited.txt").write_text("new")
+        self.git("add", ".")
+        self.git("commit", "-qm", "current")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
+
+    def test_commit_classification(self):
+        report = observe(self.repo, "HEAD", ["historical", self.old])
+        self.assertEqual(report["counts"], {"DIVERGED_REVIEW": 1, "RELOCATED_EXACT_CANDIDATE": 1})
+        self.assertEqual(len(report["candidate_commits"]), 1)
+        self.assertFalse(report["cleanup_authorized"])
+        self.assertFalse(report["required_checks_skipped"])
+
+    def test_snapshot_manifest_and_missing_evidence(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        (snapshots / "arbitrary-name").write_bytes(b"same")
+        (snapshots / "another-name").write_bytes(b"move")
+        rows = [{"candidate": n, "path": p, "historical_sha256": hashlib.sha256(s).hexdigest()}
+                for n, p, s in [(1, "same.txt", b"same"), (2, "old.txt", b"move"), (3, "absent", b"lost")]]
+        report = observe(self.repo, "HEAD", records=rows, snapshot_dir=snapshots)
+        self.assertEqual(report["counts"], {"EXACT_CONTENT_MODE_UNOBSERVED": 1,
+                         "RELOCATED_EXACT_CANDIDATE": 1, "INSUFFICIENT_EVIDENCE": 1})
+
+    def test_ambiguous_relocation_and_mode(self):
+        current = {"a": ("100644", "blob", "id"), "b": ("100644", "blob", "id")}
+        index = {("blob", "id"): ["a", "b"]}
+        self.assertEqual(classify("old", ("100644", "blob", "id"), current, index)["state"],
+                         "AMBIGUOUS_RELOCATION")
+        self.assertEqual(classify("a", ("100755", "blob", "id"), current, index)["state"], "MODE_DRIFT")
+
+    def test_detached_dirty_worktree_is_not_certified(self):
+        detached = self.root / "detached"
+        self.git("worktree", "add", "--detach", str(detached), self.old)
+        (detached / "untracked.txt").write_text("not captured")
+        report = observe(self.repo, "HEAD", discover=True)
+        row = next(r for r in report["worktrees"] if r["path"] == str(detached))
+        self.assertEqual(row["head"], self.old)
+        self.assertEqual(row["working_state"], "DIRTY_REVIEW")
+        self.assertFalse(report["dirty_content_captured"])
+        self.assertTrue((detached / "untracked.txt").exists())
+
+    def test_ordered_lines_are_only_review_candidates(self):
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        (snapshots / "history").write_bytes(b"same")
+        (self.repo / "same.txt").write_text("new\nsame")
+        self.git("add", ".")
+        self.git("commit", "-qm", "add line")
+        rows = [{"candidate": "history", "path": "same.txt",
+                 "historical_sha256": hashlib.sha256(b"same").hexdigest()}]
+        row = observe(self.repo, "HEAD", records=rows, snapshot_dir=snapshots)["records"][0]
+        self.assertEqual(row["state"], "ADDITIVE_LINES_CANDIDATE")
+        self.assertFalse(row["behavior_verified"])
+        self.assertFalse(row["cleanup_authorized"])
+        self.assertFalse(line_evidence(b"a\nb\n", b"b\na\n")["ordered_historical_lines_present"])
+        self.assertFalse(line_evidence(b"a\na\n", b"a\n")["ordered_historical_lines_present"])
+        self.assertIsNone(line_evidence(b"a\0", b"a\0"))
+
+    def test_immutable_checkpoint(self):
+        raw = json.dumps(observe(self.repo, "HEAD", ["historical"]), sort_keys=True).encode()
+        path = self.root / "checkpoint.json"
+        self.assertEqual(publish(path, raw)["state"], "SAVED")
+        self.assertEqual(publish(path, raw)["state"], "ALREADY_SAVED")
+        self.assertEqual(publish(path, b'{}')["state"], "CONTENT_CONFLICT")
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_no_source_mutation(self):
+        before = self.git("status", "--porcelain")
+        self.assertEqual(before, "")
+        observe(self.repo, "HEAD", discover=True)
+        self.assertEqual(self.git("status", "--porcelain"), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
