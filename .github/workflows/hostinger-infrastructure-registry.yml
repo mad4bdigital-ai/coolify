@@ -10,10 +10,26 @@ on:
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
+      - 'tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php'
+      - 'bootstrap/helpers/**'
+      - 'app/Models/**'
+      - 'database/**'
+      - 'config/database.php'
+      - 'composer.lock'
+      - 'composer.json'
+      - 'phpunit.xml'
   pull_request:
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
+      - 'tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php'
+      - 'bootstrap/helpers/**'
+      - 'app/Models/**'
+      - 'database/**'
+      - 'config/database.php'
+      - 'composer.lock'
+      - 'composer.json'
+      - 'phpunit.xml'
 permissions:
   contents: read
 jobs:
@@ -102,3 +118,31 @@ jobs:
         run: bash tests/redis_replacement_smoke.sh redis:7-alpine
       - name: Validate opt-in split Registry topology
         run: python tests/split_topology_smoke.py
+
+  registry-parser-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: testing
+      CACHE_STORE: array
+      CACHE_DRIVER: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, pdo_pgsql, mbstring, intl, bcmath, pcntl, redis, zip
+          tools: composer:v2
+          coverage: none
+      - name: Generate isolated test application key
+        run: php -r 'echo "APP_KEY=base64:".base64_encode(random_bytes(32)).PHP_EOL;' >> "$GITHUB_ENV"
+      - name: Install locked Coolify test dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Run native Parser integration on disposable SQLite
+        run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
