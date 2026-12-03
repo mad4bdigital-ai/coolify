@@ -11,6 +11,30 @@ import shell_jobs
 
 
 class DurableJobTests(unittest.TestCase):
+    def test_small_flat_json_encoder_preserves_default_bytes_and_fsync(self):
+        data = {"job_id": "a" * 32, "state": "queued", "key_name": "fixture",
+                "storage_reservation_bytes": 8388608, "nullable": None,
+                "flag": False, "unicode": "\u00e9\U0001f642"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(shell_jobs.os, "fsync", wraps=os.fsync) as sync:
+            self.assertTrue(shell_jobs._small_flat_json_record(data))
+            path = shell_jobs._prepare_json_record(Path(tmp), data)
+            self.assertEqual(path.read_bytes(), json.dumps(data).encode("utf-8"))
+            sync.assert_called_once()
+
+    def test_large_and_nested_records_keep_streaming_path_and_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for data in ({"value": "x" * 8193}, {"nested": {"value": 1}},
+                         {"number": 2 ** 65}):
+                self.assertFalse(shell_jobs._small_flat_json_record(data))
+                with patch.object(shell_jobs.json, "dump", wraps=json.dump) as stream:
+                    path = shell_jobs._prepare_json_record(root, data)
+                    stream.assert_called_once()
+                self.assertEqual(json.loads(path.read_text()), data)
+            with self.assertRaisesRegex(OSError, "insufficient_inventory_result_storage"):
+                shell_jobs._prepare_json_record(root, {"value": "fixture"}, max_bytes=2)
+
     def test_service_store_owner_excludes_process_and_preserves_lock_inode(self):
         import subprocess
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
