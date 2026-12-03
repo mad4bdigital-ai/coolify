@@ -2057,21 +2057,60 @@ def local_compaction_tick(min_age_seconds, max_streams, apply=False):
             "receipt_removal_performed": False, "automatic_command_retry": False}
 
 
+def settlement_schedule(base, previous, report, compute):
+    """Adaptive local maintenance only; never change evidence rules."""
+    floor = min(base, 30)
+    ceiling = max(base, min(86400, base * 4))
+    eligible, persisted, invalid = (report.get(k) for k in ("eligible", "persisted", "invalid"))
+    if not all(type(n) is int and n >= 0 for n in (eligible, persisted, invalid)) or persisted > eligible:
+        return base, "OBSERVATION_INCOMPLETE"
+    cpu, load, memory = (compute.get(k) for k in
+                         ("effective_cpu_count", "host_load_1m", "available_memory_bytes"))
+    known = all(type(n) in (int, float) and math.isfinite(n) and n >= 0
+                for n in (cpu, load, memory)) and cpu > 0
+    if invalid:
+        return base, "EVIDENCE_REVIEW_REQUIRED"
+    if eligible > persisted:
+        if not known or load >= cpu or memory < 256 * 1024 * 1024:
+            return base, "BACKLOG_PRESSURE_OR_UNKNOWN"
+        return max(floor, min(base, previous // 2)), "ELIGIBLE_BACKLOG"
+    if persisted:
+        return base, "SETTLEMENT_PROGRESS"
+    if known:
+        return min(ceiling, max(base, previous * 2)), "IDLE_BACKOFF"
+    return base, "RESOURCE_OBSERVATION_UNAVAILABLE"
+
+
 async def local_compaction_loop(interval, min_age_seconds, max_streams):
-    """Service-owned maintenance; no extra process or remote connection."""
+    """Reuse one service-owned loop; keep compaction on its original cadence."""
+    settlement_interval = interval
+    next_settlement = time.monotonic() + interval
+    next_compaction = next_settlement
     while True:
-        await asyncio.sleep(interval)
-        try:
-            settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True, trigger="periodic")
-            if settlement["persisted"]:
-                logging.getLogger(__name__).info("local settlement records=%s", settlement["persisted"])
-            report = await asyncio.to_thread(local_compaction_tick, min_age_seconds, max_streams, True)
-            if report["attempted_streams"]:
-                logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
-                                                report["compacted_streams"],
-                                                report["logical_duplicate_bytes_reclaimed"])
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-            logging.getLogger(__name__).warning("local compaction deferred exception_type=%s", type(exc).__name__)
+        await asyncio.sleep(max(0, min(next_settlement, next_compaction) - time.monotonic()))
+        if time.monotonic() >= next_settlement:
+            try:
+                settlement = await asyncio.to_thread(local_settlement_tick, max_streams, True, trigger="periodic")
+                compute = await asyncio.to_thread(local_compute_capacity)
+                settlement_interval, reason = settlement_schedule(interval, settlement_interval, settlement, compute)
+                logging.getLogger(__name__).info(
+                    "local settlement records=%s next_seconds=%s reason=%s",
+                    settlement["persisted"], settlement_interval, reason)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                settlement_interval = interval
+                logging.getLogger(__name__).warning(
+                    "local settlement deferred exception_type=%s", type(exc).__name__)
+            next_settlement = time.monotonic() + settlement_interval
+        if time.monotonic() >= next_compaction:
+            try:
+                report = await asyncio.to_thread(local_compaction_tick, min_age_seconds, max_streams, True)
+                if report["attempted_streams"]:
+                    logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
+                                                    report["attempted_streams"],
+                                                    report["logical_duplicate_bytes_reclaimed"])
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                logging.getLogger(__name__).warning("local compaction deferred exception_type=%s", type(exc).__name__)
+            next_compaction = time.monotonic() + interval
 
 
 def remote_retention_candidates(min_age_seconds):
