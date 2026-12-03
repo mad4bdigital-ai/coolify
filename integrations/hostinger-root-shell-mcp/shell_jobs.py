@@ -4845,22 +4845,24 @@ def local_health_summary():
     return report
 
 
-def _historical_direct_request_state(job_id, data, manifest):
-    """Match historical direct request identity without interpreting or exposing effects.
-
-    Older wrappers nested the submitted command inside more than one bash
-    invocation. Parse shell quoting as data only, never execute it. Only
-    an exact immutable manifest digest is accepted as a reconstructed identity.
-    """
-    if data.get("job_kind") != "direct_shell":
-        return "NOT_APPLICABLE"
-    if (len(manifest["job_ids"]) != 1 or
-            manifest.get("request_contract") not in (None, "registry.direct-root-shell.v1")):
-        return "REQUEST_CONTRACT_UNSUPPORTED"
+def _historical_single_shell_observation(job_id, data, manifest):
+    """Recover exact single-shell identity; never execute or expose input."""
+    contract = manifest.get("request_contract")
+    direct = data.get("job_kind") == "direct_shell"
+    mode = "direct" if direct else "async"
+    base = {"state": "NOT_APPLICABLE", "operation_family": "UNOBSERVED",
+            "original_acceptance_inferred": False, "effect_verified": False,
+            "execution_authorized": False, "automatic_retry": False}
+    if not direct and contract != "registry.async-root-shell.v1":
+        return base
+    expected_contract = "registry.direct-root-shell.v1" if direct else "registry.async-root-shell.v1"
+    if len(manifest["job_ids"]) != 1 or contract not in (None, expected_contract):
+        return {**base, "state": "REQUEST_CONTRACT_UNSUPPORTED"}
     try:
         path = _path(job_id) / "input.json"
-        if path.is_symlink():
-            return "INPUT_UNAVAILABLE"
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+            return {**base, "state": "INPUT_UNAVAILABLE"}
         payload = json.loads(path.read_text())
         argv = payload["argv"]
         timeout = data["timeout_seconds"]
@@ -4868,20 +4870,22 @@ def _historical_direct_request_state(job_id, data, manifest):
         if (not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh"
                 or not isinstance(argv[-1], str) or not isinstance(key, str)
                 or type(timeout) is not int or payload.get("timeout") != timeout):
-            return "INPUT_UNAVAILABLE"
+            return {**base, "state": "INPUT_UNAVAILABLE"}
         candidates = {argv[-1]}
         frontier = list(candidates)
         matches = set()
-        # Bound parsing of the historical transport wrapper. The manifest
-        # digest, not the presence of bash syntax, proves exact identity.
         for _ in range(5):
             following = []
             for value in frontier:
                 if value.strip() and "\x00" not in value:
                     for key_name in (key, ""):
+                        # The retained manifest validates the predicate's
+                        # original shape. Do not require today's adapter to
+                        # still exist in order to recover historical identity.
+                        identity = shell_request_identity(value, key_name, timeout, mode)
                         predicates = manifest.get("effect_expectations", {}).get("predicates")
-                        verification = predicates[0] if predicates else None
-                        identity = shell_request_identity(value, key_name, timeout, "direct", verification)
+                        if predicates and predicates[0] is not None:
+                            identity["effect_expectations"] = [predicates[0]]
                         if _batch_request_digest(identity) == manifest["request_sha256"]:
                             matches.add(value)
                 try:
@@ -4892,14 +4896,38 @@ def _historical_direct_request_state(job_id, data, manifest):
                     nested = tokens[index + 2]
                     if (tokens[index] == "bash" and tokens[index + 1] in ("-lc", "-c")
                             and nested not in candidates):
+                        if len(candidates) >= 64:
+                            return {**base, "state": "REQUEST_DISCOVERY_LIMIT"}
                         candidates.add(nested)
                         following.append(nested)
             if not following:
                 break
             frontier = following
-        return "EXACT_REQUEST_MATCHED" if len(matches) == 1 else "REQUEST_NOT_RECONSTRUCTED"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return "INPUT_UNAVAILABLE"
+        if len(matches) != 1:
+            return {**base, "state": "REQUEST_NOT_RECONSTRUCTED"}
+        command = next(iter(matches))
+        # Exact equality to an existing adapter's current command template
+        # permits a narrowly scoped semantic hint. No arbitrary shell parsing
+        # can establish a safe operation or an original acceptance predicate.
+        from remote_resources import _CONTAINMENT_COMMAND, _DOCKER_INVENTORY_COMMAND
+        recognized = {_CONTAINMENT_COMMAND: "root_containment_observation",
+                      _DOCKER_INVENTORY_COMMAND: "root_docker_inventory"}
+        operation = recognized.get(command)
+        return {**base, "state": "EXACT_REQUEST_MATCHED",
+                "request_contract": expected_contract,
+                "operation_family": "REGISTERED_ROOT_OBSERVATION" if operation else "OPAQUE_SHELL",
+                **({"operation_hint": operation, "hint_source": "exact_current_adapter_template"}
+                   if operation else {}),
+                "command_sha256": hashlib.sha256(command.encode("utf-8")).hexdigest()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        return {**base, "state": "INPUT_UNAVAILABLE"}
+
+
+def _historical_direct_request_state(job_id, data, manifest):
+    """Compatibility projection for the historical direct identity field."""
+    if data.get("job_kind") != "direct_shell":
+        return "NOT_APPLICABLE"
+    return _historical_single_shell_observation(job_id, data, manifest)["state"]
 
 
 def _historical_batch_binding(job_id, data):
@@ -4923,11 +4951,14 @@ def _historical_batch_binding(job_id, data):
                     batch_request_identity("readback", [predicate["args"]])),
                 "expected_stdout_sha256": predicate["expected_stdout_sha256"],
                 "effect_verified": False, "execution_authorized": False, "automatic_retry": False}
+        semantic = _historical_single_shell_observation(job_id, data, manifest)
         return {"state": "BATCH_MEMBER_MATCHED", "batch_id": batch_id,
                 **expectation,
                 "request_sha256": manifest["request_sha256"],
                 "member_count": len(manifest["job_ids"]),
-                "direct_request_identity_state": _historical_direct_request_state(job_id, data, manifest)}
+                "historical_operation_context": semantic,
+                "direct_request_identity_state": semantic["state"]
+                    if data.get("job_kind") == "direct_shell" else "NOT_APPLICABLE"}
     except BatchError as exc:
         return {"state": "BATCH_UNAVAILABLE", "reason": str(exc)}
     except (OSError, ValueError, TypeError, KeyError):
@@ -5141,7 +5172,8 @@ def _historical_evidence_rows():
                           or binding["state"] == "BATCH_UNAVAILABLE"
                           or candidate.get("state") == "INDEX_INCOMPLETE")
                       else "EXACT_REQUEST_WITHOUT_PREDICATE" if (
-                          binding.get("direct_request_identity_state") == "EXACT_REQUEST_MATCHED")
+                          binding.get("direct_request_identity_state") == "EXACT_REQUEST_MATCHED"
+                          or binding.get("historical_operation_context", {}).get("state") == "EXACT_REQUEST_MATCHED")
                       else "BATCH_MEMBERSHIP_WITHOUT_PREDICATE" if binding["state"] == "BATCH_MEMBER_MATCHED"
                       else "MEMBERSHIP_CANDIDATE_WITHOUT_BOUND_PREDICATE" if (
                           candidate.get("state") == "UNIQUE_MEMBERSHIP_CANDIDATE")

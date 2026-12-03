@@ -3074,6 +3074,34 @@ class DurableJobTests(unittest.TestCase):
             self.assertNotIn("private fixture content", json.dumps(report))
             self.assertEqual({str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
 
+    def test_historical_operation_semantics_require_exact_immutable_identity(self):
+        import shlex
+        from remote_resources import _CONTAINMENT_COMMAND
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            for mode in ("direct", "async"):
+                for command in (_CONTAINMENT_COMMAND, "private opaque command"):
+                    data = {"timeout_seconds": 20, "key_name": "fixture"}
+                    if mode == "direct":
+                        data["job_kind"] = "direct_shell"
+                    payload = {"timeout": 20, "argv": ["ssh", "root@example.invalid",
+                                                        "bash -lc " + shlex.quote(command)]}
+                    shell_jobs._write(job / "input.json", payload)
+                    identity = shell_jobs.shell_request_identity(command, "", 20, mode)
+                    manifest = {"job_ids": [job.name], "request_contract": identity["contract"],
+                                "request_sha256": shell_jobs._batch_request_digest(identity)}
+                    observed = shell_jobs._historical_single_shell_observation(job.name, data, manifest)
+                    self.assertEqual(observed["state"], "EXACT_REQUEST_MATCHED")
+                    self.assertEqual(observed["operation_family"],
+                        "REGISTERED_ROOT_OBSERVATION" if command == _CONTAINMENT_COMMAND else "OPAQUE_SHELL")
+                    self.assertFalse(observed["original_acceptance_inferred"])
+                    self.assertFalse(observed["effect_verified"])
+                    self.assertNotIn(command, json.dumps(observed))
+                    manifest["request_sha256"] = "f"*64
+                    self.assertEqual(shell_jobs._historical_single_shell_observation(job.name, data, manifest)
+                                     ["state"], "REQUEST_NOT_RECONSTRUCTED")
+
     def test_historical_acceptance_sources_reconcile_without_effect_inference(self):
         batch = {"state": "BOUND_READBACK_EXPECTATION",
                  "expectation_source": "immutable_batch_intent",
