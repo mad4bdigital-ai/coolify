@@ -130,9 +130,17 @@ def build_observation(before, after, observations, tests_run, successful):
         summary["passed"] += int(record["state"] == "PASS")
         summary["elapsed_ns"] += record["elapsed_ns"] or 0
     all_pass = complete and successful and all(s["tests"] == s["passed"] for s in suites.values())
+    # Bounded per-test observations expose the expensive fixtures without
+    # a second test run or extra dependencies. No output or fixture data.
+    slowest = sorted(
+        ({"test": key, "elapsed_ns": row["elapsed_ns"], "state": row["state"]}
+         for key, row in observations.items()
+         if type(row.get("elapsed_ns")) is int and row["elapsed_ns"] >= 0),
+        key=lambda row: (-row["elapsed_ns"], row["test"]))[:20]
     body = {"contract": CONTRACT, "context": before, "context_sha256": digest(before),
             "source_context_stable": stable, "tests_run": tests_run, "all_tests_passed": all_pass,
-            "suite_summaries": suites, "state": "OBSERVED_PASS" if stable and all_pass else "REVIEW_REQUIRED",
+            "suite_summaries": suites, "slowest_tests": slowest,
+            "state": "OBSERVED_PASS" if stable and all_pass else "REVIEW_REQUIRED",
             "required_checks_skipped": False, "reuse_authorized": False}
     return {**body, "observation_sha256": digest(body)}
 
