@@ -612,3 +612,14 @@ requires the same association and preserves the first snapshot. Recovery by
 batch ID reads retained receipts without reconstructing the original group or
 requiring that the source jobs remain unresolved. No causal proof, original
 claim release, retry or historical effect settlement is inferred.
+
+
+### Historical verification evidence reconciliation
+
+The historical evidence projection discovers durable verifier bindings and
+reconciles their retained observations against the currently bound predicate.
+An incomplete index, identity conflict, divergent observations, unconfirmed
+receipt, match, and mismatch remain distinct. A match is a review candidate,
+not current effect proof or original execution proof. No history is erased,
+no result is replayed, and no claim is released. The projection reuses durable
+batch manifests and receipt readers rather than introducing a separate store.

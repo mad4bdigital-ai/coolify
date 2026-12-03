@@ -11,10 +11,17 @@ import shell_jobs
 def handler(name):
     source = Path(__file__).resolve().parents[1] / "server.py"
     tree = ast.parse(source.read_text(), filename=str(source))
-    node = next(n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name)
-    node.decorator_list = []
+    functions = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    node = functions[name]
+    # Include the real private readback implementation after extracting the
+    # public handler. Keep the same mocked admission and preflight assertions.
+    nodes = [node]
+    if name in ("start_readback_batch", "submit_historical_verification_batch"):
+        nodes.insert(0, functions["_start_readback_batch"])
+    for item in nodes:
+        item.decorator_list = []
     namespace = {"asyncio": asyncio}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     return namespace[name]
 
 

@@ -5431,6 +5431,96 @@ def _historical_verification_plan(row):
     return {**base, "state": "INDEPENDENT_ROUTE_UNREGISTERED"}
 
 
+def _historical_verification_observations(rows):
+    """Discover retained verifier associations once per historical scan.
+
+    No scheduler, remote read or persisted result duplication. A partial
+    index cannot certify absence or recommend receipt reuse.
+    """
+    wanted = {row["job_id"]: row for row in rows
+              if row.get("historical_verification_plan", {}).get("state") == "BOUND_PREDICATE_REVIEW"}
+    if not wanted:
+        return {}
+    observations = {job_id: [] for job_id in wanted}
+    complete = True
+    base = ROOT / "_batches"
+    try:
+        if base.is_symlink():
+            raise ValueError("invalid_batch_store")
+        directories = sorted(base.iterdir()) if base.exists() else []
+        for directory in directories:
+            try:
+                _batch_path(directory.name)
+            except ValueError:
+                continue
+            try:
+                if (directory.is_symlink() or not directory.is_dir()
+                        or (directory / "manifest.json").is_symlink()):
+                    raise ValueError("invalid_batch_directory")
+                manifest = _load_batch_manifest(directory.name)
+                binding = manifest.get("historical_verification_binding")
+                if binding is None:
+                    continue
+                groups = {g["group_sha256"]: g for g in binding["groups"]
+                          if wanted.keys() & set(g["job_ids"])}
+                if not groups:
+                    continue
+                recovered = recover_historical_verification_batch(directory.name)
+                if (recovered.get("state") != "OBSERVED"
+                        or recovered.get("binding_sha256") != binding["binding_sha256"]):
+                    complete = False
+                    continue
+                for item in recovered["items"]:
+                    group = groups.get(item["group_sha256"])
+                    if group is None:
+                        continue
+                    for job_id in wanted.keys() & set(group["job_ids"]):
+                        row = wanted[job_id]
+                        context = row["historical_effect_context"]
+                        if row["historical_batch_binding"].get("batch_id") == directory.name:
+                            complete = False
+                            continue
+                        agrees = (context.get("verification_operation") == group["operation"]
+                            and context.get("verification_request_sha256") == group["verification_request_sha256"]
+                            and context.get("expected_stdout_sha256") == group["expected_stdout_sha256"])
+                        observations[job_id].append({
+                            "verification_batch_id": directory.name,
+                            "verification_job_id": item["verification_job_id"],
+                            "binding_sha256": binding["binding_sha256"],
+                            "group_sha256": group["group_sha256"],
+                            "state": item["state"] if agrees else "BOUND_PREDICATE_CONFLICT",
+                            "observed_stdout_sha256": item["observed_stdout_sha256"],
+                            "expected_stdout_sha256": group["expected_stdout_sha256"],
+                            "predicate_identity_matches": agrees})
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                complete = False
+    except (OSError, ValueError):
+        complete = False
+    result = {}
+    for job_id, items in observations.items():
+        states = {item["state"] for item in items}
+        if not complete:
+            state = "VERIFICATION_INDEX_INCOMPLETE"
+        elif "BOUND_PREDICATE_CONFLICT" in states:
+            state = "VERIFICATION_IDENTITY_CONFLICT"
+        elif {"OBSERVED_PREDICATE_MATCH", "OBSERVED_PREDICATE_MISMATCH"} <= states:
+            state = "DIVERGENT_OBSERVATIONS_REVIEW"
+        elif "OBSERVED_PREDICATE_MATCH" in states:
+            state = "MATCHING_OBSERVATION_REVIEW"
+        elif "OBSERVED_PREDICATE_MISMATCH" in states:
+            state = "MISMATCHING_OBSERVATION_REVIEW"
+        elif items:
+            state = "VERIFIER_RECEIPT_REVIEW"
+        else:
+            state = "NO_RETAINED_VERIFICATION"
+        result[job_id] = {"contract": "registry.historical-verification-reconciliation.v1",
+                          "state": state, "scan_complete": complete, "observations": items,
+                          "original_execution_verified": False, "historical_effect_verified": False,
+                          "current_effect_verified": False, "original_claim_released": False,
+                          "receipt_reuse_authorized": False, "automatic_retry": False}
+    return result
+
+
 def _historical_evidence_rows(*, verification_requests=None):
     """Collect the complete unresolved projection without commands or logs."""
     rows = []
@@ -5565,6 +5655,11 @@ def _historical_evidence_rows(*, verification_requests=None):
             if (args is not None and _batch_request_digest(batch_request_identity("readback", [args]))
                     == context.get("verification_request_sha256")):
                 verification_requests[job_id] = args
+    observations = _historical_verification_observations(rows)
+    for row in rows:
+        reconciliation = observations.get(row["job_id"])
+        if reconciliation is not None:
+            row["historical_verification_reconciliation"] = reconciliation
     return rows
 
 

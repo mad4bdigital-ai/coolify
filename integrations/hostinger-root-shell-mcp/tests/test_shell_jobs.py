@@ -3226,6 +3226,46 @@ class DurableJobTests(unittest.TestCase):
             with self.assertRaises(shell_jobs.BatchError):
                 shell_jobs._load_batch_manifest(batch_id)
 
+    def test_historical_verification_reconciliation_preserves_divergent_observations(self):
+        args = {"target_id": "fixture", "scope_id": "fixture", "operation": "core_version"}
+        digest = shell_jobs._batch_request_digest(shell_jobs.batch_request_identity("readback", [args]))
+        job_id = "a"*32
+        row = {"job_id": job_id, "historical_verification_plan": {"state": "BOUND_PREDICATE_REVIEW"},
+               "historical_effect_context": {"verification_operation": "core_version",
+                   "verification_request_sha256": digest, "expected_stdout_sha256": "b"*64},
+               "historical_batch_binding": {"batch_id": "c"*32}}
+        group = {"verification_request_sha256": digest, "expected_stdout_sha256": "b"*64,
+                 "operation": "core_version"}
+        group = {**group, "group_sha256": shell_jobs._batch_request_digest(group), "job_ids": [job_id]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            base = Path(tmp) / "_batches"
+            base.mkdir()
+            batch_ids = ["d"*32, "e"*32]
+            for batch_id in batch_ids:
+                (base / batch_id).mkdir()
+            def manifest(batch_id):
+                return {"historical_verification_binding": {"groups": [group], "binding_sha256": batch_id*2}}
+            def receipt(batch_id):
+                return {"state": "OBSERVED", "binding_sha256": batch_id*2,
+                    "items": [{"group_sha256": group["group_sha256"], "verification_job_id": batch_id,
+                        "state": "OBSERVED_PREDICATE_MATCH" if batch_id == batch_ids[0]
+                            else "OBSERVED_PREDICATE_MISMATCH",
+                        "observed_stdout_sha256": "b"*64 if batch_id == batch_ids[0] else "f"*64}]}
+            with patch.object(shell_jobs, "_load_batch_manifest", side_effect=manifest), \
+                    patch.object(shell_jobs, "recover_historical_verification_batch", side_effect=receipt):
+                result = shell_jobs._historical_verification_observations([row])[job_id]
+                self.assertEqual(result["state"], "DIVERGENT_OBSERVATIONS_REVIEW")
+                self.assertEqual(len(result["observations"]), 2)
+                self.assertFalse(result["original_claim_released"])
+                self.assertFalse(result["receipt_reuse_authorized"])
+                self.assertFalse(result["historical_effect_verified"])
+                row["historical_effect_context"]["expected_stdout_sha256"] = "0"*64
+                self.assertEqual(shell_jobs._historical_verification_observations([row])[job_id]["state"],
+                                 "VERIFICATION_IDENTITY_CONFLICT")
+            with patch.object(shell_jobs, "_load_batch_manifest", side_effect=ValueError("fixture")):
+                self.assertEqual(shell_jobs._historical_verification_observations([row])[job_id]["state"],
+                                 "VERIFICATION_INDEX_INCOMPLETE")
+
     def test_historical_verification_groups_require_same_bound_predicate(self):
         def row(job, request, expected, state="BOUND_PREDICATE_REVIEW"):
             return {"job_id": job, "historical_verification_plan": {
