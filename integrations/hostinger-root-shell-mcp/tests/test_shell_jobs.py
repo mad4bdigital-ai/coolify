@@ -982,6 +982,76 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(applied["logical_duplicate_bytes_reclaimed"], 1024)
             self.assertFalse(applied["receipt_removal_performed"])
 
+    def test_maintenance_wave_budget_yields_and_allows_storage_reclamation(self):
+        capacity = {"capacity_available": False, "local_active_worker_count": 0,
+                    "compute": {"effective_cpu_count": 4, "host_load_1m": 2,
+                                "available_memory_bytes": 1024**3}}
+        busy = dict(capacity, local_active_worker_count=2)
+        with patch.object(shell_jobs, "_optional_maintenance_slots", return_value=2) as slots, \
+             patch.object(shell_jobs, "resource_status", side_effect=[capacity, busy]) as observe:
+            admit = shell_jobs._maintenance_wave_admission()
+            self.assertTrue(admit())
+            self.assertTrue(admit())
+            self.assertFalse(admit())
+            self.assertFalse(admit())
+            self.assertEqual(slots.call_count, 2)
+            self.assertEqual(observe.call_count, 2)
+            self.assertEqual(shell_jobs._receipt_recovery_slots(capacity), 0)
+
+    def test_compaction_yields_before_next_mutation_without_affecting_preview(self):
+        candidates = [{"job_id": char*32, "stream": "stdout", "duplicate_bytes": 1024}
+                      for char in ("a", "b")]
+        from unittest.mock import Mock
+        admit = Mock(side_effect=[True, False])
+        with patch.object(shell_jobs, "local_compaction_candidates", return_value=candidates), \
+             patch.object(shell_jobs, "compact_local_direct_output",
+                          return_value={"state": "COMPACTED", "bytes_reclaimed": 1024}) as compact:
+            self.assertEqual(shell_jobs.local_compaction_tick(60, 2, _admit=admit)["attempted_streams"], 0)
+            admit.assert_not_called()
+            report = shell_jobs.local_compaction_tick(60, 2, True, _admit=admit)
+            self.assertTrue(report["resource_deferred"])
+            self.assertEqual(report["attempted_streams"], 1)
+            compact.assert_called_once_with("a"*32, "stdout", True, 60)
+
+    def test_settlement_yields_before_certificate_publication(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running",
+                                                    "worker_identity": identity})
+            shell_jobs._publish_result(job, {"state": "failed", "failure_stage": "worker_runtime",
+                "local_worker_exit_verified": False, "worker_failure_observation":
+                shell_jobs._worker_failure_observation(OSError(errno.EMFILE, "fixture"),
+                                                       "spawn_ssh_child", False)})
+            with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": "IDENTITY_NOT_MATCHED"}):
+                report = shell_jobs.local_settlement_tick(1, True, trigger="periodic", _admit=lambda: False)
+                self.assertTrue(report["resource_deferred"])
+                self.assertEqual(report["persisted"], 0)
+                self.assertFalse((job / "local-settlement.json").exists())
+                self.assertEqual(shell_jobs.settlement_schedule(300, 600, report, {}),
+                                 (300, "RESOURCE_DEFERRED"))
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True)["persisted"], 1)
+
+    def test_retention_yields_before_durable_claim(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            candidates = []
+            for char in ("a", "b"):
+                (root / (char*32)).mkdir()
+                candidates.append({"job_id": char*32, "stream": "stdout",
+                                   "sha256": "a"*64, "bytes": 1, "finished_at": 1})
+            from unittest.mock import Mock
+            admit = Mock(side_effect=[True, False])
+            with patch.object(shell_jobs, "remote_retention_candidates", return_value=candidates), \
+                 patch.object(shell_jobs, "cleanup_remote_output", return_value={"state": "UNCONFIRMED"}) as clean:
+                reports = shell_jobs.remote_retention_tick(60, 2, _admit=admit)
+                self.assertEqual(len(reports), 1)
+                clean.assert_called_once()
+                self.assertTrue((root / ("a"*32) / "retention-stdout.json").is_file())
+                self.assertFalse((root / ("b"*32) / "retention-stdout.json").exists())
+
     def test_receipt_recovery_budget_is_independent_of_parallel_slots(self):
         capacity = {"capacity_available": True, "local_active_worker_count": 0, "compute": {"effective_cpu_count": 4,
                     "host_load_1m": 3, "available_memory_bytes": 1024**3}}

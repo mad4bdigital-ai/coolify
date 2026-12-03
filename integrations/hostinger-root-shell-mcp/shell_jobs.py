@@ -877,7 +877,7 @@ def _static_settlement_exclusion(directory, metadata, receipt):
 
 
 def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None,
-                          discovery_cache=None):
+                          discovery_cache=None, _admit=None):
     """Bound publication, reuse existing observations and never rewrite receipts."""
     if type(max_records) is not int or max_records < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_settlement_policy")
@@ -917,6 +917,9 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None
                 report["eligible"] += 1
                 if not apply or report["persisted"] >= max_records:
                     continue
+                if _admit is not None and not _admit():
+                    report["resource_deferred"] = True
+                    break
                 # Recheck the exact source inputs and live observation before
                 # first-writer publication. Never replace another certificate.
                 if _local_settlement_inputs(directory) != (metadata, receipt):
@@ -2277,16 +2280,49 @@ def recover_remote_receipt_coordinated(job_id, base_delay=60, max_delay=3600):
     return {**base, "reason": "receipt_recovery_deferred"}
 
 
-def _receipt_recovery_slots(capacity):
+def _optional_work_slots(capacity, *, require_storage):
     """Use only spare capacity after existing queued/live worker admission."""
     active = capacity.get("local_active_worker_count")
-    if capacity.get("capacity_available") is not True or type(active) is not int or active < 0:
+    if (require_storage and capacity.get("capacity_available") is not True
+            or type(active) is not int or active < 0):
         return 0
     slots = optional_background_slots(capacity.get("compute") or {})
     if not slots:
         return 0
     _, target = local_dispatch_targets(capacity)
     return min(slots, max(0, target - active))
+
+
+def _receipt_recovery_slots(capacity):
+    return _optional_work_slots(capacity, require_storage=True)
+
+
+def _maintenance_wave_admission():
+    """One cycle-local budget for serial optional maintenance operations.
+
+    Reuse live slots as the wave size; do not sample for each item in a wave.
+    Reclamation must remain possible when new-job storage admission is closed.
+    """
+    remaining = 0
+    deferred = False
+
+    def admit():
+        nonlocal remaining, deferred
+        if deferred:
+            return False
+        if not remaining:
+            slots = _optional_maintenance_slots()
+            if slots:
+                capacity = resource_status(include_compute=True, _include_advisory=False)
+                slots = min(slots, _optional_work_slots(capacity, require_storage=False))
+            remaining = slots
+            if not remaining:
+                deferred = True
+                return False
+        remaining -= 1
+        return True
+
+    return admit
 
 
 def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600):
@@ -2647,14 +2683,18 @@ def local_compaction_candidates(min_age_seconds):
     return sorted(candidates, key=lambda item: (-item["duplicate_bytes"], item["job_id"], item["stream"]))
 
 
-def local_compaction_tick(min_age_seconds, max_streams, apply=False):
+def local_compaction_tick(min_age_seconds, max_streams, apply=False, *, _admit=None):
     """Revalidate every candidate before lossless local deduplication."""
     if type(max_streams) is not int or max_streams < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_compaction_settings")
     candidates = local_compaction_candidates(min_age_seconds)
     reports = []
+    resource_deferred = False
     if apply:
         for item in candidates[:max_streams]:
+            if _admit is not None and not _admit():
+                resource_deferred = True
+                break
             try:
                 reports.append(compact_local_direct_output(item["job_id"], item["stream"], True,
                                                             min_age_seconds))
@@ -2665,6 +2705,7 @@ def local_compaction_tick(min_age_seconds, max_streams, apply=False):
             "eligible_streams": len(candidates),
             "potential_duplicate_bytes": sum(item["duplicate_bytes"] for item in candidates),
             "attempted_streams": len(reports),
+            "resource_deferred": resource_deferred,
             "compacted_streams": sum(item["state"] == "COMPACTED" for item in reports),
             "logical_duplicate_bytes_reclaimed": sum(item.get("bytes_reclaimed", 0) for item in reports),
             "receipt_removal_performed": False, "automatic_command_retry": False}
@@ -2683,6 +2724,8 @@ def settlement_schedule(base, previous, report, compute):
                 for n in (cpu, load, memory)) and cpu > 0
     if invalid:
         return base, "EVIDENCE_REVIEW_REQUIRED"
+    if report.get("resource_deferred") is True:
+        return base, "RESOURCE_DEFERRED"
     if eligible > persisted:
         if not known or load >= cpu or memory < 256 * 1024 * 1024:
             return base, "BACKLOG_PRESSURE_OR_UNKNOWN"
@@ -2713,7 +2756,8 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
                 configure_advisory_caches(compute_before, role="service_owner")
                 discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(_run_optional_maintenance, local_settlement_tick, max_streams, True,
-                                                     trigger="periodic", discovery_cache=discovery)
+                                                     trigger="periodic", discovery_cache=discovery,
+                                                     _admit=_maintenance_wave_admission())
                 if settlement is None:
                     settlement_interval = interval
                 else:
@@ -2738,7 +2782,9 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams):
             next_settlement = time.monotonic() + settlement_interval
         if time.monotonic() >= next_compaction:
             try:
-                report = await asyncio.to_thread(_run_optional_maintenance, local_compaction_tick, min_age_seconds, max_streams, True)
+                report = await asyncio.to_thread(_run_optional_maintenance, local_compaction_tick,
+                                                 min_age_seconds, max_streams, True,
+                                                 _admit=_maintenance_wave_admission())
                 if report is not None and report["attempted_streams"]:
                     logging.getLogger(__name__).info("local compaction streams=%s logical_bytes=%s",
                                                     report["attempted_streams"],
@@ -2797,13 +2843,13 @@ def remote_retention_candidates(min_age_seconds):
                                                item["job_id"], item["stream"]))
 
 
-def remote_retention_tick(min_age_seconds, max_streams):
+def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None):
     """Bounded opt-in maintenance. Persist claims before remote side effects."""
     if type(min_age_seconds) is not int or min_age_seconds < 1 or type(max_streams) is not int or max_streams < 1:
         raise ValueError("invalid_remote_retention_settings")
     reports = []
     for item in remote_retention_candidates(min_age_seconds):
-        if len(reports) >= max_streams:
+        if len(reports) >= max_streams or (_admit is not None and not _admit()):
             break
         directory = _path(item["job_id"])
         marker = directory / ("retention-" + item["stream"] + ".json")
@@ -2838,7 +2884,9 @@ async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams):
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            await asyncio.to_thread(_run_optional_maintenance, remote_retention_tick, min_age_seconds, max_streams)
+            await asyncio.to_thread(_run_optional_maintenance, remote_retention_tick,
+                                    min_age_seconds, max_streams,
+                                    _admit=_maintenance_wave_admission())
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logging.getLogger(__name__).warning("remote retention deferred exception_type=%s", type(exc).__name__)
 
