@@ -37,7 +37,7 @@ def authorize_identity(bearer):
         pass
     return None
 
-def discover(token,identity=None,subject=None):
+def discover(token,identity=None,subject=None,requested_tool=None):
     tools=[];routes={}
     for provider,config in PROVIDERS.items():
         if provider=="coolify" and identity=="upload_oauth":
@@ -65,6 +65,10 @@ def discover(token,identity=None,subject=None):
             if qualified in routes:raise ValueError("tool_collision")
             item=dict(tool);item["name"]=qualified
             tools.append(item);routes[qualified]=(effective_url,name,effective_token)
+    # Existing core routes must not wait on optional provider discovery.
+    # The existing names also take precedence over any provider collision.
+    if requested_tool is not None and requested_tool in routes:
+        return tools,routes
     extra_tools,extra_routes=discover_independent(subject,routes)
     tools.extend(extra_tools);routes.update(extra_routes)
     return tools,routes
@@ -126,7 +130,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             if method=="initialize":return self.respond(200,{"jsonrpc":"2.0","id":identifier,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mad4b-provider-registry","version":"0.1.0"}}})
-            tools,routes=discover(auth,identity,verified_proxy_subject(self))
+            requested_tool=name if method=="tools/call" else None
+            tools,routes=discover(auth,identity,verified_proxy_subject(self),requested_tool=requested_tool)
             if method=="tools/list":return self.respond(200,{"jsonrpc":"2.0","id":identifier,"result":{"tools":tools}})
             if method!="tools/call":return self.respond(400,{"error":"unsupported_method"})
             p=request.get("params") or {};qualified=p.get("name")

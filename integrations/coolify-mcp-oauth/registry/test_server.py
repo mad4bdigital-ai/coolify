@@ -190,7 +190,7 @@ class RegistryTests(unittest.TestCase):
              patch("independent_providers.call_independent",return_value={"jsonrpc":"2.0","id":1,"result":{"content":[]}}) as upstream:
             req.do_POST()
         self.assertEqual(seen[0][0],200)
-        discovery.assert_called_once_with("Bearer fixture-core","coolify","fixture-subject")
+        discovery.assert_called_once_with("Bearer fixture-core","coolify","fixture-subject",requested_tool="diagnostics__status")
         self.assertEqual(upstream.call_args.args[2],"Bearer fixture-provider")
         self.assertEqual(upstream.call_args.args[1]["params"]["name"],"status")
 
@@ -211,5 +211,35 @@ class RegistryTests(unittest.TestCase):
             tools,routes=server.discover("Bearer fixture-core","coolify","fixture-subject")
         self.assertEqual([x["name"] for x in tools],["coolify_help"])
         self.assertEqual(list(routes),["coolify_help"])
+
+
+    def test_core_dispatch_does_not_wait_on_optional_provider(self):
+        fixture={"coolify":{"url":"http://core:8080/mcp","prefix":""}}
+        with patch.dict(server.PROVIDERS,fixture,clear=True), \
+             patch.object(server,"call_provider",return_value={"result":{"tools":[{"name":"coolify_help"}]}}), \
+             patch.object(server,"discover_independent",side_effect=AssertionError("optional lookup")) as optional:
+            tools,routes=server.discover("Bearer fixture","coolify","fixture-subject",
+                                         requested_tool="coolify_help")
+        self.assertEqual([tool["name"] for tool in tools],["coolify_help"])
+        self.assertIn("coolify_help",routes)
+        optional.assert_not_called()
+
+    def test_optional_dispatch_still_requires_discovery(self):
+        fixture={"coolify":{"url":"http://core:8080/mcp","prefix":""}}
+        with patch.dict(server.PROVIDERS,fixture,clear=True), \
+             patch.object(server,"call_provider",return_value={"result":{"tools":[{"name":"coolify_help"}]}}), \
+             patch.object(server,"discover_independent",return_value=([],{})) as optional:
+            tools,routes=server.discover("Bearer fixture","coolify","fixture-subject",
+                                         requested_tool="diagnostics__status")
+        optional.assert_called_once()
+        self.assertNotIn("diagnostics__status",routes)
+
+    def test_full_list_retains_optional_discovery(self):
+        fixture={"coolify":{"url":"http://core:8080/mcp","prefix":""}}
+        with patch.dict(server.PROVIDERS,fixture,clear=True), \
+             patch.object(server,"call_provider",return_value={"result":{"tools":[{"name":"coolify_help"}]}}), \
+             patch.object(server,"discover_independent",return_value=([],{})) as optional:
+            server.discover("Bearer fixture","coolify","fixture-subject")
+        optional.assert_called_once()
 
 if __name__=="__main__":unittest.main()
