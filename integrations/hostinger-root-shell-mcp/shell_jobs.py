@@ -2279,19 +2279,8 @@ def assess_independent_readback(job_id, verification_batch_id, operation, expect
                 or len(expected_stdout_sha256) != 64
                 or any(c not in "0123456789abcdef" for c in expected_stdout_sha256)):
             raise ValueError("invalid_expected_digest")
-        from remote_transport import readback_operation_spec, validate_readback_timeout
-        required = {"target_id", "scope_id", "operation"}
-        if (not isinstance(operation, dict) or not required <= set(operation)
-                or any(not isinstance(operation[k], str) or not operation[k] for k in required)):
-            raise ValueError("invalid_readback_item")
-        spec = readback_operation_spec(operation["operation"])
-        allowed = required | set(spec["parameters"]) | {"timeout_seconds"}
-        if spec["family"] == "inventory":
-            allowed.add("expected_payload_bytes")
-        if set(operation) - allowed:
-            raise ValueError("invalid_readback_item")
-        if default_timeout_seconds is not None:
-            validate_readback_timeout(default_timeout_seconds)
+        from readback_operations import validate_assessment_request
+        validate_assessment_request(operation, default_timeout_seconds)
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("historical_job_unavailable")
         source = directory / "status.json"

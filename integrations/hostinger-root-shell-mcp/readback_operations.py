@@ -43,3 +43,20 @@ async def execute_inventory(request, *, stop_check=None, deadline=None, measurem
             or result.get("operation") != request["operation"]):
         raise ValueError("inventory_job_identity_mismatch")
     return result
+
+
+def validate_assessment_request(operation, default_timeout_seconds=None):
+    """Validate registered request shape without I/O or admission."""
+    from remote_transport import readback_operation_spec, validate_readback_timeout
+    required = {"target_id", "scope_id", "operation"}
+    if (not isinstance(operation, dict) or not required <= set(operation)
+            or any(not isinstance(operation[k], str) or not operation[k] for k in required)):
+        raise ValueError("invalid_readback_item")
+    spec = readback_operation_spec(operation["operation"])
+    allowed = required | set(spec["parameters"]) | {"timeout_seconds"}
+    if spec["family"] == "inventory":
+        allowed.add("expected_payload_bytes")
+    if set(operation) - allowed:
+        raise ValueError("invalid_readback_item")
+    if default_timeout_seconds is not None:
+        validate_readback_timeout(default_timeout_seconds)

@@ -58,6 +58,18 @@ class BulkJobTests(unittest.TestCase):
             ssh.assert_not_called()
         self.assertEqual(before, (directory / "status.json").read_bytes())
 
+    def test_assessment_facade_rejects_unregistered_or_invalid_request(self):
+        from readback_operations import validate_assessment_request
+        operation = {"target_id": "fixture", "scope_id": "fixture:site", "operation": "core_version"}
+        with patch.object(shell_jobs.subprocess, "run") as remote:
+            validate_assessment_request(operation, 10)
+            for item, timeout in (({**operation, "operation": "unknown_fixture"}, None),
+                                  ({**operation, "unexpected": True}, None),
+                                  (operation, 0)):
+                with self.assertRaises(ValueError):
+                    validate_assessment_request(item, timeout)
+            remote.assert_not_called()
+
     def test_manual_receipt_recovery_shares_durable_cooldown(self):
         job_id = "e" * 32
         directory = shell_jobs.ROOT / job_id
