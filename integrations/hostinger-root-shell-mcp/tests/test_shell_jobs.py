@@ -1898,6 +1898,27 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs._worker_resource_block({"available_inodes": 0}), "insufficient_job_inodes")
             self.assertIsNone(shell_jobs._worker_resource_block({"compute": {"visible_cgroup_pid_headroom": None}}))
 
+    def test_capacity_reuses_worker_activity_only_within_each_scan(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a" * 32)
+            job.mkdir()
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running"})
+            with patch.object(shell_jobs, "_local_worker_admission_activity",
+                              side_effect=[True, False]) as activity:
+                first = shell_jobs.resource_status(include_compute=True)
+                self.assertEqual(activity.call_count, 1)
+                second = shell_jobs.resource_status(include_compute=True)
+                self.assertEqual(activity.call_count, 2)
+            self.assertEqual(first["local_active_worker_count"], 1)
+            self.assertEqual(second["local_active_worker_count"], 0)
+            self.assertIn("ACTIVE_OR_QUEUED_LOCAL_WORKER",
+                          first["reservation_retention"]["reasons"])
+            self.assertIn("LOCAL_FINAL_RECEIPT_MISSING",
+                          second["reservation_retention"]["reasons"])
+            self.assertEqual(first["reserved_bytes"], second["reserved_bytes"])
+            self.assertEqual(first["pending_reservation_count"], 1)
+            self.assertEqual(second["pending_reservation_count"], 1)
+
     def test_reservation_retention_reasons_reconcile_exact_totals_without_release(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             def record(name, state, receipt=None):
