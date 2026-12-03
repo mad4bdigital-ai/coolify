@@ -78,6 +78,49 @@ def prepare(repo, target, plan, acceptance, domain, *, runner_path, resolver,
             "execution_authorized": False, "required_checks_skipped": False}
 
 
+def inspect_execution(checkpoint_dir, intent_sha256):
+    """Read persisted claim/result/receipt; never dispatch or repair a claim."""
+    import re
+    if not isinstance(intent_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", intent_sha256):
+        raise ValueError("invalid_execution_identity")
+    directory = Path(checkpoint_dir).resolve(strict=True)
+    def read(suffix):
+        path = directory / (intent_sha256 + suffix)
+        if path.is_symlink():
+            raise ValueError("checkpoint_symlink")
+        try:
+            value = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("invalid_checkpoint_object")
+        return value
+    claim = read(".claim.json")
+    result = read(".result.json")
+    receipt = read(".domain-receipt.json")
+    base = {"intent_sha256": intent_sha256, "dispatched": False,
+            "reuse_authorized": False, "cleanup_authorized": False,
+            "required_checks_skipped": False}
+    if claim is None:
+        return {**base, "state": "CLAIM_MISSING" if result or receipt else "NOT_CLAIMED"}
+    if digest(claim) != intent_sha256:
+        return {**base, "state": "CLAIM_CONFLICT"}
+    if result is None:
+        return {**base, "state": "UNCONFIRMED_PREVIOUS_HANDOFF",
+                "domain_receipt_present": receipt is not None}
+    if (result.get("contract") != "registry.source-reconciliation-execution-observation.v1"
+            or result.get("intent_sha256") != intent_sha256
+            or result.get("required_checks_skipped") is not False
+            or result.get("cleanup_authorized") is not False
+            or result.get("execution_authorized") is not False):
+        return {**base, "state": "RESULT_CONFLICT"}
+    if receipt is None:
+        return {**base, "state": "LEGACY_RECEIPT_INCOMPLETE", "result": result}
+    if digest(receipt) != result.get("domain_receipt_sha256"):
+        return {**base, "state": "DOMAIN_RECEIPT_CONFLICT"}
+    return {**base, "state": "BOUND_RECEIPT_REVIEW", "result": result}
+
+
 def execute(repo, target, plan, acceptance, domain, *, runner_path, resolver,
             executor, revision_field, required_field, receipt_fields, timeout,
             checkpoint_dir, execution_context):
@@ -111,13 +154,10 @@ def execute(repo, target, plan, acceptance, domain, *, runner_path, resolver,
     claim_path = directory / (identity + ".claim.json")
     result_path = directory / (identity + ".result.json")
     claimed = publish(claim_path, _raw(intent))
+    if claimed["state"] == "CONTENT_CONFLICT":
+        return {"state": "CLAIM_CONFLICT", "intent_sha256": identity, "dispatched": False}
     if claimed["state"] != "SAVED":
-        if result_path.is_file() and not result_path.is_symlink():
-            previous = json.loads(result_path.read_bytes())
-            if previous.get("intent_sha256") == identity:
-                return {"state": "EXISTING_RESULT_REVIEW", "result": previous, "dispatched": False}
-        return {"state": "UNCONFIRMED_PREVIOUS_HANDOFF", "intent_sha256": identity,
-                "dispatched": False}
+        return inspect_execution(directory, identity)
     result = {"contract": "registry.source-reconciliation-execution-observation.v1",
               "intent_sha256": identity, "target_commit": preflight["target_commit"],
               "state": "DOMAIN_RESULT_UNCONFIRMED", "handoff_attempted": False, "required_checks_skipped": False,
@@ -128,6 +168,11 @@ def execute(repo, target, plan, acceptance, domain, *, runner_path, resolver,
         result["handoff_attempted"] = True
         receipt = executor(domain, preflight["target_commit"], timeout)
         result["domain_receipt_sha256"] = digest(receipt)
+        # Preserve the exact domain evidence, including the original assertions.
+        # The caller owns this private checkpoint directory.
+        stored = publish(directory / (identity + ".domain-receipt.json"), _raw(receipt))
+        if stored["state"] not in ("SAVED", "ALREADY_SAVED"):
+            raise ValueError("domain_receipt_publication_conflict")
         rows = receipt[receipt_fields["rows"]]
         by_path = {r[receipt_fields["path"]]: r for r in rows}
         if (receipt.get("contract") != receipt_fields["contract"]

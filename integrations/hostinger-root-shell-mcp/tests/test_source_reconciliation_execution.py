@@ -8,7 +8,7 @@ from source_reconciliation import observe
 from source_reconciliation_plan import plan
 from source_reconciliation_runner import qualify
 from source_reconciliation_acceptance import bind
-from source_reconciliation_execution import prepare, execute
+from source_reconciliation_execution import prepare, execute, inspect_execution
 import test_source_reconciliation_plan as fixture_module
 
 
@@ -74,6 +74,25 @@ class ExecutionHandoff(unittest.TestCase):
         self.assertEqual(len(result["result"]["records"]), 2)
         self.assertFalse(self.execute()["dispatched"])
         self.assertEqual(len(list(self.checkpoints.glob("*.result.json"))), 1)
+
+    def test_receipt_recovery_and_conflict(self):
+        result = self.execute()
+        key = result["result"]["intent_sha256"]
+        self.assertEqual(inspect_execution(self.checkpoints, key)["state"], "BOUND_RECEIPT_REVIEW")
+        self.assertEqual(self.execute()["state"], "BOUND_RECEIPT_REVIEW")
+        receipt = self.checkpoints / (key + ".domain-receipt.json")
+        receipt.rename(receipt.with_suffix(".preserved"))
+        self.assertEqual(inspect_execution(self.checkpoints, key)["state"], "LEGACY_RECEIPT_INCOMPLETE")
+        receipt.write_text("{}")
+        self.assertEqual(inspect_execution(self.checkpoints, key)["state"], "DOMAIN_RECEIPT_CONFLICT")
+        self.assertFalse(self.execute()["dispatched"])
+
+    def test_claim_conflict_never_reads_success(self):
+        result = self.execute()
+        key = result["result"]["intent_sha256"]
+        (self.checkpoints / (key + ".claim.json")).write_text("{}")
+        self.assertEqual(self.execute()["state"], "CLAIM_CONFLICT")
+        self.assertFalse(self.execute()["dispatched"])
 
     def test_gap_blocks_whole_cohort(self):
         self.domain["mandatory"].append("checks/blocked.txt")
