@@ -790,6 +790,56 @@ def _local_settlement_inputs(directory, *, read_scope=None):
     return tuple(_read_evidence_json(directory / name, read_scope) for name in ("status.json", "result.json"))
 
 
+class MaintenanceDiscoveryCursor:
+    """Bound expensive evidence discovery; keep only a volatile directory cursor."""
+
+    def __init__(self):
+        self.root_identity = None
+        self.after = ""
+        self.partial = False
+
+    def directories(self, max_units, stop_event=None):
+        import heapq
+
+        self.partial = False
+        if stop_event is not None and stop_event.is_set():
+            self.partial = True
+            return
+        slots = optional_background_slots(local_compute_capacity())
+        if not slots:
+            self.partial = True
+            return
+        limit = max_units * slots
+        try:
+            root = ROOT.stat()
+            identity = (ROOT, root.st_dev, root.st_ino)
+            if identity != self.root_identity:
+                self.root_identity, self.after = identity, ""
+            with os.scandir(ROOT) as entries:
+                def names():
+                    for entry in entries:
+                        if stop_event is not None and stop_event.is_set():
+                            self.partial = True
+                            return
+                        try:
+                            _path(entry.name)
+                            if entry.is_dir(follow_symlinks=False):
+                                yield entry.name
+                        except (OSError, ValueError):
+                            continue
+                page = heapq.nsmallest(limit + 1, names(),
+                                       key=lambda name: (name <= self.after, name))
+        except FileNotFoundError:
+            return
+        self.partial = self.partial or len(page) > limit
+        for name in page[:limit]:
+            if stop_event is not None and stop_event.is_set():
+                self.partial = True
+                break
+            self.after = name
+            yield ROOT / name
+
+
 class SettlementDiscoveryCache:
     """Process-local discovery hints, never evidence or reservation authority."""
 
@@ -877,7 +927,7 @@ def _static_settlement_exclusion(directory, metadata, receipt):
 
 
 def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None,
-                          discovery_cache=None, _admit=None):
+                          discovery_cache=None, _admit=None, _discovery=None, _stop_event=None):
     """Bound publication, reuse existing observations and never rewrite receipts."""
     if type(max_records) is not int or max_records < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_settlement_policy")
@@ -893,7 +943,9 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None
     if cache is not None:
         cache.begin(ROOT)
         report.update(discovery_checked=0, discovery_unchanged=0, discovery_scope="periodic_static_exclusions")
-    directories = sorted(ROOT.iterdir()) if job_id is None else [_path(job_id)]
+    directories = ([_path(job_id)] if job_id is not None else
+                   _discovery.directories(max_records, _stop_event) if _discovery is not None
+                   else sorted(ROOT.iterdir()))
     for directory in directories:
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -941,6 +993,8 @@ def local_settlement_tick(max_records, apply=False, *, job_id=None, trigger=None
                     report["persisted"] += 1
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
+    if _discovery is not None and job_id is None:
+        report["discovery_partial"] = _discovery.partial or report.get("resource_deferred", False)
     if cache is not None:
         report["discovery_cache"] = {
             "contract": "registry.discovery-cache-budget.v1",
@@ -2160,12 +2214,12 @@ def _receipt_recovery_progress(directory):
         return {**base, "state": "INVALID_OR_UNAVAILABLE_PROGRESS"}
 
 
-def _receipt_recovery_candidates(now):
+def _receipt_recovery_candidates(now, *, directories=None):
     """Discover only terminal or orphaned receipt-capable jobs, no remote calls."""
     candidates = []
     if not ROOT.is_dir():
         return candidates
-    for directory in ROOT.iterdir():
+    for directory in (ROOT.iterdir() if directories is None else directories):
         read_scope = None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -2361,7 +2415,7 @@ def _maintenance_wave_admission(_stop_event=None):
     return admit
 
 
-def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observation=None, _stop_event=None):
+def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observation=None, _stop_event=None, _discovery=None):
     """Readback-only recovery, bounded by operator budget and visible resources."""
     from concurrent.futures import ThreadPoolExecutor
     if (type(max_reads) is not int or max_reads < 1 or type(base_delay) is not int
@@ -2377,7 +2431,8 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observat
     if stopping():
         return []
     now = time.time()
-    candidates = _receipt_recovery_candidates(now)
+    candidates = (_receipt_recovery_candidates(now) if _discovery is None else
+                  _receipt_recovery_candidates(now, directories=_discovery.directories(max_reads, _stop_event)))
     if stopping() or not candidates:
         return []
     capacity = resource_status(include_compute=True, _include_advisory=False)
@@ -2420,6 +2475,7 @@ def receipt_recovery_tick(max_reads, base_delay=60, max_delay=3600, *, _observat
 async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay, *, stop_event=None):
     """Service-owned recovery; no independent daemon or queue."""
     delay = interval
+    discovery = MaintenanceDiscoveryCursor()
     while True:
         await asyncio.sleep(delay)
         if stop_event is not None and stop_event.is_set():
@@ -2429,7 +2485,7 @@ async def receipt_recovery_loop(interval, max_reads, base_delay, max_delay, *, s
             await asyncio.to_thread(_run_optional_maintenance, receipt_recovery_tick,
                                     max_reads, base_delay, max_delay,
                                     _cycle=cycle, _observation=cycle,
-                                    _shutdown=stop_event, _stop_event=stop_event)
+                                    _shutdown=stop_event, _stop_event=stop_event, _discovery=discovery)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             cycle['state'] = 'ERROR'
             logging.getLogger(__name__).warning("receipt recovery deferred exception_type=%s", type(exc).__name__)
@@ -2703,7 +2759,7 @@ def compact_local_direct_output(job_id, stream="stdout", apply=False, min_age_se
         os.close(fd)
 
 
-def local_compaction_candidates(min_age_seconds):
+def local_compaction_candidates(min_age_seconds, *, directories=None):
     """Discover only verified duplicates using the existing preview contract."""
     if type(min_age_seconds) is not int or min_age_seconds < 1:
         raise ValueError("invalid_local_compaction_settings")
@@ -2711,7 +2767,7 @@ def local_compaction_candidates(min_age_seconds):
         return []
     candidates = []
     now = time.time()
-    for directory in ROOT.iterdir():
+    for directory in (ROOT.iterdir() if directories is None else directories):
         read_scope = None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -2748,11 +2804,13 @@ def local_compaction_candidates(min_age_seconds):
     return sorted(candidates, key=lambda item: (-item["duplicate_bytes"], item["job_id"], item["stream"]))
 
 
-def local_compaction_tick(min_age_seconds, max_streams, apply=False, *, _admit=None):
+def local_compaction_tick(min_age_seconds, max_streams, apply=False, *, _admit=None, _discovery=None, _stop_event=None):
     """Revalidate every candidate before lossless local deduplication."""
     if type(max_streams) is not int or max_streams < 1 or type(apply) is not bool:
         raise ValueError("invalid_local_compaction_settings")
-    candidates = local_compaction_candidates(min_age_seconds)
+    candidates = (local_compaction_candidates(min_age_seconds) if _discovery is None else
+                  local_compaction_candidates(min_age_seconds,
+                      directories=_discovery.directories(max_streams, _stop_event)))
     reports = []
     resource_deferred = False
     if apply:
@@ -2771,6 +2829,7 @@ def local_compaction_tick(min_age_seconds, max_streams, apply=False, *, _admit=N
             "potential_duplicate_bytes": sum(item["duplicate_bytes"] for item in candidates),
             "attempted_streams": len(reports),
             "resource_deferred": resource_deferred,
+            "discovery_partial": _discovery is not None and _discovery.partial,
             "compacted_streams": sum(item["state"] == "COMPACTED" for item in reports),
             "logical_duplicate_bytes_reclaimed": sum(item.get("bytes_reclaimed", 0) for item in reports),
             "receipt_removal_performed": False, "automatic_command_retry": False}
@@ -2797,6 +2856,8 @@ def settlement_schedule(base, previous, report, compute):
         return max(floor, min(base, previous // 2)), "ELIGIBLE_BACKLOG"
     if persisted:
         return base, "SETTLEMENT_PROGRESS"
+    if report.get("discovery_partial") is True:
+        return base, "DISCOVERY_PARTIAL"
     if known:
         return min(ceiling, max(base, previous * 2)), "IDLE_BACKOFF"
     return base, "RESOURCE_OBSERVATION_UNAVAILABLE"
@@ -2807,6 +2868,8 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_
     global _discovery_cache_observation
     settlement_interval = compaction_interval = checkpoint_interval = interval
     discovery = SettlementDiscoveryCache()
+    settlement_cursor = MaintenanceDiscoveryCursor()
+    compaction_cursor = MaintenanceDiscoveryCursor()
     next_settlement = time.monotonic() + interval
     next_compaction = next_checkpoint = next_settlement
     while True:
@@ -2825,6 +2888,7 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_
                 discovery.configure(compute_before)
                 settlement = await asyncio.to_thread(_run_optional_maintenance, local_settlement_tick, max_streams, True,
                                                      trigger="periodic", discovery_cache=discovery,
+                                                     _discovery=settlement_cursor, _stop_event=stop_event,
                                                      _admit=_maintenance_wave_admission(stop_event), _cycle=cycle,
                                                      _shutdown=stop_event)
                 if settlement is None:
@@ -2858,6 +2922,7 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_
             try:
                 report = await asyncio.to_thread(_run_optional_maintenance, local_compaction_tick,
                                                  min_age_seconds, max_streams, True,
+                                                 _discovery=compaction_cursor, _stop_event=stop_event,
                                                  _admit=_maintenance_wave_admission(stop_event), _cycle=cycle,
                                                      _shutdown=stop_event)
                 if report is not None and report.get("resource_deferred") is True:
@@ -2883,11 +2948,11 @@ async def local_compaction_loop(interval, min_age_seconds, max_streams, *, stop_
             next_checkpoint = time.monotonic() + checkpoint_interval
 
 
-def remote_retention_candidates(min_age_seconds):
+def remote_retention_candidates(min_age_seconds, *, directories=None):
     """Local-only candidate discovery; the existing cleanup verifies eligibility."""
     candidates = []
     now = time.time()
-    for directory in ROOT.iterdir():
+    for directory in (ROOT.iterdir() if directories is None else directories):
         read_scope = None
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -2928,12 +2993,15 @@ def remote_retention_candidates(min_age_seconds):
                                                item["job_id"], item["stream"]))
 
 
-def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None, _observation=None):
+def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None, _observation=None, _discovery=None, _stop_event=None):
     """Bounded opt-in maintenance. Persist claims before remote side effects."""
     if type(min_age_seconds) is not int or min_age_seconds < 1 or type(max_streams) is not int or max_streams < 1:
         raise ValueError("invalid_remote_retention_settings")
     reports = []
-    for item in remote_retention_candidates(min_age_seconds):
+    candidates = (remote_retention_candidates(min_age_seconds) if _discovery is None else
+                  remote_retention_candidates(min_age_seconds,
+                      directories=_discovery.directories(max_streams, _stop_event)))
+    for item in candidates:
         if len(reports) >= max_streams:
             break
         if _admit is not None and not _admit():
@@ -2971,6 +3039,7 @@ def remote_retention_tick(min_age_seconds, max_streams, *, _admit=None, _observa
 async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams, *, stop_event=None):
     """Service-owned, serial, explicitly enabled maintenance; no retry of claims."""
     delay = interval_seconds
+    discovery = MaintenanceDiscoveryCursor()
     while True:
         await asyncio.sleep(delay)
         if stop_event is not None and stop_event.is_set():
@@ -2980,7 +3049,8 @@ async def remote_retention_loop(interval_seconds, min_age_seconds, max_streams, 
             await asyncio.to_thread(_run_optional_maintenance, remote_retention_tick,
                                     min_age_seconds, max_streams,
                                     _admit=_maintenance_wave_admission(stop_event),
-                                    _cycle=cycle, _observation=cycle, _shutdown=stop_event)
+                                    _cycle=cycle, _observation=cycle, _shutdown=stop_event,
+                                    _discovery=discovery, _stop_event=stop_event)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             cycle['state'] = 'ERROR'
             logging.getLogger(__name__).warning("remote retention deferred exception_type=%s", type(exc).__name__)

@@ -290,6 +290,49 @@ class DurableJobTests(unittest.TestCase):
             read.assert_called_once()
             self.assertEqual(cycle["state"], "STOPPING")
 
+    def test_maintenance_discovery_cursor_bounds_and_wraps(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            for char in "abcde":
+                (root / (char*32)).mkdir()
+            (root / "foreign").mkdir()
+            (root / ("f"*32)).symlink_to(root / ("a"*32))
+            cursor = shell_jobs.MaintenanceDiscoveryCursor()
+            with patch.object(shell_jobs, "optional_background_slots", return_value=1):
+                page = lambda: [path.name for path in cursor.directories(2)]
+                self.assertEqual(page(), ["a"*32, "b"*32])
+                self.assertTrue(cursor.partial)
+                self.assertEqual(page(), ["c"*32, "d"*32])
+                self.assertEqual(page(), ["e"*32, "a"*32])
+                (root / ("b"*32)).rmdir()
+                self.assertEqual(page(), ["c"*32, "d"*32])
+
+    def test_maintenance_discovery_cursor_does_not_advance_unvisited_entries(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            for char in "abc":
+                (Path(tmp) / (char*32)).mkdir()
+            cursor = shell_jobs.MaintenanceDiscoveryCursor()
+            stop = threading.Event()
+            with patch.object(shell_jobs, "optional_background_slots", return_value=2):
+                page = cursor.directories(2, stop)
+                self.assertEqual(next(page).name, "a"*32)
+                stop.set()
+                self.assertEqual(list(page), [])
+                self.assertTrue(cursor.partial)
+                stop.clear()
+                self.assertEqual([path.name for path in cursor.directories(1, stop)],
+                                 ["b"*32, "c"*32])
+            with patch.object(shell_jobs, "optional_background_slots", return_value=0):
+                self.assertEqual(list(cursor.directories(2)), [])
+                self.assertTrue(cursor.partial)
+
+    def test_partial_discovery_does_not_trigger_idle_backoff(self):
+        report = {"eligible": 0, "persisted": 0, "invalid": 0, "discovery_partial": True}
+        compute = {"effective_cpu_count": 4, "host_load_1m": 1, "available_memory_bytes": 1024**3}
+        self.assertEqual(shell_jobs.settlement_schedule(300, 600, report, compute),
+                         (300, "DISCOVERY_PARTIAL"))
+
     def test_maintenance_pressure_backoff_is_bounded_and_resets(self):
         for base, previous, state, expected in (
             (300, 300, "RESOURCE_DEFERRED", 600),
