@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client_tools"))
-from source_reconciliation import observe, classify, line_evidence, historical_source_provenance
+from source_reconciliation import (observe, classify, line_evidence,
+                                   historical_source_provenance, worker_source_features)
 from checkpoint_writer import publish
 
 
@@ -122,6 +123,30 @@ class SourceReconciliation(unittest.TestCase):
         self.assertTrue(report["shallow_repository"])
         self.assertFalse(report["history_coverage_complete"])
         self.assertEqual(report["records"][0]["state"], "SOURCE_SEARCH_INCOMPLETE")
+
+    def test_worker_source_review_is_exact_static_and_nonexecuting(self):
+        raw = b"raise RuntimeError('must never execute')\ndef run_worker():\n    Popen([])\n    _worker_failure_observation()\n    marker = 'child.pid'\ndef recover_remote_receipt():\n    pass\n"
+        source = self.repo / "worker.py"
+        source.write_bytes(raw)
+        self.git("add", "worker.py")
+        self.git("commit", "-qm", "historical worker")
+        digest = hashlib.sha256(raw).hexdigest()
+        report = historical_source_provenance(self.repo, "worker.py", [digest, "a"*64],
+                                              ["HEAD"], worker_review=True)
+        rows = {r["source_sha256"]: r for r in report["records"]}
+        review = rows[digest]["worker_source_review"]
+        self.assertEqual(review["state"], "STATIC_FEATURES_OBSERVED")
+        self.assertTrue(review["features"]["failure_detail_call_present"])
+        self.assertTrue(review["features"]["child_pid_literal_present"])
+        self.assertTrue(review["features"]["receipt_recovery_defined"])
+        self.assertFalse(review["features"]["settlement_reader_defined"])
+        for flag in ("behavior_verified", "deployment_identity_verified",
+                     "historical_failure_verified", "settlement_authorized"):
+            self.assertFalse(review[flag])
+        self.assertNotIn("worker_source_review", rows["a"*64])
+        self.assertEqual(worker_source_features(b"invalid syntax !!!")["state"], "SOURCE_SYNTAX_UNAVAILABLE")
+        self.assertEqual(worker_source_features(b"def other(): pass")["state"], "WORKER_ENTRYPOINT_UNAVAILABLE")
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_no_source_mutation(self):
         before = self.git("status", "--porcelain")

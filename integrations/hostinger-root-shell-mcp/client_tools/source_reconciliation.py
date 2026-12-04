@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only Git source reconciliation; observations never authorize cleanup."""
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -162,7 +163,38 @@ def observe(repo, target, references=(), *, discover=False, records=(), snapshot
             "required_checks_skipped": False, "cleanup_authorized": False}
 
 
-def historical_source_provenance(repo, path, fingerprints, references, *, max_revisions=512):
+def worker_source_features(raw):
+    """Observe static syntax only, never import or execute historical code."""
+    base = {"contract": "registry.historical-worker-source-features.v1",
+            "behavior_verified": False, "deployment_identity_verified": False,
+            "historical_failure_verified": False, "settlement_authorized": False}
+    try:
+        parsed = ast.parse(raw)
+    except (SyntaxError, ValueError, RecursionError):
+        return {**base, "state": "SOURCE_SYNTAX_UNAVAILABLE"}
+    definitions = {node.name: node for node in parsed.body if isinstance(node, ast.FunctionDef)}
+    worker = definitions.get("run_worker")
+    if worker is None:
+        return {**base, "state": "WORKER_ENTRYPOINT_UNAVAILABLE"}
+    nodes = list(ast.walk(worker))
+    calls = {node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+             for node in nodes if isinstance(node, ast.Call)
+             and isinstance(node.func, (ast.Name, ast.Attribute))}
+    literals = {node.value for node in nodes if isinstance(node, ast.Constant)
+                and isinstance(node.value, str)}
+    features = {"spawn_call_present": "Popen" in calls,
+                "child_pid_literal_present": "child.pid" in literals,
+                "failure_detail_call_present": "_worker_failure_observation" in calls,
+                "local_drain_reference_present": ("_publish_local_drain" in calls or "local-drain.json" in literals),
+                "child_cleanup_call_present": "_publish_child_cleanup" in calls,
+                "settlement_reader_defined": "_read_local_settlement" in definitions,
+                "receipt_recovery_defined": "recover_remote_receipt" in definitions,
+                "worker_observation_defined": "_observe_local_worker" in definitions}
+    return {**base, "state": "STATIC_FEATURES_OBSERVED", "features": features}
+
+
+def historical_source_provenance(repo, path, fingerprints, references, *, max_revisions=512,
+                                 worker_review=False):
     """Match retained source fingerprints to local Git blobs, not deployments.
 
     Traverse only explicit, resolved reference histories. Report incomplete
@@ -192,6 +224,7 @@ def historical_source_provenance(repo, path, fingerprints, references, *, max_re
     limited = len(revisions) > max_revisions
     revisions = revisions[:max_revisions]
     cache, matches = {}, {d: [] for d in wanted}
+    source_reviews = {}
     unavailable, checked = 0, 0
     remaining_bytes = 128 * 1024 * 1024
     for revision in revisions:
@@ -215,6 +248,8 @@ def historical_source_provenance(repo, path, fingerprints, references, *, max_re
                     continue
                 remaining_bytes -= size
                 cache[oid] = hashlib.sha256(raw).hexdigest()
+                if worker_review and cache[oid] in wanted and cache[oid] not in source_reviews:
+                    source_reviews[cache[oid]] = worker_source_features(raw)
             checked += 1
             digest = cache[oid]
             if digest in wanted:
@@ -230,7 +265,8 @@ def historical_source_provenance(repo, path, fingerprints, references, *, max_re
             "records": [{"source_sha256": d,
                          "state": "EXACT_GIT_SOURCE_MATCH" if matches[d] else (
                              "NO_MATCH_IN_SCANNED_HISTORY" if complete else "SOURCE_SEARCH_INCOMPLETE"),
-                         "matching_commits": matches[d], "deployment_identity_verified": False}
+                         "matching_commits": matches[d], "deployment_identity_verified": False,
+                         **({"worker_source_review": source_reviews[d]} if d in source_reviews else {})}
                         for d in sorted(wanted)],
             "execution_verified": False, "settlement_authorized": False,
             "cleanup_authorized": False, "automatic_retry": False}
@@ -251,7 +287,10 @@ def main():
     parser.add_argument("--historical-source-path")
     parser.add_argument("--historical-source-digest", action="append", default=[])
     parser.add_argument("--history-limit", type=int, default=512)
+    parser.add_argument("--worker-source-review", action="store_true")
     args = parser.parse_args()
+    if args.worker_source_review and not args.historical_source_path:
+        parser.error("worker source review requires historical source mode")
     records = []
     if args.manifest:
         manifest = json.loads(Path(args.manifest).read_text())
@@ -263,7 +302,8 @@ def main():
             parser.error("historical source mode uses explicit references")
         report = historical_source_provenance(
             args.repository, args.historical_source_path, args.historical_source_digest,
-            [args.target, *args.reference], max_revisions=args.history_limit)
+            [args.target, *args.reference], max_revisions=args.history_limit,
+            worker_review=args.worker_source_review)
     else:
         report = observe(args.repository, args.target, args.reference,
                          discover=args.discover, records=records, snapshot_dir=args.snapshot_dir)
