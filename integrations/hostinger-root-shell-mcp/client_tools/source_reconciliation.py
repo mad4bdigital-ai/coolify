@@ -2,6 +2,7 @@
 """Read-only Git source reconciliation; observations never authorize cleanup."""
 import argparse
 import ast
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -333,6 +334,109 @@ def historical_evidence_compatibility(repo, path, observations, references, *, m
             "automatic_retry": False}
 
 
+def _deployment_time(value):
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError("invalid_deployment_timestamp")
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("deployment_timestamp_requires_offset")
+    return stamp.astimezone(timezone.utc)
+
+
+def deployment_source_candidates(repo, path, manifest):
+    """Correlate observed deployment windows, never attest runtime identity."""
+    import re
+    relative = PurePosixPath(path)
+    if (not path or relative.is_absolute() or ".." in relative.parts
+            or str(relative) != path or path == "." or "\x00" in path):
+        raise ValueError("invalid_history_path")
+    application = manifest["application_uuid"]
+    if not isinstance(application, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", application):
+        raise ValueError("invalid_application_identity")
+    jobs, deployments = manifest["jobs"], manifest["deployments"]
+    if not isinstance(jobs, list) or not isinstance(deployments, list) or len(jobs) > 4096 or len(deployments) > 4096:
+        raise ValueError("invalid_deployment_manifest")
+    seen, timeline = set(), []
+    for item in deployments:
+        identity, revision = item["deployment_uuid"], item["commit"]
+        if (item["application_uuid"] != application or not isinstance(identity, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity) or identity in seen
+                or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+            raise ValueError("invalid_or_duplicate_deployment")
+        seen.add(identity)
+        start = _deployment_time(item["created_at"])
+        end = _deployment_time(item["finished_at"]) if item.get("finished_at") else None
+        status = item["status"]
+        if not isinstance(status, str) or not status or (end and end < start) or (status == "finished" and end is None):
+            raise ValueError("invalid_deployment_interval")
+        timeline.append((start, end, item))
+    cache, records, counts, seen = {}, [], {}, set()
+    remaining = 128 * 1024 * 1024
+    for row in jobs:
+        identity = row["job_id"]
+        if (row["application_uuid"] != application or not isinstance(identity, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", identity) or identity in seen):
+            raise ValueError("invalid_or_duplicate_deployment_job")
+        seen.add(identity)
+        started = _deployment_time(row["started_at"])
+        ended = _deployment_time(row["finished_at"]) if row.get("finished_at") else None
+        if ended and ended < started:
+            raise ValueError("invalid_job_interval")
+        prior = [x for x in timeline if x[2]["status"] == "finished" and x[1] <= started]
+        baseline = max((x[1] for x in prior), default=None)
+        # A deployment's finish timestamp is not its activation timestamp.
+        candidates = [x for x in timeline if x[0] <= started and
+                      (baseline is None or x[1] is None or x[1] >= baseline)]
+        candidates.sort(key=lambda x: (x[0], x[2]["deployment_uuid"]))
+        candidate_count = len(candidates)
+        limited = candidate_count > 128
+        candidates = candidates[:128]
+        groups, unavailable = {}, []
+        for _, _, item in candidates:
+            revision = item["commit"]
+            if revision not in cache:
+                cache[revision] = None
+                try:
+                    if commit(repo, revision) != revision:
+                        raise ValueError("source_commit_mismatch")
+                    entry = git(repo, "--literal-pathspecs", "ls-tree", "-z", revision, "--", path)
+                    meta, name = entry.rstrip(b"\0").split(b"\t", 1)
+                    mode, kind, oid = meta.decode().split()
+                    if os.fsdecode(name) != path or kind != "blob" or mode not in ("100644", "100755"):
+                        raise ValueError("source_not_regular")
+                    size = int(git(repo, "cat-file", "-s", oid))
+                    if not 0 <= size <= min(remaining, 16 * 1024 * 1024):
+                        raise ValueError("source_budget")
+                    raw = git(repo, "cat-file", "blob", oid)
+                    if len(raw) != size:
+                        raise ValueError("source_size_mismatch")
+                    remaining -= size
+                    cache[revision] = (oid, hashlib.sha256(raw).hexdigest())
+                except (OSError, subprocess.CalledProcessError, ValueError, UnicodeError):
+                    pass
+            match = cache[revision]
+            if match is None:
+                unavailable.append(revision)
+                continue
+            oid, digest = match
+            group = groups.setdefault(oid, {"blob": oid, "candidate_source_sha256": digest, "deployments": []})
+            group["deployments"].append({k: item[k] for k in ("deployment_uuid", "commit", "status")})
+        state = ("INSUFFICIENT_TIMELINE" if baseline is None else "SOURCE_SEARCH_INCOMPLETE" if unavailable or limited
+                 else "SINGLE_SOURCE_CANDIDATE" if len(groups) == 1 else "AMBIGUOUS_SOURCE_CANDIDATES"
+                 if groups else "NO_SOURCE_CANDIDATE")
+        counts[state] = counts.get(state, 0) + 1
+        records.append({"job_id": identity, "state": state, "source_candidates": list(groups.values()),
+                        "started_at": started.isoformat(), "recorded_finished_at": ended.isoformat() if ended else None,
+                        "candidate_deployment_count": candidate_count, "candidate_limit_reached": limited,
+                        "unavailable_commits": sorted(set(unavailable)), "source_identity_verified": False,
+                        "recorded_finish_is_execution_end_verified": False, "execution_verified": False,
+                        "settlement_authorized": False})
+    return {"contract": "registry.deployment-source-candidates.v1", "application_uuid": application,
+            "scope": "caller_supplied_deployment_timeline", "timeline_completeness_verified": False,
+            "counts": counts, "records": records, "deployment_count": len(timeline),
+            "runtime_identity_verified": False, "automatic_retry": False, "settlement_authorized": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository")
@@ -350,6 +454,7 @@ def main():
     parser.add_argument("--history-limit", type=int, default=512)
     parser.add_argument("--worker-source-review", action="store_true")
     parser.add_argument("--historical-evidence-manifest")
+    parser.add_argument("--deployment-source-manifest")
     args = parser.parse_args()
     if args.worker_source_review and not args.historical_source_path:
         parser.error("worker source review requires historical source mode")
@@ -357,7 +462,12 @@ def main():
     if args.manifest:
         manifest = json.loads(Path(args.manifest).read_text())
         records = manifest if isinstance(manifest, list) else manifest["records"]
-    if args.historical_evidence_manifest:
+    if args.deployment_source_manifest:
+        if not args.historical_source_path or args.historical_evidence_manifest or args.historical_source_digest or args.discover or args.manifest or args.snapshot_dir or args.worker_source_review:
+            parser.error("deployment source mode requires source path and explicit manifest")
+        report = deployment_source_candidates(args.repository, args.historical_source_path,
+            json.loads(Path(args.deployment_source_manifest).read_text()))
+    elif args.historical_evidence_manifest:
         if not args.historical_source_path or args.historical_source_digest or args.discover or args.manifest or args.snapshot_dir:
             parser.error("historical evidence mode requires source path and explicit references")
         evidence = json.loads(Path(args.historical_evidence_manifest).read_text())

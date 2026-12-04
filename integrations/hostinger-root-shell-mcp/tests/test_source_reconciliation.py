@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client_tools"))
 from source_reconciliation import (observe, classify, line_evidence,
                                    historical_source_provenance, worker_source_features,
-                                   historical_evidence_compatibility)
+                                   historical_evidence_compatibility, deployment_source_candidates)
 from checkpoint_writer import publish
 
 
@@ -177,6 +177,52 @@ class SourceReconciliation(unittest.TestCase):
         self.assertTrue(all(not x["execution_verified"] for x in report["records"]))
         with self.assertRaises(ValueError):
             historical_evidence_compatibility(self.repo, "worker.py", [rows[0], rows[0]], ["HEAD"])
+
+    def test_deployment_source_candidates_preserve_ambiguity(self):
+        first = self.old
+        second = self.git("rev-parse", "HEAD").strip()
+        self.git("commit", "--allow-empty", "-qm", "same source")
+        third = self.git("rev-parse", "HEAD").strip()
+        def dep(n, revision, start, end, status="finished"):
+            return {"application_uuid": "app-one", "deployment_uuid": f"deploy-{n}",
+                    "commit": revision, "status": status,
+                    "created_at": f"2026-12-01T00:{start}:00Z",
+                    "finished_at": f"2026-12-01T00:{end}:00Z"}
+        def job(n, minute):
+            return {"application_uuid": "app-one", "job_id": format(n, "032x"),
+                    "started_at": f"2026-12-01T00:{minute}:30Z",
+                    "finished_at": "2026-12-01T01:00:00Z"}
+        manifest = {"application_uuid": "app-one",
+                    "deployments": [dep(1, first, "01", "02"),
+                                    dep(2, second, "04", "06"),
+                                    dep(3, third, "07", "09"),
+                                    dep(4, "f"*40, "11", "12", "failed")],
+                    "jobs": [job(1, "00"), job(2, "03"), job(3, "05"),
+                             job(4, "08"), job(5, "12")]}
+        report = deployment_source_candidates(self.repo, "edited.txt", manifest)
+        rows = report["records"]
+        self.assertEqual([x["state"] for x in rows],
+                         ["INSUFFICIENT_TIMELINE", "SINGLE_SOURCE_CANDIDATE",
+                          "AMBIGUOUS_SOURCE_CANDIDATES", "SINGLE_SOURCE_CANDIDATE",
+                          "SOURCE_SEARCH_INCOMPLETE"])
+        self.assertEqual(len(rows[3]["source_candidates"][0]["deployments"]), 2)
+        self.assertEqual(rows[3]["source_candidates"][0]["candidate_source_sha256"],
+                         hashlib.sha256(b"new").hexdigest())
+        self.assertEqual(rows[4]["unavailable_commits"], ["f"*40])
+        self.assertFalse(report["timeline_completeness_verified"])
+        self.assertFalse(report["runtime_identity_verified"])
+        self.assertTrue(all(not x["source_identity_verified"] and not x["execution_verified"]
+                            and not x["settlement_authorized"] for x in rows))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        with self.assertRaises(ValueError):
+            deployment_source_candidates(self.repo, "edited.txt", {**manifest,
+                "jobs": [{**job(1, "03"), "application_uuid": "other"}]})
+        with self.assertRaises(ValueError):
+            deployment_source_candidates(self.repo, "edited.txt", {**manifest,
+                "jobs": [job(1, "03"), job(1, "05")]})
+        with self.assertRaises(ValueError):
+            deployment_source_candidates(self.repo, "edited.txt", {**manifest,
+                "jobs": [{**job(1, "03"), "started_at": "2026-12-01T00:03:30"}]})
 
     def test_no_source_mutation(self):
         before = self.git("status", "--porcelain")
