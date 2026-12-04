@@ -6002,13 +6002,54 @@ def _historical_settlement_eligibility(row):
     return {**base, "state": "ADDITIONAL_ACCEPTANCE_EVIDENCE_REQUIRED", "next_action": "discover_acceptance_evidence"}
 
 
+def _historical_interrupted_worker_review(directory, data):
+    """Explain evidence debt independently of remote effect and accounting.
+
+    Neither a PID marker nor a different namespace proves worker or child
+    retirement. This projection is deliberately not a settlement certificate.
+    """
+    observation = _observe_local_worker(directory, data)["state"]
+    marker_states = {}
+    for name in ("worker.pid", "child.pid"):
+        try:
+            info = (directory / name).lstat()
+            marker_states[name] = "PRESENT" if stat.S_ISREG(info.st_mode) else "INVALID"
+        except FileNotFoundError:
+            marker_states[name] = "MISSING"
+        except OSError:
+            marker_states[name] = "UNAVAILABLE"
+    if observation == "IDENTITY_CONFLICT" or "INVALID" in marker_states.values():
+        state = "IDENTITY_INTEGRITY_REVIEW"
+    elif observation == "IDENTITY_UNAVAILABLE":
+        state = "LEGACY_WORKER_IDENTITY_REQUIRED"
+    elif observation == "DIFFERENT_PROCESS_CONTEXT":
+        state = "CROSS_NAMESPACE_EVIDENCE_REQUIRED"
+    elif observation == "MATCHED_WORKER_OBSERVED":
+        state = "LOCAL_WORKER_ACTIVE"
+    elif observation in ("RECORDED_WORKER_NOT_OBSERVED", "IDENTITY_NOT_MATCHED", "MATCHED_ZOMBIE"):
+        state = "LOCAL_CHILD_AND_STREAM_EVIDENCE_REQUIRED"
+    else:
+        state = "WORKER_OBSERVATION_UNAVAILABLE"
+    return {"contract": "registry.historical-interrupted-worker-review.v1",
+            "state": state, "worker_observation": observation,
+            "marker_states": marker_states,
+            "worker_retirement_verified": False, "local_child_cleanup_verified": False,
+            "local_streams_drained": False, "local_reservation_release_authorized": False,
+            "remote_execution_verified": False, "automatic_retry": False}
+
+
 def _historical_reservation_review(rows):
     """Aggregate existing accounting decisions without redefining eligibility."""
     reasons = {}
     seen = set()
     complete = True
     retained = 0
+    interrupted = {}
     for row in rows:
+        worker_review = row.get("interrupted_worker_review")
+        if isinstance(worker_review, dict) and isinstance(worker_review.get("state"), str):
+            state = worker_review["state"]
+            interrupted[state] = interrupted.get(state, 0) + 1
         job_id = row.get("job_id")
         accounting = row.get("local_reservation_accounting", {})
         state = accounting.get("state")
@@ -6038,6 +6079,7 @@ def _historical_reservation_review(rows):
             "retained_storage_bytes": sum(g["storage_bytes"] for g in reasons.values()),
             "retained_memory_bytes": sum(g["memory_bytes"] for g in reasons.values()),
             "groups": [reasons[key] for key in sorted(reasons)],
+            "interrupted_worker_review_counts": interrupted,
             "release_performed": False, "release_authorized": False,
             "remote_execution_verified": False, "automatic_retry": False}
 
@@ -6229,7 +6271,12 @@ def _historical_evidence_rows(*, verification_requests=None):
             if (isinstance(instance, str) and len(instance) == 32
                     and all(c in "0123456789abcdef" for c in instance)):
                 admission_instances[directory.name] = instance
+            accounting = _historical_reservation_accounting(directory, read_scope=read_scope)
+            interrupted = (_historical_interrupted_worker_review(directory, data)
+                           if accounting["reason"] == "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT"
+                           else None)
             rows.append({"job_id": directory.name, "execution_state": execution,
+                         **({"interrupted_worker_review": interrupted} if interrupted else {}),
                          "receipt_state": receipt, "issues": issues,
                          "historical_batch_binding": binding,
                          "remote_receipt_state": remote_receipt,
@@ -6241,7 +6288,7 @@ def _historical_evidence_rows(*, verification_requests=None):
                          "failure_observation": evidence.get("failure_observation", "UNDETERMINED"),
                          "worker_failure_observation": _project_worker_failure(data),
                          "local_reservation_observation": data.get("local_reservation_observation", {"state": "UNOBSERVED"}),
-                         "local_reservation_accounting": _historical_reservation_accounting(directory, read_scope=read_scope),
+                         "local_reservation_accounting": accounting,
                          "local_streams_drained": evidence.get("local_streams_drained") is True,
                          "local_worker_observation": (data.get("local_worker_observation") or {}).get("state", "UNOBSERVED"),
                          "tracked_process_observation": tracking,
@@ -7098,13 +7145,33 @@ def _observe_local_worker(directory, data):
         if (recorded["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                 or recorded["pid_namespace"] != os.readlink("/proc/self/ns/pid")):
             return {**base, "state": "DIFFERENT_PROCESS_CONTEXT"}
+    except (OSError, ValueError, TypeError, IndexError):
+        # Missing context or a disappearing marker is not worker absence.
+        return {**base, "state": "OBSERVATION_UNAVAILABLE"}
+    try:
         identity, process_state = _worker_identity(recorded["pid"])
         if identity != recorded:
             return {**base, "state": "IDENTITY_NOT_MATCHED"}
         return {**base, "state": "MATCHED_ZOMBIE" if process_state in ("Z", "X", "x")
                 else "MATCHED_WORKER_OBSERVED"}
     except FileNotFoundError:
-        return {**base, "state": "RECORDED_WORKER_NOT_OBSERVED"}
+        try:
+            if (recorded["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    or recorded["pid_namespace"] != os.readlink("/proc/self/ns/pid")):
+                return {**base, "state": "DIFFERENT_PROCESS_CONTEXT"}
+            (Path("/proc") / str(recorded["pid"])).lstat()
+        except FileNotFoundError:
+            # Recheck context separately: a missing procfs context must not
+            # be classified as a retired worker.
+            try:
+                if (recorded["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                        and recorded["pid_namespace"] == os.readlink("/proc/self/ns/pid")):
+                    return {**base, "state": "RECORDED_WORKER_NOT_OBSERVED"}
+            except OSError:
+                pass
+        except (OSError, ValueError, TypeError):
+            pass
+        return {**base, "state": "OBSERVATION_UNAVAILABLE"}
     except (OSError, ValueError, TypeError, IndexError):
         return {**base, "state": "OBSERVATION_UNAVAILABLE"}
 

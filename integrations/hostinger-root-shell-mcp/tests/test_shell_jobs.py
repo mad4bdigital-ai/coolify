@@ -3390,6 +3390,39 @@ class DurableJobTests(unittest.TestCase):
             self.assertIn(command, candidates)
             remote.assert_not_called()
 
+    def test_interrupted_worker_review_keeps_context_and_child_evidence_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            (job / "child.pid").write_text("123")
+            data = {"job_id": job.name}
+            for observed, expected in (
+                    ("IDENTITY_UNAVAILABLE", "LEGACY_WORKER_IDENTITY_REQUIRED"),
+                    ("DIFFERENT_PROCESS_CONTEXT", "CROSS_NAMESPACE_EVIDENCE_REQUIRED"),
+                    ("RECORDED_WORKER_NOT_OBSERVED", "LOCAL_CHILD_AND_STREAM_EVIDENCE_REQUIRED"),
+                    ("MATCHED_WORKER_OBSERVED", "LOCAL_WORKER_ACTIVE")):
+                with patch.object(shell_jobs, "_observe_local_worker", return_value={"state": observed}):
+                    review = shell_jobs._historical_interrupted_worker_review(job, data)
+                self.assertEqual(review["state"], expected)
+                self.assertEqual(review["marker_states"]["child.pid"], "PRESENT")
+                self.assertFalse(review["local_reservation_release_authorized"])
+                self.assertFalse(review["worker_retirement_verified"])
+            (job / "worker.pid").symlink_to(job / "child.pid")
+            self.assertEqual(shell_jobs._historical_interrupted_worker_review(job, data)["state"],
+                             "IDENTITY_INTEGRITY_REVIEW")
+
+    def test_missing_proc_context_is_not_worker_absence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            data = {"job_id": job.name, "worker_identity": identity}
+            with patch.object(Path, "read_text", side_effect=FileNotFoundError), \
+                    patch.object(shell_jobs, "_worker_identity") as worker:
+                self.assertEqual(shell_jobs._observe_local_worker(job, data)["state"],
+                                 "OBSERVATION_UNAVAILABLE")
+                worker.assert_not_called()
+
     def test_historical_reservation_review_uses_existing_accounting_without_release(self):
         row = {"job_id": "a"*32, "local_reservation_accounting": {
             "state": "RETAINED", "reason": "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT",
