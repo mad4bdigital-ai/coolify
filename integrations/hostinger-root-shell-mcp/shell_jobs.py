@@ -5188,21 +5188,20 @@ def _historical_canonical_argument(value, start):
     """Decode only a canonical shlex.quote token, without evaluating shell."""
     if start >= len(value) or value[start] != "'":
         return None
-    parts = []
     separator = shlex.quote("'")[1:-1]
     offset = start + 1
     while True:
         end = value.find("'", offset)
         if end < 0:
             return None
-        parts.append(value[offset:end])
         if not value.startswith(separator, end):
             break
-        parts.append("'")
         offset = end + len(separator)
     if end + 1 < len(value) and value[end+1] not in " ;&|)\n\t":
         return None
-    decoded = "".join(parts)
+    # Decode in one bounded string operation instead of retaining a Python
+    # object for every quote in a potentially multi-megabyte input.
+    decoded = value[start+1:end].replace(separator, "'")
     return decoded if shlex.quote(decoded) == value[start:end+1] else None
 
 
@@ -6059,9 +6058,10 @@ def _historical_legacy_evidence(directory, row):
             raise ValueError("historical_argv_unavailable")
         size = _ssh_argument_size_observation(argv)
         # Preserve the association even if bounded lexical work is exhausted.
-        lexical_bounded = True
+        lexical_bounded = (size is None or size["largest_argument_bytes"] <= 2 * 1024 * 1024
+                           or bool(_historical_large_wrapper_candidates(argv[-1])))
         try:
-            candidates = _historical_shell_candidates(payload)
+            candidates = _historical_shell_candidates(payload) if lexical_bounded else set()
         except ValueError:
             lexical_bounded, candidates = False, set()
         timeout = payload.get("timeout")
