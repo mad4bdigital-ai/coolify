@@ -3226,6 +3226,29 @@ class DurableJobTests(unittest.TestCase):
             with self.assertRaises(shell_jobs.BatchError):
                 shell_jobs._load_batch_manifest(batch_id)
 
+    def test_historical_shell_candidates_keep_quoted_argument_separate_from_terminator(self):
+        import shlex
+        original = "printf 'quoted; value'"
+        wrapped = "if bash -lc " + shlex.quote(original) + "; then true; fi"
+        candidates = shell_jobs._historical_shell_candidates({"argv": ["ssh", "root@fixture", wrapped]})
+        self.assertIn(original, candidates)
+        self.assertNotIn(original + ";", candidates)
+
+    def test_historical_reservation_review_uses_existing_accounting_without_release(self):
+        row = {"job_id": "a"*32, "local_reservation_accounting": {
+            "state": "RETAINED", "reason": "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT",
+            "storage_reservation_bytes": 8388608, "memory_reservation_bytes": 0}}
+        released = {"job_id": "b"*32, "local_reservation_accounting": {
+            "state": "NOT_RESERVED", "reason": "LOCAL_DRAIN_AVAILABLE",
+            "storage_reservation_bytes": 0, "memory_reservation_bytes": 0}}
+        review = shell_jobs._historical_reservation_review([row, released])
+        self.assertEqual(review["retained_job_count"], 1)
+        self.assertEqual(review["retained_storage_bytes"], 8388608)
+        self.assertFalse(review["release_authorized"])
+        self.assertFalse(review["release_performed"])
+        self.assertEqual(shell_jobs._historical_reservation_review([row, row])["state"],
+                         "INCOMPLETE_ACCOUNTING_REVIEW")
+
     def test_legacy_evidence_adapter_binds_retained_input_without_claim_release(self):
         import hashlib
         import shlex

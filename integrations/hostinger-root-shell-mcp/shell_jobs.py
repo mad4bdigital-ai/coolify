@@ -4962,7 +4962,12 @@ def _historical_shell_candidates(payload):
         following = []
         for value in frontier:
             try:
-                tokens = shlex.split(value)
+                # Shell punctuation immediately following a quoted argument
+                # is a separate token (not part of the retained program).
+                lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                tokens = list(lexer)
             except ValueError:
                 continue
             for i in range(len(tokens) - 2):
@@ -5556,6 +5561,46 @@ def _historical_settlement_eligibility(row):
     if row.get("next_evidence_route") == "evidence_gap_review":
         return {**base, "state": "ORIGINAL_EVIDENCE_GAP_REVIEW", "next_action": "review_original_evidence_gap"}
     return {**base, "state": "ADDITIONAL_ACCEPTANCE_EVIDENCE_REQUIRED", "next_action": "discover_acceptance_evidence"}
+
+
+def _historical_reservation_review(rows):
+    """Aggregate existing accounting decisions without redefining eligibility."""
+    reasons = {}
+    seen = set()
+    complete = True
+    retained = 0
+    for row in rows:
+        job_id = row.get("job_id")
+        accounting = row.get("local_reservation_accounting", {})
+        state = accounting.get("state")
+        reason = accounting.get("reason")
+        storage = accounting.get("storage_reservation_bytes")
+        memory = accounting.get("memory_reservation_bytes")
+        if (not isinstance(job_id, str) or job_id in seen
+                or state not in ("RETAINED", "NOT_RESERVED")
+                or not isinstance(reason, str) or not reason
+                or any(type(n) is not int or n < 0 for n in (storage, memory))
+                or (state == "NOT_RESERVED" and (storage or memory))):
+            complete = False
+            continue
+        seen.add(job_id)
+        if state == "RETAINED":
+            retained += 1
+        key = (state, reason)
+        group = reasons.setdefault(key, {"state": state, "reason": reason,
+                                        "job_count": 0, "storage_bytes": 0, "memory_bytes": 0})
+        group["job_count"] += 1
+        group["storage_bytes"] += storage
+        group["memory_bytes"] += memory
+    return {"contract": "registry.historical-reservation-review.v1",
+            "scope": "complete_observed_unresolved_projection",
+            "state": "OBSERVED" if complete else "INCOMPLETE_ACCOUNTING_REVIEW",
+            "job_count": len(seen), "retained_job_count": retained,
+            "retained_storage_bytes": sum(g["storage_bytes"] for g in reasons.values()),
+            "retained_memory_bytes": sum(g["memory_bytes"] for g in reasons.values()),
+            "groups": [reasons[key] for key in sorted(reasons)],
+            "release_performed": False, "release_authorized": False,
+            "remote_execution_verified": False, "automatic_retry": False}
 
 
 def _historical_learning_review(rows):
@@ -6560,7 +6605,8 @@ def historical_evidence_page(after="", limit=100, snapshot="", *, _verification_
             "snapshot": token, "snapshot_consistent": not after or bool(snapshot),
             "snapshot_total": len(first),
             "verification_grouping": _historical_verification_groups(page),
-            "historical_learning_review": _historical_learning_review(first)}
+            "historical_learning_review": _historical_learning_review(first),
+            "historical_reservation_review": _historical_reservation_review(first)}
 
 
 

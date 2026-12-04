@@ -646,3 +646,13 @@ variants are checked against a retained digest; no command is evaluated or
 returned. Missing digests and interrupted receipts remain unconfirmed.
 Reservation and process observations remain advisory and independent of
 historical acceptance. No claim release, retry or effect inference occurs.
+
+
+### Historical reservation accounting review and receipt wrapper parsing
+
+The historical snapshot aggregates the existing reservation disposition by
+reason, counts unique job IDs and reports retained storage and memory bytes.
+The projection does not change the existing accounting decision or authorize
+release. Legacy receipt wrappers use punctuation-aware lexical discovery so
+a shell terminator following a quoted argument is not mistaken for part of
+the pre-wrapper SSH intent. Exact digest comparison remains required.
