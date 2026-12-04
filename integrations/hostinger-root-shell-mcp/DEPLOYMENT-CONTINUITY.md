@@ -656,3 +656,14 @@ The projection does not change the existing accounting decision or authorize
 release. Legacy receipt wrappers use punctuation-aware lexical discovery so
 a shell terminator following a quoted argument is not mistaken for part of
 the pre-wrapper SSH intent. Exact digest comparison remains required.
+
+
+### Exact E2BIG pre-child failure qualification
+
+Live historical review identified a retained worker-runtime failure at
+spawn_ssh_child with errno E2BIG and child_started=false. This is a local
+pre-exec argument/environment size error, not a remote shell exit. The
+existing pre-child settlement classifier now recognizes this errno, while
+retaining all exact status/receipt binding, absent child marker, same boot
+and PID namespace, and positive worker retirement requirements. No remote
+execution success, automatic retry, or cross-generation retirement is inferred.

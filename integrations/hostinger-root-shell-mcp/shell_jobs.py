@@ -440,8 +440,11 @@ def _local_settlement_binding(directory, metadata, receipt):
     if not post_child:
         if observation["stage"] not in ("resolve_ssh_argv", "spawn_ssh_child"):
             return None
+        # E2BIG is a pre-exec argument/environment size rejection from
+        # Popen, not an SSH exit. Keep the same child-marker and exact
+        # local worker retirement requirements as other spawn failures.
         if observation["stage"] == "spawn_ssh_child" and observation["errno_name"] not in (
-                "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC"):
+                "EMFILE", "ENFILE", "EAGAIN", "ENOMEM", "ENOENT", "EACCES", "ENOEXEC", "E2BIG"):
             return None
     elif observation["stage"] in ("resolve_ssh_argv", "spawn_ssh_child"):
         return None

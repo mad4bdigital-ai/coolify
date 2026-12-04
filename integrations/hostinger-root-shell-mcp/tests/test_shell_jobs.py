@@ -2929,6 +2929,36 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", metadata)
                 self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
+    def test_e2big_spawn_failure_uses_existing_exact_pre_child_settlement(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity, _ = shell_jobs._worker_identity(os.getpid())
+            metadata = {"job_id": job.name, "state": "running", "worker_identity": identity}
+            shell_jobs._write(job / "status.json", metadata)
+            receipt = {"state": "failed", "failure_stage": "worker_runtime",
+                       "local_worker_exit_verified": False,
+                       "worker_failure_observation": shell_jobs._worker_failure_observation(
+                           OSError(errno.E2BIG, "fixture"), "spawn_ssh_child", False)}
+            shell_jobs._publish_result(job, receipt)
+            original = (job / "result.json").read_bytes()
+            self.assertEqual(shell_jobs.local_settlement_tick(1)["eligible"], 0)
+            with patch.object(shell_jobs, "_observe_local_worker",
+                              return_value={"state": "RECORDED_WORKER_NOT_OBSERVED"}):
+                (job / "child.pid").write_text("123")
+                self.assertEqual(shell_jobs.local_settlement_tick(1)["eligible"], 0)
+                (job / "child.pid").unlink()
+                shell_jobs._write(job / "status.json", {**metadata, "worker_identity": {
+                    **identity, "pid_namespace": "different"}})
+                self.assertEqual(shell_jobs.local_settlement_tick(1)["eligible"], 0)
+                shell_jobs._write(job / "status.json", metadata)
+                self.assertEqual(shell_jobs.local_settlement_tick(1)["eligible"], 1)
+                self.assertEqual(shell_jobs.local_settlement_tick(1, True)["persisted"], 1)
+            self.assertEqual((job / "result.json").read_bytes(), original)
+            self.assertEqual(shell_jobs.status(job.name)["execution_evidence"]["execution_state"], "UNKNOWN")
+            self.assertFalse((job / "local-drain.json").exists())
+
     def test_persisted_pre_child_settlement_survives_context_change_and_rejects_tampering(self):
         import errno
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
