@@ -692,3 +692,14 @@ comparisons, candidate fence and remote inventory limits remain unchanged.
 The large-store fixture exercises 7000 entries and the final page. This is
 bounded local qualification, not a persistent cross-call cursor or a remote
 settlement certificate; no release authorization or new scheduler is added.
+
+
+### Legacy SSH deployment connection discovery
+
+The read-only MCP discovery tool groups retained legacy root SSH requests by
+exact connection-argument digest, validates receipt invocation and intent
+bindings, and reports missing or unbound receipts and incomplete records.
+It uses the bounded local inventory and compares two projections. A valid
+receipt anchor is only a candidate for a later scoped observation, not a
+remote inventory, host-equivalence claim or deployment authorization. The
+existing systemd inventory and hold-only transaction contracts are unchanged.

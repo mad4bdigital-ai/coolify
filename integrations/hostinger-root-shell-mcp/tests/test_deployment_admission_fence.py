@@ -647,6 +647,40 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertEqual(changed["reason"], "inventory_snapshot_changed")
             self.assertEqual(remote.call_count, 1)
 
+    def test_legacy_connection_discovery_keeps_missing_receipts_and_conflicts_visible(self):
+        ids = ["1"*32, "2"*32, "3"*32, "4"*32]
+        records = {}
+        for identity in ids:
+            directory = self.root / identity
+            directory.mkdir()
+            metadata = {"job_id": identity}
+            if identity != ids[2]:
+                metadata.update(legacy_receipt_invocation="5"*32, remote_intent_sha256="6"*64)
+            payload = {**metadata, "argv": ["ssh", "root@fixture", "fixture-command"]}
+            if identity == ids[3]:
+                payload["remote_intent_sha256"] = "7"*64
+            jobs._write(directory / "status.json", metadata)
+            jobs._write(directory / "input.json", payload)
+            records[identity] = {**metadata, "diagnostics": {"issues": []},
+                "execution_evidence": {"remote_receipt_state": "AVAILABLE" if identity == ids[0] else "MISSING",
+                                       "remote_invocation_id": "5"*32}}
+        with patch.object(jobs, "status", side_effect=lambda identity, **kw: records[identity]), \
+             patch.object(jobs.subprocess, "run") as remote:
+            report = jobs.legacy_deployment_connection_discovery()
+            self.assertEqual(report["state"], "INCOMPLETE_REVIEW")
+            self.assertTrue(report["snapshot_consistent"])
+            self.assertEqual(report["retained_connections"], 1)
+            group = report["groups"][0]
+            self.assertEqual(group["jobs"], 4)
+            self.assertEqual(group["receipt_available"], 1)
+            self.assertEqual(group["receipt_missing"], 1)
+            self.assertEqual(group["unbound_legacy_jobs"], 1)
+            self.assertEqual(group["identity_conflicts"], 1)
+            self.assertEqual(group["anchor_job_id"], ids[0])
+            self.assertFalse(report["deployment_authorized"])
+            self.assertNotIn("fixture-command", json.dumps(report))
+            remote.assert_not_called()
+
     def test_remote_connection_page_empty_and_fence_change_never_authorize(self):
         self.change("pause")
         report = jobs.deployment_remote_inventory_page(self.sha)

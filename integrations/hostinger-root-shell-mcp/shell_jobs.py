@@ -2734,6 +2734,105 @@ def observe_deployment_remote_inventory(candidate_sha, job_id):
         return {**base, "reason": "inventory_observation_unavailable"}
 
 
+def _legacy_deployment_connection_projection(names):
+    """Read retained root SSH associations, not live host or process state."""
+    from collections import Counter
+    counts = Counter()
+    groups = {}
+    budget = [_RELEASE_LOCAL_READ_BYTES]
+    for name in (name for page in _release_local_inventory_pages(names) for name in page):
+        if not _valid_fence_identity(name, 32):
+            continue
+        directory = ROOT / name
+        counts["jobs_seen"] += 1
+        try:
+            metadata = _historical_batch_json(directory, "status.json", budget)
+            if not isinstance(metadata, dict) or metadata.get("job_id") != name:
+                counts["identity_conflicts"] += 1
+                continue
+            if metadata.get("containment_backend") == "systemd":
+                counts["systemd_jobs"] += 1
+                continue
+            payload = _historical_batch_json(directory, "input.json", budget)
+            argv = payload.get("argv")
+            if (not isinstance(argv, list) or len(argv) < 3
+                    or not all(isinstance(arg, str) for arg in argv)
+                    or argv[0] != "ssh" or not argv[-2].startswith("root@")):
+                counts["other_jobs"] += 1
+                continue
+            key = _batch_request_digest(argv[:-1])
+            if key not in groups and len(groups) >= _RELEASE_INVENTORY_MAX_CONNECTIONS:
+                counts["connection_budget_exceeded"] += 1
+                continue
+            group = groups.setdefault(key, {"connection_binding_sha256": key, "jobs": 0,
+                "receipt_contract_jobs": 0, "unbound_legacy_jobs": 0,
+                "identity_conflicts": 0, "receipt_available": 0,
+                "receipt_missing": 0, "receipt_unconfirmed": 0,
+                "anchor_job_id": None, "anchor_evidence_sha256": None})
+            group["jobs"] += 1
+            if not _legacy_receipt_enabled(metadata) and not _legacy_receipt_enabled(payload):
+                group["unbound_legacy_jobs"] += 1
+                continue
+            if (not _legacy_receipt_enabled(metadata) or not _legacy_receipt_enabled(payload)
+                    or metadata["legacy_receipt_invocation"] != payload["legacy_receipt_invocation"]
+                    or metadata.get("legacy_receipt_store") != payload.get("legacy_receipt_store")
+                    or not _valid_fence_identity(payload.get("remote_intent_sha256"), 64)
+                    or metadata.get("remote_intent_sha256") != payload["remote_intent_sha256"]):
+                group["identity_conflicts"] += 1
+                counts["identity_conflicts"] += 1
+                continue
+            group["receipt_contract_jobs"] += 1
+            data = status(name, include_logs=False)
+            evidence = data["execution_evidence"]
+            receipt = evidence.get("remote_receipt_state")
+            if (receipt == "AVAILABLE" and data.get("job_id") == name
+                    and evidence.get("remote_invocation_id") == metadata["legacy_receipt_invocation"]):
+                group["receipt_available"] += 1
+                if not data["diagnostics"]["issues"] and group["anchor_job_id"] is None:
+                    group["anchor_job_id"] = name
+                    group["anchor_evidence_sha256"] = _batch_request_digest(evidence)
+            elif receipt == "MISSING":
+                group["receipt_missing"] += 1
+            else:
+                group["receipt_unconfirmed"] += 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            counts["unavailable_records"] += 1
+    return {"counts": dict(counts), "groups": [groups[key] for key in sorted(groups)]}
+
+
+def legacy_deployment_connection_discovery():
+    """Bounded double local observation; incomplete coverage is explicit."""
+    base = {"contract": "registry.legacy-deployment-connection-discovery.v1",
+            "state": "UNCONFIRMED", "snapshot_consistent": False,
+            "scope": "retained_legacy_root_ssh_associations_only",
+            "remote_observation_performed": False, "remote_settlement_verified": False,
+            "untracked_execution_excluded": False, "deployment_authorized": False,
+            "mutation_performed": False, "automatic_retry": False}
+    try:
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            root = os.fstat(fd)
+            names = _release_local_inventory_names(fd)
+            first = _legacy_deployment_connection_projection(names)
+            second = _legacy_deployment_connection_projection(names)
+            end = ROOT.lstat()
+            if (first != second or _release_local_inventory_names(fd) != names
+                    or (root.st_dev, root.st_ino, root.st_mtime_ns, root.st_ctime_ns) !=
+                       (end.st_dev, end.st_ino, end.st_mtime_ns, end.st_ctime_ns)):
+                return {**base, "reason": "legacy_inventory_changed"}
+            counts = first["counts"]
+            incomplete = any(counts.get(k, 0) for k in ("identity_conflicts",
+                             "unavailable_records", "connection_budget_exceeded"))
+            return {**base, **first, "state": "INCOMPLETE_REVIEW" if incomplete else "OBSERVED",
+                    "snapshot_consistent": True, "retained_connections": len(first["groups"]),
+                    "snapshot": _batch_request_digest({"root": [root.st_dev, root.st_ino],
+                                                       "names": names, "projection": first})}
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "reason": "legacy_inventory_unavailable"}
+
+
 def _deployment_connection_groups():
     """Discover exact saved transport groups, including groups without receipts."""
     bindings = _scope_inventory_local()

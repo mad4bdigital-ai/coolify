@@ -1010,6 +1010,13 @@ async def assess_registry_deployment_remote_connections(candidate_sha: str, afte
 
 
 @server.tool()
+async def discover_registry_legacy_deployment_connections() -> dict:
+    """Discover retained Legacy SSH receipt coverage; no SSH or release."""
+    from shell_jobs import legacy_deployment_connection_discovery
+    return await asyncio.to_thread(legacy_deployment_connection_discovery)
+
+
+@server.tool()
 def assess_registry_deployment_settlement(candidate_sha: str, after: str = "",
                                           limit: int = 100, snapshot: str = "") -> dict:
     """Inspect retained execution evidence against an exact paused candidate.
