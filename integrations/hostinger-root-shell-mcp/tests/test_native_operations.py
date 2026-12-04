@@ -49,6 +49,39 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private-value", json.dumps(selected))
         self.assertNotIn("transport_selection", native.inspect_request_contract({**REQUEST, "chunk_count": 0}))
 
+    async def test_inline_payload_measurement_and_deferred_artifact_inspection(self):
+        template = {"operation": "template_cas", "target_id": "fixture", "scope_id": "fixture:site",
+                    "post_id": 1, "expected_sha256": "1"*64,
+                    "replacement_sha256": hashlib.sha256(b"[]").hexdigest(), "value_base64": "W10="}
+        selected = native.inspect_request_contract(template)["transport_selection"]
+        self.assertEqual(selected["payload_observation"]["bytes"], 2)
+        self.assertTrue(selected["payload_observation"]["payload_digest_verified"])
+        self.assertFalse(selected["payload_observation"]["wire_size_verified"])
+        self.assertFalse(native.inspect_request_contract({**template, "replacement_sha256": "2"*64})[
+            "transport_selection"]["payload_observation"]["payload_digest_verified"])
+        self.assertEqual(native.inspect_request_contract({**template, "value_base64": "!"})[
+            "transport_selection"]["payload_observation"]["state"], "UNAVAILABLE")
+        row = native.inspect_request_contract(self.row_request())["transport_selection"]["payload_observation"]
+        self.assertGreater(row["bytes"], 0)
+        self.assertFalse(row["wire_size_verified"])
+        with patch.object(native, "deliver_artifact", new=AsyncMock()) as send:
+            artifact = native.inspect_request_contract(REQUEST)["transport_selection"]["payload_observation"]
+            send.assert_not_awaited()
+        self.assertEqual(artifact["state"], "EXECUTION_PREFLIGHT_REQUIRED")
+        self.assertNotIn("bytes", artifact)
+
+    async def test_artifact_receipt_preserves_observed_transfer_size(self):
+        result = {"contract": "mad4b.registry-streamed-file-transfer.v1",
+                  "state": "READBACK_VERIFIED", "sha256": DIGEST,
+                  "resumed_bytes": 3, "transferred_bytes": len(DATA) - 3}
+        with patch.object(native, "deliver_artifact", new=AsyncMock(return_value=result)):
+            receipt = await native.execute(REQUEST)
+        self.assertTrue(native.verified_receipt(REQUEST, receipt))
+        self.assertEqual(receipt["payload_observation"]["bytes"], len(DATA))
+        with patch.object(native, "deliver_artifact", new=AsyncMock(return_value={**result, "sha256": "0"*64})):
+            receipt = await native.execute(REQUEST)
+        self.assertNotIn("payload_observation", receipt)
+
     async def test_contract_inspection_reports_registered_missing_parameters(self):
         request = {k: v for k, v in REQUEST.items() if k != "filename"}
         request["private-extra-key"] = "private-value"

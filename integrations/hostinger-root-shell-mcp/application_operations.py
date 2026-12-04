@@ -3,6 +3,8 @@
 Registry owns dispatch and durable receipts. This module owns database
 and WordPress effect contracts and reuses existing enrolled transports.
 """
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -250,6 +252,27 @@ def historical_verification_routes(request):
     return routes
 
 
+def _row_payload_observation(request):
+    # These are the caller's fields only. Scope metadata is added by the
+    # transport after enrollment validation, so this is not the wire size.
+    fields = {"table": request["table"], "key": request["key"],
+              "operation": request["action"], "expected": request["expected"],
+              "values": request["values"]}
+    return {"state": "INLINE_SIZE_MEASURED", "bytes": len(json.dumps(fields).encode("utf-8")),
+            "basis": "serialized_row_request_fields", "wire_size_verified": False,
+            "payload_digest_verified": False}
+
+
+def _template_payload_observation(request):
+    try:
+        raw = base64.b64decode(request["value_base64"], validate=True)
+    except (ValueError, binascii.Error):
+        return {"state": "UNAVAILABLE", "reason": "invalid_base64"}
+    return {"state": "INLINE_SIZE_MEASURED", "bytes": len(raw),
+            "basis": "decoded_template_bytes", "wire_size_verified": False,
+            "payload_digest_verified": hashlib.sha256(raw).hexdigest() == request["replacement_sha256"]}
+
+
 def adapters():
     """Return trusted adapter definitions; no caller-supplied registration."""
     definitions = {
@@ -260,7 +283,8 @@ def adapters():
                      "transport": {"route": "scoped_row_stdin", "payload_carrier": "json",
                                    "remote_delivery": "ssh_stdin", "size_basis": "serialized_scoped_payload",
                                    "size_discovery": "existing_transport_preflight"}},
-            "validate": _validate_row, "execute": _execute_row},
+            "validate": _validate_row, "execute": _execute_row,
+                     "payload_observation": _row_payload_observation},
     }
     definitions["template_cas"] = {
         "spec": {"operation": "template_cas", "provider": "registry",
@@ -269,7 +293,8 @@ def adapters():
                  "transport": {"route": "scoped_template_stdin", "payload_carrier": "json",
                                "remote_delivery": "ssh_stdin", "size_basis": "decoded_template_bytes",
                                "size_discovery": "existing_transport_preflight"}},
-        "validate": _validate_template, "execute": _execute_template}
+        "validate": _validate_template, "execute": _execute_template,
+                 "payload_observation": _template_payload_observation}
     for _operation in ("database_import", "sql_execute"):
         definitions[_operation] = {
             "spec": {"operation": _operation, "provider": "registry",

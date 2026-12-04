@@ -90,8 +90,15 @@ async def _execute_artifact(request):
     result = await deliver_artifact(**{k: v for k, v in request.items() if k != "operation"})
     accepted = (isinstance(result, dict) and result.get("contract") == "mad4b.registry-streamed-file-transfer.v1"
                 and result.get("state") == "READBACK_VERIFIED" and result.get("sha256") == request["artifact_sha256"])
+    size_observation = {}
+    if accepted:
+        resumed, transferred = result.get("resumed_bytes"), result.get("transferred_bytes")
+        if type(resumed) is int and type(transferred) is int and min(resumed, transferred) >= 0:
+            size_observation = {"payload_observation": {"state": "VERIFIED_TRANSFER_SIZE",
+                "basis": "digest_verified_artifact", "bytes": resumed + transferred,
+                "resumed_bytes": resumed, "transferred_bytes": transferred}}
     return {"contract": CONTRACT, "operation": request["operation"], "target_id": request["target_id"],
-            "scope_id": request["scope_id"], "filename": request["filename"],
+            **size_observation, "scope_id": request["scope_id"], "filename": request["filename"],
             "expected_sha256": request["artifact_sha256"],
             "observed_sha256": request["artifact_sha256"] if accepted else None,
             "state": "VERIFIED" if accepted else "UNCONFIRMED", "automatic_retry": False}
@@ -350,12 +357,23 @@ def inspect_request_contract(request):
     except OSError:
         return {**base, **details, "state": "UNAVAILABLE", "reason": "validation_unavailable"}
     route = adapter["spec"].get("transport")
+    observe = adapter.get("payload_observation")
+    # Only inspect caller-provided inline data here. Artifact size requires
+    # the existing scoped execution preflight, not a new file-read capability.
+    payload = {"state": "EXECUTION_PREFLIGHT_REQUIRED" if route else "ADAPTER_MANAGED",
+               "basis": route.get("size_basis") if route else None}
+    if observe is not None:
+        try:
+            payload = observe(request)
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            payload = {"state": "UNAVAILABLE"}
     return {**base, **details, "state": "CONTRACT_VALIDATED",
             "transport_selection": {
                 "state": "REGISTERED_ROUTE_SELECTED" if route else "ADAPTER_MANAGED_ROUTE",
                 "route": route, "operation": request["operation"],
                 "basis": "validated_registered_operation",
                 "payload_size_verified": False,
+                "payload_observation": payload,
                 "authorization_verified": False, "execution_dispatched": False,
                 "fallback_selected": False, "automatic_retry": False},
             "authorization_verified": False}
