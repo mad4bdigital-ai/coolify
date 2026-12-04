@@ -2581,24 +2581,72 @@ def _parse_remote_scope_inventory(raw):
     return {"remote_boot_id": header[1].decode("ascii"), "units": units}
 
 
+# Bound complete inventory observations separately from per-page work.
+# A large store is not an incomplete store merely because it exceeds 2048 jobs.
+_RELEASE_LOCAL_NAME_LIMIT = 32768
+_RELEASE_LOCAL_NAME_BYTES = 8 * 1024 * 1024
+_RELEASE_LOCAL_READ_BYTES = 128 * 1024 * 1024
+_RELEASE_LOCAL_PAGE_SIZE = 256
+
+
+def _release_local_inventory_names(fd):
+    """Capture a bounded complete directory-name inventory or fail closed."""
+    def signature():
+        info = os.fstat(fd)
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+    initial = signature()
+    names = []
+    estimated = 0
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            name = entry.name
+            estimated += len(os.fsencode(name)) + 128
+            if len(names) >= _RELEASE_LOCAL_NAME_LIMIT or estimated > _RELEASE_LOCAL_NAME_BYTES:
+                raise ValueError("release_local_inventory_budget")
+            names.append(name)
+    if signature() != initial:
+        raise ValueError("release_local_inventory_changed")
+    return sorted(names)
+
+
+def _release_local_inventory_pages(names):
+    for offset in range(0, len(names), _RELEASE_LOCAL_PAGE_SIZE):
+        yield names[offset:offset + _RELEASE_LOCAL_PAGE_SIZE]
+
+
 def _scope_inventory_local(transport=None):
-    """Read retained systemd job bindings; no network discovery or key search."""
+    """Read complete retained systemd bindings in bounded local pages."""
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        root = os.fstat(fd)
+        names = _release_local_inventory_names(fd)
+        bindings = _scope_inventory_local_pages(names, transport)
+        current = ROOT.lstat()
+        if ((root.st_dev, root.st_ino) != (current.st_dev, current.st_ino)
+                or (root.st_mtime_ns, root.st_ctime_ns) != (current.st_mtime_ns, current.st_ctime_ns)
+                or _release_local_inventory_names(fd) != names):
+            raise ValueError("scope_inventory_changed")
+        return bindings
+    finally:
+        os.close(fd)
+
+
+def _scope_inventory_local_pages(names, transport):
     bindings = {}
-    count = 0
-    for directory in ROOT.iterdir():
-        count += 1
-        if count > 2048:
-            raise ValueError("scope_inventory_local_limit")
-        if not _valid_fence_identity(directory.name, 32):
+    budget = [_RELEASE_LOCAL_READ_BYTES]
+    for name in (name for page in _release_local_inventory_pages(names) for name in page):
+        if not _valid_fence_identity(name, 32):
             continue
+        directory = ROOT / name
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("scope_inventory_invalid_directory")
-        metadata = _read_evidence_json(directory / "status.json", None)
+        metadata = _historical_batch_json(directory, "status.json", budget)
         if metadata.get("job_id") != directory.name:
             raise ValueError("scope_inventory_invalid_identity")
         if metadata.get("containment_backend") != "systemd":
             continue
-        payload = _read_evidence_json(directory / "input.json", None)
+        payload = _historical_batch_json(directory, "input.json", budget)
         argv = payload.get("argv")
         if (payload.get("containment_backend") != "systemd"
                 or not _valid_fence_identity(payload.get("remote_intent_sha256"), 64)
@@ -6107,26 +6155,21 @@ def prepare_deployment_release(fence_id, candidate_sha, transaction_id, snapshot
             if (not fence or fence["fence_id"] != fence_id
                     or fence["candidate_sha"] != candidate_sha):
                 return {**base, "state": "FENCE_REQUIRED_OR_MISMATCH"}
-            # Bounded preparation; large inventories remain on the assessment path.
-            def markers():
-                direct = []
-                count = 0
-                with os.scandir(fd) as entries:
-                    for entry in entries:
-                        count += 1
-                        if count > 2048:
-                            raise ValueError("preparation_inventory_limit")
-                        if entry.name.startswith(_DIRECT_ADMISSION_PREFIX):
-                            direct.append(entry.name)
-                return sorted(direct)
+            # Keep the exact existing fence and two full evidence projections.
+            # Discover all names within a separate bounded inventory budget.
+            def markers(names):
+                return [name for page in _release_local_inventory_pages(names)
+                        for name in page if name.startswith(_DIRECT_ADMISSION_PREFIX)]
 
-            first_markers = markers()
+            first_names = _release_local_inventory_names(fd)
+            first_markers = markers(first_names)
             if first_markers:
                 return {**base, "state": "DIRECT_EXECUTION_OUTSTANDING"}
             first = _deployment_settlement_rows(fence)
             second = _deployment_settlement_rows(fence)
             end = ROOT.stat()
-            if (first != second or markers() != first_markers
+            last_names = _release_local_inventory_names(fd)
+            if (first != second or last_names != first_names or markers(last_names) != first_markers
                     or _read_deployment_fence() != fence
                     or (root.st_dev, root.st_ino) != (end.st_dev, end.st_ino)):
                 return {**base, "state": "SNAPSHOT_UNSTABLE"}

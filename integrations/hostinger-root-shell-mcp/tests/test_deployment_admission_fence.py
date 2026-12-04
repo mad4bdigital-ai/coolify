@@ -393,6 +393,42 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertEqual(remote.call_count, 4)
 
 
+    def test_release_local_inventory_exceeds_old_limit_with_complete_pages(self):
+        # Include the final page: a systemd identity beyond the old limit must
+        # not disappear, and a late direct marker must still block preparation.
+        count = 7000
+        for n in range(count):
+            directory = self.root / format(n, "032x")
+            directory.mkdir()
+            jobs._write(directory / "status.json", {"job_id": directory.name})
+        last = self.root / format(count - 1, "032x")
+        payload = {"containment_backend": "systemd", "remote_intent_sha256": "c"*64,
+                   "argv": ["ssh", "root@fixture", "fixture"]}
+        jobs._write(last / "status.json", {"job_id": last.name, "containment_backend": "systemd",
+                                          "remote_intent_sha256": "c"*64})
+        jobs._write(last / "input.json", payload)
+        bindings = jobs._scope_inventory_local()
+        self.assertEqual(set(bindings), {last.name})
+        self.assertEqual(bindings[last.name]["input_sha256"], jobs._batch_request_digest(payload))
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            names = jobs._release_local_inventory_names(fd)
+            pages = list(jobs._release_local_inventory_pages(names))
+            self.assertEqual(len(names), count)
+            self.assertEqual(sum(map(len, pages)), count)
+            self.assertTrue(all(len(page) <= jobs._RELEASE_LOCAL_PAGE_SIZE for page in pages))
+            with patch.object(jobs, "_RELEASE_LOCAL_NAME_LIMIT", 2048):
+                with self.assertRaisesRegex(ValueError, "release_local_inventory_budget"):
+                    jobs._release_local_inventory_names(fd)
+        finally:
+            os.close(fd)
+        self.change("pause")
+        marker = self.root / (jobs._DIRECT_ADMISSION_PREFIX + "f"*32)
+        marker.write_text("{}")
+        report = jobs.prepare_deployment_release(self.identity, self.sha, "d"*32, "e"*64)
+        self.assertEqual(report["state"], "DIRECT_EXECUTION_OUTSTANDING")
+        self.assertFalse(report["deployment_authorized"])
+
     def test_release_preparation_is_exact_persistent_and_hold_only(self):
         self.change("pause")
         snapshot = jobs.deployment_settlement_page(self.sha)["snapshot"]

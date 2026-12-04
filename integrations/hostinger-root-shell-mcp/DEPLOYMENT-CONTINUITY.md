@@ -679,3 +679,16 @@ partial and conflicting lifecycle events stay distinct. Service shutdown
 observation precedes final maintenance and is not worker retirement,
 container termination, remote completion, or reservation release authority.
 No extra journal or scheduler is introduced.
+
+
+### Bounded large-store deployment inventory
+
+Local release inventory and direct-marker discovery now use a shared complete
+name scan with 256-name processing pages, a 32768-entry ceiling and an 8 MiB
+estimated name budget. Systemd binding reads additionally share a 128 MiB
+serialized-input budget, with bounded no-follow regular-file reads. Changes
+in directory identity or observed names fail closed; existing full evidence
+comparisons, candidate fence and remote inventory limits remain unchanged.
+The large-store fixture exercises 7000 entries and the final page. This is
+bounded local qualification, not a persistent cross-call cursor or a remote
+settlement certificate; no release authorization or new scheduler is added.
