@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client_tools"))
-from source_reconciliation import observe, classify, line_evidence
+from source_reconciliation import observe, classify, line_evidence, historical_source_provenance
 from checkpoint_writer import publish
 
 
@@ -95,6 +95,33 @@ class SourceReconciliation(unittest.TestCase):
         self.assertEqual(publish(path, raw)["state"], "ALREADY_SAVED")
         self.assertEqual(publish(path, b'{}')["state"], "CONTENT_CONFLICT")
         self.assertEqual(path.read_bytes(), raw)
+
+    def test_historical_source_provenance_exact_and_bounded(self):
+        old = hashlib.sha256(b"old").hexdigest()
+        absent = hashlib.sha256(b"absent").hexdigest()
+        report = historical_source_provenance(self.repo, "edited.txt", [old, absent], ["HEAD"])
+        rows = {r["source_sha256"]: r for r in report["records"]}
+        self.assertEqual(rows[old]["state"], "EXACT_GIT_SOURCE_MATCH")
+        self.assertEqual(rows[old]["matching_commits"][0]["commit"], self.old)
+        self.assertFalse(rows[old]["deployment_identity_verified"])
+        self.assertEqual(rows[absent]["state"], "NO_MATCH_IN_SCANNED_HISTORY")
+        self.assertTrue(report["history_coverage_complete"])
+        self.assertFalse(report["settlement_authorized"])
+        limited = historical_source_provenance(self.repo, "edited.txt", [old], ["HEAD"], max_revisions=1)
+        self.assertTrue(limited["revision_limit_reached"])
+        self.assertEqual(limited["records"][0]["state"], "SOURCE_SEARCH_INCOMPLETE")
+        with self.assertRaises(ValueError):
+            historical_source_provenance(self.repo, "../edited.txt", [old], ["HEAD"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_historical_source_provenance_shallow_does_not_claim_absence(self):
+        shallow = self.root / "shallow"
+        subprocess.check_call(["git", "clone", "-q", "--depth=1", self.repo.as_uri(), str(shallow)])
+        old = hashlib.sha256(b"old").hexdigest()
+        report = historical_source_provenance(shallow, "edited.txt", [old], ["HEAD"])
+        self.assertTrue(report["shallow_repository"])
+        self.assertFalse(report["history_coverage_complete"])
+        self.assertEqual(report["records"][0]["state"], "SOURCE_SEARCH_INCOMPLETE")
 
     def test_no_source_mutation(self):
         before = self.git("status", "--porcelain")

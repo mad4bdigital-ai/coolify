@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 
 from checkpoint_writer import publish
@@ -13,7 +13,8 @@ from checkpoint_writer import publish
 def git(repo, *args):
     return subprocess.check_output(
         ["git", "-C", str(repo), *args],
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"},
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+             "GIT_NO_LAZY_FETCH": "1"},
     )
 
 
@@ -161,6 +162,80 @@ def observe(repo, target, references=(), *, discover=False, records=(), snapshot
             "required_checks_skipped": False, "cleanup_authorized": False}
 
 
+def historical_source_provenance(repo, path, fingerprints, references, *, max_revisions=512):
+    """Match retained source fingerprints to local Git blobs, not deployments.
+
+    Traverse only explicit, resolved reference histories. Report incomplete
+    coverage rather than fetching objects, executing source or guessing an
+    unmatched fingerprint. Matching commits describe content, not execution.
+    """
+    relative = PurePosixPath(path)
+    if (not path or relative.is_absolute() or ".." in relative.parts
+            or str(relative) != path or path == "." or "\x00" in path):
+        raise ValueError("invalid_history_path")
+    if type(max_revisions) is not int or not 1 <= max_revisions <= 4096:
+        raise ValueError("invalid_history_limit")
+    wanted = set(fingerprints)
+    if not wanted or len(wanted) > 256 or any(
+            not isinstance(d, str) or len(d) != 64 or any(c not in "0123456789abcdef" for c in d)
+            for d in wanted):
+        raise ValueError("invalid_source_fingerprints")
+    heads = sorted({commit(repo, ref) for ref in references})
+    if not heads or len(heads) > 128:
+        raise ValueError("invalid_history_references")
+    shallow = git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true"
+    # Include the reference tips as well as path changes. A match may be
+    # shared by several commits; it is never an exact deployed revision.
+    changes = git(repo, "--literal-pathspecs", "rev-list", "--full-history",
+                  "--max-count=" + str(max_revisions + 1), *heads, "--", path).decode().splitlines()
+    revisions = list(dict.fromkeys(heads + changes))
+    limited = len(revisions) > max_revisions
+    revisions = revisions[:max_revisions]
+    cache, matches = {}, {d: [] for d in wanted}
+    unavailable, checked = 0, 0
+    remaining_bytes = 128 * 1024 * 1024
+    for revision in revisions:
+        try:
+            entries = git(repo, "--literal-pathspecs", "ls-tree", "-z", revision, "--", path)
+            if not entries:
+                continue
+            meta, name = entries.rstrip(b"\0").split(b"\t", 1)
+            mode, kind, oid = meta.decode().split()
+            if os.fsdecode(name) != path or kind != "blob" or mode not in ("100644", "100755"):
+                unavailable += 1
+                continue
+            if oid not in cache:
+                size = int(git(repo, "cat-file", "-s", oid))
+                if size < 0 or size > min(16 * 1024 * 1024, remaining_bytes):
+                    unavailable += 1
+                    continue
+                raw = git(repo, "cat-file", "blob", oid)
+                if len(raw) != size:
+                    unavailable += 1
+                    continue
+                remaining_bytes -= size
+                cache[oid] = hashlib.sha256(raw).hexdigest()
+            checked += 1
+            digest = cache[oid]
+            if digest in wanted:
+                matches[digest].append({"commit": revision, "blob": oid})
+        except (OSError, subprocess.CalledProcessError, ValueError, UnicodeError):
+            unavailable += 1
+    complete = not (shallow or limited or unavailable)
+    return {"contract": "registry.historical-source-provenance.v1", "path": path,
+            "reference_heads": heads, "revisions_examined": len(revisions),
+            "regular_source_revisions_checked": checked, "unique_blobs_hashed": len(cache),
+            "shallow_repository": shallow, "revision_limit_reached": limited,
+            "unavailable_revisions": unavailable, "history_coverage_complete": complete,
+            "records": [{"source_sha256": d,
+                         "state": "EXACT_GIT_SOURCE_MATCH" if matches[d] else (
+                             "NO_MATCH_IN_SCANNED_HISTORY" if complete else "SOURCE_SEARCH_INCOMPLETE"),
+                         "matching_commits": matches[d], "deployment_identity_verified": False}
+                        for d in sorted(wanted)],
+            "execution_verified": False, "settlement_authorized": False,
+            "cleanup_authorized": False, "automatic_retry": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository")
@@ -173,13 +248,25 @@ def main():
     parser.add_argument("--transport-remote")
     parser.add_argument("--transport-repository")
     parser.add_argument("--probe-transport-read", action="store_true")
+    parser.add_argument("--historical-source-path")
+    parser.add_argument("--historical-source-digest", action="append", default=[])
+    parser.add_argument("--history-limit", type=int, default=512)
     args = parser.parse_args()
     records = []
     if args.manifest:
         manifest = json.loads(Path(args.manifest).read_text())
         records = manifest if isinstance(manifest, list) else manifest["records"]
-    report = observe(args.repository, args.target, args.reference,
-                     discover=args.discover, records=records, snapshot_dir=args.snapshot_dir)
+    if args.historical_source_path or args.historical_source_digest:
+        if not args.historical_source_path or not args.historical_source_digest:
+            parser.error("historical source path and fingerprint required")
+        if args.discover or args.manifest or args.snapshot_dir:
+            parser.error("historical source mode uses explicit references")
+        report = historical_source_provenance(
+            args.repository, args.historical_source_path, args.historical_source_digest,
+            [args.target, *args.reference], max_revisions=args.history_limit)
+    else:
+        report = observe(args.repository, args.target, args.reference,
+                         discover=args.discover, records=records, snapshot_dir=args.snapshot_dir)
     if args.transport_remote or args.transport_repository or args.probe_transport_read:
         if not args.transport_remote or not args.transport_repository:
             parser.error("transport remote and repository required")
