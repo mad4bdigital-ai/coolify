@@ -3342,6 +3342,20 @@ class DurableJobTests(unittest.TestCase):
         self.assertIn(original, candidates)
         self.assertNotIn(original + ";", candidates)
 
+    def test_historical_large_canonical_wrapper_and_memory_budget(self):
+        import shlex
+        command = "printf '%s' " + shlex.quote("a" * (3 * 1024 * 1024))
+        wrapper = "bash -lc " + shlex.quote("if bash -lc " + shlex.quote(command) + "; then true; fi")
+        with patch.object(shell_jobs, "local_compute_capacity", return_value={"available_memory_bytes": 2**30}):
+            self.assertGreater(shell_jobs._historical_read_budget(2*1024**2), len(wrapper))
+        with patch.object(shell_jobs, "local_compute_capacity", return_value={"available_memory_bytes": 2**30,
+                "visible_cgroup_memory_high_headroom_bytes": 64*1024**2}):
+            self.assertEqual(shell_jobs._historical_read_budget(2*1024**2), 2*1024**2)
+        with patch.object(shell_jobs.subprocess, "run") as remote:
+            candidates = shell_jobs._historical_shell_candidates({"argv": ["ssh", "root@fixture", wrapper]})
+            self.assertIn(command, candidates)
+            remote.assert_not_called()
+
     def test_historical_reservation_review_uses_existing_accounting_without_release(self):
         row = {"job_id": "a"*32, "local_reservation_accounting": {
             "state": "RETAINED", "reason": "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT",

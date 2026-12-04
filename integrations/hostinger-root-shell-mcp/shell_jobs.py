@@ -5165,6 +5165,64 @@ def local_health_summary():
     return report
 
 
+def _historical_read_budget(baseline):
+    """Expand the existing read allowance only from observed memory headroom.
+
+    Keep the previous allowance as the compatibility floor, and bound the
+    transient JSON/lexical work by the existing 32 MiB discovery work ceiling.
+    This is an estimate, not a reservation or execution authorization.
+    """
+    from cache_budget import MEMORY_RESERVE_BYTES
+    compute = local_compute_capacity()
+    available = compute.get("available_memory_bytes")
+    high = compute.get("visible_cgroup_memory_high_headroom_bytes")
+    if type(high) is int and high >= 0 and type(available) is int:
+        available = min(available, high)
+    if type(available) is not int:
+        return baseline
+    return max(baseline, min(32 * 1024 * 1024,
+                             max(0, available - MEMORY_RESERVE_BYTES) // 64))
+
+
+def _historical_canonical_argument(value, start):
+    """Decode only a canonical shlex.quote token, without evaluating shell."""
+    if start >= len(value) or value[start] != "'":
+        return None
+    parts = []
+    separator = shlex.quote("'")[1:-1]
+    offset = start + 1
+    while True:
+        end = value.find("'", offset)
+        if end < 0:
+            return None
+        parts.append(value[offset:end])
+        if not value.startswith(separator, end):
+            break
+        parts.append("'")
+        offset = end + len(separator)
+    if end + 1 < len(value) and value[end+1] not in " ;&|)\n\t":
+        return None
+    decoded = "".join(parts)
+    return decoded if shlex.quote(decoded) == value[start:end+1] else None
+
+
+def _historical_large_wrapper_candidates(value):
+    """Linear scans of known wrapper boundaries; exact digest checks follow."""
+    import re
+    # Only inspect the first occurrence of each existing wrapper boundary.
+    # The result is a candidate, not proof of the original command.
+    starts = []
+    for prefix in ("bash -lc ", "bash -c ", "/bin/bash -lc ", "/bin/bash -c "):
+        if value.startswith(prefix):
+            starts.append(len(prefix))
+    for pattern in (r"setsid timeout -k 5 [0-9]+ bash -[l]?c ", r"if bash -lc "):
+        match = re.search(pattern, value)
+        if match:
+            starts.append(match.end())
+    return [candidate for start in starts
+            if (candidate := _historical_canonical_argument(value, start)) is not None]
+
+
 def _historical_single_shell_observation(job_id, data, manifest):
     """Recover exact single-shell identity; never execute or expose input."""
     contract = manifest.get("request_contract")
@@ -5179,11 +5237,8 @@ def _historical_single_shell_observation(job_id, data, manifest):
     if len(manifest["job_ids"]) != 1 or contract not in (None, expected_contract):
         return {**base, "state": "REQUEST_CONTRACT_UNSUPPORTED"}
     try:
-        path = _path(job_id) / "input.json"
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
-            return {**base, "state": "INPUT_UNAVAILABLE"}
-        payload = json.loads(path.read_text())
+        allowance = _historical_read_budget(2 * 1024 * 1024)
+        payload = _historical_batch_json(_path(job_id), "input.json", [allowance], max_bytes=allowance)
         argv = payload["argv"]
         timeout = data.get("timeout_seconds", payload.get("timeout"))
         key = data["key_name"]
@@ -5194,9 +5249,13 @@ def _historical_single_shell_observation(job_id, data, manifest):
         candidates = {argv[-1]}
         frontier = list(candidates)
         matches = set()
+        remaining = max(32 * 1024 * 1024, allowance)
         for _ in range(5):
             following = []
             for value in frontier:
+                remaining -= len(value.encode("utf-8"))
+                if remaining < 0:
+                    return {**base, "state": "REQUEST_DISCOVERY_LIMIT"}
                 if value.strip() and "\x00" not in value:
                     for key_name in (key, ""):
                         # The retained manifest validates the predicate's
@@ -5208,14 +5267,17 @@ def _historical_single_shell_observation(job_id, data, manifest):
                             identity["effect_expectations"] = [predicates[0]]
                         if _batch_request_digest(identity) == manifest["request_sha256"]:
                             matches.add(value)
-                try:
-                    tokens = shlex.split(value)
-                except ValueError:
-                    continue
-                for index in range(len(tokens) - 2):
-                    nested = tokens[index + 2]
-                    if (tokens[index] == "bash" and tokens[index + 1] in ("-lc", "-c")
-                            and nested not in candidates):
+                if len(value) > 2 * 1024 * 1024:
+                    nested_values = _historical_large_wrapper_candidates(value)
+                else:
+                    try:
+                        tokens = shlex.split(value)
+                    except ValueError:
+                        continue
+                    nested_values = [tokens[index+2] for index in range(len(tokens)-2)
+                                     if tokens[index] == "bash" and tokens[index+1] in ("-lc", "-c")]
+                for nested in nested_values:
+                    if nested not in candidates:
                         if len(candidates) >= 64:
                             return {**base, "state": "REQUEST_DISCOVERY_LIMIT"}
                         candidates.add(nested)
@@ -5278,27 +5340,34 @@ def _historical_shell_candidates(payload):
         raise ValueError("historical_argv_unavailable")
     candidates = {argv[-1]}
     frontier = [argv[-1]]
+    remaining = 32 * 1024 * 1024
     for _ in range(8):
         following = []
         for value in frontier:
-            try:
-                # Shell punctuation immediately following a quoted argument
-                # is a separate token (not part of the retained program).
-                lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
-                lexer.whitespace_split = True
-                lexer.commenters = ""
-                tokens = list(lexer)
-            except ValueError:
-                continue
-            for i in range(len(tokens) - 2):
-                if ((tokens[i] in ("bash", "/bin/bash") and tokens[i+1] in ("-c", "-lc"))
-                        or (tokens[i] == "printf" and tokens[i+1] == "%s")):
-                    nested = tokens[i+2]
-                    if nested not in candidates:
-                        if len(candidates) >= 64:
-                            raise ValueError("historical_candidate_limit")
-                        candidates.add(nested)
-                        following.append(nested)
+            remaining -= len(value.encode("utf-8"))
+            if remaining < 0:
+                raise ValueError("historical_candidate_budget")
+            if len(value) > 2 * 1024 * 1024:
+                nested_values = _historical_large_wrapper_candidates(value)
+            else:
+                try:
+                    # Shell punctuation immediately following a quoted argument
+                    # is a separate token (not part of the retained program).
+                    lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+                    lexer.whitespace_split = True
+                    lexer.commenters = ""
+                    tokens = list(lexer)
+                except ValueError:
+                    continue
+                nested_values = [tokens[i+2] for i in range(len(tokens)-2)
+                                 if ((tokens[i] in ("bash", "/bin/bash") and tokens[i+1] in ("-c", "-lc"))
+                                     or (tokens[i] == "printf" and tokens[i+1] == "%s"))]
+            for nested in nested_values:
+                if nested not in candidates:
+                    if len(candidates) >= 64:
+                        raise ValueError("historical_candidate_limit")
+                    candidates.add(nested)
+                    following.append(nested)
         if not following:
             break
         frontier = following
@@ -5343,13 +5412,14 @@ def _historical_structured_batch_identity(manifest):
         return {"state": "BATCH_CONTRACT_UNSUPPORTED"}
     if len(manifest["job_ids"]) > 64:
         return {"state": "BATCH_DISCOVERY_LIMIT"}
-    budget = [4 * 1024 * 1024]
+    budget = [_historical_read_budget(4 * 1024 * 1024)]
+    per_file = budget[0]
     variants, member_digests, timeouts, keys = [], {}, set(), set()
     try:
         for job_id in manifest["job_ids"]:
             directory = _path(job_id)
             data = _historical_batch_json(directory, "status.json", budget)
-            payload = _historical_batch_json(directory, "input.json", budget)
+            payload = _historical_batch_json(directory, "input.json", budget, max_bytes=per_file)
             if data.get("job_id") != job_id or data.get("batch_id") != manifest["batch_id"]:
                 return {"state": "BATCH_MEMBER_IDENTITY_CONFLICT"}
             job_kind = data.get("job_kind")
@@ -5449,11 +5519,8 @@ def _historical_registered_operation(job_id, data, manifest, batch_cache=None):
     if kind not in ("native", "inventory", "scoped_readback"):
         return base
     try:
-        path = _path(job_id) / "input.json"
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
-            return {**base, "state": "INPUT_UNAVAILABLE"}
-        payload = json.loads(path.read_text())
+        allowance = _historical_read_budget(2 * 1024 * 1024)
+        payload = _historical_batch_json(_path(job_id), "input.json", [allowance], max_bytes=allowance)
         if kind == "native":
             from native_operations import catalog, historical_verification_context
             request = payload["native"]
@@ -5542,7 +5609,8 @@ def _historical_root_batch_observation(job_id, data, manifest, batch_cache):
             "original_acceptance_inferred": False, "effect_verified": False,
             "execution_authorized": False, "automatic_retry": False}
     try:
-        payload = _historical_batch_json(_path(job_id), "input.json", [2 * 1024 * 1024])
+        allowance = _historical_read_budget(2 * 1024 * 1024)
+        payload = _historical_batch_json(_path(job_id), "input.json", [allowance], max_bytes=allowance)
         command, key = _historical_root_batch_member(data, payload)
         cache = batch_cache if batch_cache is not None else {}
         cache_key = (manifest.get("batch_id"), manifest["request_sha256"], tuple(manifest["job_ids"]))
@@ -5990,10 +6058,12 @@ def _historical_legacy_evidence(directory, row):
         if not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh":
             raise ValueError("historical_argv_unavailable")
         size = _ssh_argument_size_observation(argv)
-        # Avoid expanding multi-megabyte lexical candidates. Retained input
-        # association is useful even when original intent cannot be rebuilt.
-        lexical_bounded = size is None or size["largest_argument_bytes"] <= 2 * 1024 * 1024
-        candidates = _historical_shell_candidates(payload) if lexical_bounded else set()
+        # Preserve the association even if bounded lexical work is exhausted.
+        lexical_bounded = True
+        try:
+            candidates = _historical_shell_candidates(payload)
+        except ValueError:
+            lexical_bounded, candidates = False, set()
         timeout = payload.get("timeout")
         if (not all(isinstance(value, str) for value in argv)
                 or not argv[-2].startswith("root@")
