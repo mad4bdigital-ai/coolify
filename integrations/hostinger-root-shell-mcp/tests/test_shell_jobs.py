@@ -3226,6 +3226,39 @@ class DurableJobTests(unittest.TestCase):
             with self.assertRaises(shell_jobs.BatchError):
                 shell_jobs._load_batch_manifest(batch_id)
 
+    def test_legacy_evidence_adapter_binds_retained_input_without_claim_release(self):
+        import hashlib
+        import shlex
+        job_id = "a"*32
+        raw = "bash -lc " + shlex.quote("printf fixture")
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            directory = shell_jobs._path(job_id)
+            directory.mkdir()
+            metadata = {"job_id": job_id, "state": "running", "remote_intent_sha256": digest}
+            payload = {"argv": ["ssh", "root@fixture", shell_jobs._remote_wrapper(
+                raw, job_id, 60, receipt_invocation="b"*32, receipt_store="private_home")],
+                "timeout": 60, "remote_intent_sha256": digest}
+            shell_jobs._write(directory / "status.json", metadata)
+            shell_jobs._write(directory / "input.json", payload)
+            shell_jobs._write(directory / "result.json", {"state": "interrupted"})
+            result = shell_jobs._historical_legacy_evidence(directory, {})
+            self.assertEqual(result["state"], "LEGACY_INPUT_ASSOCIATION_OBSERVED")
+            self.assertEqual(result["request_digest_state"], "RETAINED_INTENT_MATCHED")
+            self.assertEqual(result["local_result_state"], "interrupted")
+            self.assertEqual(result["local_result_identity"], "IMPLICIT_DIRECTORY_ONLY")
+            self.assertNotIn("printf fixture", json.dumps(result))
+            self.assertFalse(result["original_request_verified"])
+            self.assertFalse(result["original_execution_verified"])
+            self.assertFalse(result["local_reservation_release_authorized"])
+            shell_jobs._write(directory / "result.json", {"job_id": "c"*32, "state": "interrupted"})
+            self.assertEqual(shell_jobs._historical_legacy_evidence(directory, {})["state"],
+                             "LEGACY_RESULT_IDENTITY_CONFLICT")
+            payload["remote_intent_sha256"] = "d"*64
+            shell_jobs._write(directory / "input.json", payload)
+            self.assertEqual(shell_jobs._historical_legacy_evidence(directory, {})["state"],
+                             "RETAINED_INTENT_IDENTITY_CONFLICT")
+
     def test_historical_settlement_review_keeps_receipt_and_effect_separate(self):
         row = {"execution_state": "UNKNOWN", "next_evidence_route": "independent_effect_readback_required",
                "historical_verification_plan": {"state": "BOUND_PREDICATE_REVIEW"},

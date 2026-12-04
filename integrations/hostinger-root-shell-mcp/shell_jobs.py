@@ -5568,7 +5568,11 @@ def _historical_learning_review(rows):
     routes, states = Counter(), Counter()
     receipts = {}
     incomplete = 0
+    legacy_states = Counter()
     for row in rows:
+        legacy = row.get("legacy_execution_evidence")
+        if legacy is not None:
+            legacy_states[legacy.get("state", "UNOBSERVED")] += 1
         eligibility = row.get("historical_settlement_eligibility", {})
         states[eligibility.get("state", "UNOBSERVED")] += 1
         routes[eligibility.get("next_action", "review_unclassified_evidence")] += 1
@@ -5584,12 +5588,85 @@ def _historical_learning_review(rows):
             "scope": "complete_observed_unresolved_projection", "row_count": len(rows),
             "eligibility_counts": dict(states), "next_action_counts": dict(routes),
             "unique_retained_verifier_count": len(receipts), "verifier_outcome_counts": dict(outcomes),
-            "incomplete_index_row_count": incomplete,
+            "incomplete_index_row_count": incomplete, "legacy_evidence_counts": dict(legacy_states),
             "state": "INCOMPLETE_EVIDENCE_REVIEW" if incomplete else "REVIEW_AVAILABLE",
             "persistent_source": "existing_batch_manifests_and_receipts",
             "policy_changed": False, "historical_effect_verified": False,
             "receipt_reuse_authorized": False, "settlement_authorized": False,
             "automatic_retry": False}
+
+
+def _historical_legacy_evidence(directory, row):
+    """Describe retained legacy inputs and results without trusting absent identities.
+
+    A wrapper marker is only local association evidence. Hashing stored input
+    does not reconstruct an immutable client request or acceptance predicate.
+    """
+    base = {"contract": "registry.historical-legacy-evidence.v1",
+            "state": "UNCONFIRMED", "original_request_verified": False,
+            "original_execution_verified": False, "historical_effect_verified": False,
+            "local_reservation_release_authorized": False, "automatic_retry": False}
+    budget = [4 * 1024 * 1024]
+    try:
+        metadata = _historical_batch_json(directory, "status.json", budget)
+        if not isinstance(metadata, dict) or metadata.get("job_id") != directory.name:
+            return {**base, "state": "STATUS_IDENTITY_CONFLICT"}
+        if metadata.get("job_kind") in ("native", "inventory", "scoped_readback"):
+            return {**base, "state": "NOT_APPLICABLE"}
+        if metadata.get("containment_backend") not in (None, "legacy_process_group"):
+            return {**base, "state": "NOT_APPLICABLE"}
+        payload = _historical_batch_json(directory, "input.json", budget)
+        candidates = _historical_shell_candidates(payload)
+        argv = payload["argv"]
+        timeout = payload.get("timeout")
+        if (not all(isinstance(value, str) for value in argv)
+                or not argv[-2].startswith("root@")
+                or type(timeout) is not int or not 1 <= timeout <= 86400
+                or metadata.get("timeout_seconds", timeout) != timeout
+                or directory.name not in argv[-1]
+                or "setsid timeout -k 5 " not in argv[-1]):
+            return {**base, "state": "LEGACY_WRAPPER_ASSOCIATION_UNCONFIRMED"}
+        result = {**base, "state": "LEGACY_INPUT_ASSOCIATION_OBSERVED",
+                  "input_sha256": _batch_request_digest(payload),
+                  "wrapper_marker_present": True,
+                  "worker_identity_recorded": isinstance(metadata.get("worker_identity"), dict),
+                  "request_digest_state": "NOT_RECORDED",
+                  "local_result_state": "UNAVAILABLE", "local_result_identity": "UNOBSERVED"}
+        expected = metadata.get("remote_intent_sha256")
+        if expected is not None or payload.get("remote_intent_sha256") is not None:
+            if (not isinstance(expected, str) or len(expected) != 64
+                    or any(c not in "0123456789abcdef" for c in expected)
+                    or expected != payload.get("remote_intent_sha256")):
+                return {**result, "state": "RETAINED_INTENT_IDENTITY_CONFLICT"}
+            # The original receipt digest hashes the pre-wrapper SSH argument,
+            # not necessarily the inner shell program. Rebuild only canonical
+            # bash forms and require exact retained digest equality.
+            variants = set(candidates)
+            for candidate in candidates:
+                for prefix in ("bash -lc ", "bash -c "):
+                    variants.add(prefix + shlex.quote(candidate))
+            matches = {candidate for candidate in variants
+                       if hashlib.sha256(candidate.encode()).hexdigest() == expected}
+            result["request_digest_state"] = ("RETAINED_INTENT_MATCHED" if len(matches) == 1
+                                             else "RETAINED_INTENT_NOT_RECONSTRUCTED")
+        try:
+            receipt = _historical_batch_json(directory, "result.json", budget)
+        except FileNotFoundError:
+            return result
+        if (not isinstance(receipt, dict)
+                or receipt.get("job_id", directory.name) != directory.name
+                or receipt.get("state") not in JOB_STATES
+                or receipt.get("state") in ("queued", "running")):
+            return {**result, "state": "LEGACY_RESULT_IDENTITY_CONFLICT"}
+        result.update(local_result_state=receipt["state"],
+                      local_result_identity="EXACT" if receipt.get("job_id") == directory.name else "IMPLICIT_DIRECTORY_ONLY",
+                      local_result_sha256=_batch_request_digest(receipt),
+                      local_worker_exit_recorded=receipt.get("local_worker_exit_verified") is True,
+                      remote_tracking_observation=row.get("tracked_process_observation", "UNOBSERVED"),
+                      reservation_state=row.get("local_reservation_accounting", {}).get("state", "UNOBSERVED"))
+        return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        return {**base, "state": "LEGACY_EVIDENCE_UNAVAILABLE"}
 
 
 def _historical_evidence_rows(*, verification_requests=None):
@@ -5732,6 +5809,8 @@ def _historical_evidence_rows(*, verification_requests=None):
         if reconciliation is not None:
             row["historical_verification_reconciliation"] = reconciliation
         row["historical_settlement_eligibility"] = _historical_settlement_eligibility(row)
+        if row["historical_effect_context"]["state"] != "BOUND_READBACK_EXPECTATION":
+            row["legacy_execution_evidence"] = _historical_legacy_evidence(_path(row["job_id"]), row)
     return rows
 
 

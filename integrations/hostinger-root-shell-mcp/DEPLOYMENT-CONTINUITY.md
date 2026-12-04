@@ -635,3 +635,14 @@ counts unique retained verifier identities rather than counting a grouped
 receipt once per historical member. It is a derived review, not a new training
 store, automatic policy change, claim release, or settlement executor. Existing
 performance cache learning is not repurposed as application-effect authority.
+
+
+### Legacy execution evidence adapter
+
+Unbound historical shell records now expose bounded input and result hashes,
+wrapper association, explicit versus directory-only result identity, and
+retained pre-wrapper intent digest matching. Only canonical shell argument
+variants are checked against a retained digest; no command is evaluated or
+returned. Missing digests and interrupted receipts remain unconfirmed.
+Reservation and process observations remain advisory and independent of
+historical acceptance. No claim release, retry or effect inference occurs.
