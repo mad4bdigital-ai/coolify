@@ -272,6 +272,67 @@ def historical_source_provenance(repo, path, fingerprints, references, *, max_re
             "cleanup_authorized": False, "automatic_retry": False}
 
 
+def historical_evidence_compatibility(repo, path, observations, references, *, max_revisions=512):
+    """Correlate caller-observed job evidence with exact static source matches.
+
+    A call site is not proof that a branch ran. Missing detail and unexpected
+    detail are review findings, never synthetic receipts or settlement.
+    """
+    jobs = {}
+    for row in observations:
+        job = row["job_id"]
+        if (not isinstance(job, str) or len(job) != 32
+                or any(c not in "0123456789abcdef" for c in job) or job in jobs
+                or len(jobs) >= 4096):
+            raise ValueError("invalid_or_duplicate_historical_job")
+        jobs[job] = row
+    digests = {r["source_sha256"] for r in jobs.values() if r.get("source_sha256") is not None}
+    provenance = (historical_source_provenance(
+        repo, path, digests, references, max_revisions=max_revisions, worker_review=True)
+        if digests else None)
+    index = {r["source_sha256"]: r for r in provenance["records"]} if provenance else {}
+    rows, counts = [], {}
+    for job, row in sorted(jobs.items()):
+        digest = row.get("source_sha256")
+        match = index.get(digest, {})
+        static = match.get("worker_source_review", {})
+        detail = row.get("worker_failure_state")
+        receipt = row.get("remote_receipt_state")
+        if static.get("state") != "STATIC_FEATURES_OBSERVED":
+            failure = "SOURCE_REVIEW_UNAVAILABLE"
+            remote = "SOURCE_REVIEW_UNAVAILABLE"
+        else:
+            f = static["features"]
+            if detail == "HISTORICAL_DETAIL_UNAVAILABLE":
+                failure = ("DETAIL_CALL_PRESENT_BUT_EVIDENCE_MISSING_REVIEW"
+                           if f["failure_detail_call_present"] else "LEGACY_DETAIL_NOT_OBSERVED_IN_SOURCE")
+            elif detail == "OBSERVED":
+                failure = ("DETAIL_OBSERVED_WITH_SOURCE_CALL" if f["failure_detail_call_present"]
+                           else "DETAIL_OBSERVED_WITHOUT_DIRECT_SOURCE_CALL_REVIEW")
+            elif detail == "NOT_APPLICABLE":
+                failure = "NOT_APPLICABLE"
+            else:
+                failure = "FAILURE_EVIDENCE_UNCONFIRMED"
+            if receipt == "MISSING":
+                remote = ("RECEIPT_READER_PRESENT_BUT_EVIDENCE_MISSING"
+                          if f["receipt_recovery_defined"] else "RECEIPT_READER_NOT_DEFINED_IN_SOURCE")
+            elif receipt == "AVAILABLE":
+                remote = "RECEIPT_OBSERVED_REVIEW"
+            else:
+                remote = "REMOTE_RECEIPT_UNCONFIRMED"
+        counts[failure] = counts.get(failure, 0) + 1
+        rows.append({"job_id": job, "source_sha256": digest,
+                     "source_state": match.get("state", "SOURCE_NOT_RECORDED"),
+                     "failure_compatibility": failure, "remote_receipt_compatibility": remote,
+                     "source_review": static or None,
+                     "execution_verified": False, "settlement_authorized": False})
+    return {"contract": "registry.historical-evidence-compatibility.v1",
+            "observation_scope": "caller_supplied_evidence_static_source_correlation",
+            "counts": counts, "records": rows, "source_provenance": provenance,
+            "historical_execution_verified": False, "settlement_authorized": False,
+            "automatic_retry": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository")
@@ -288,6 +349,7 @@ def main():
     parser.add_argument("--historical-source-digest", action="append", default=[])
     parser.add_argument("--history-limit", type=int, default=512)
     parser.add_argument("--worker-source-review", action="store_true")
+    parser.add_argument("--historical-evidence-manifest")
     args = parser.parse_args()
     if args.worker_source_review and not args.historical_source_path:
         parser.error("worker source review requires historical source mode")
@@ -295,7 +357,14 @@ def main():
     if args.manifest:
         manifest = json.loads(Path(args.manifest).read_text())
         records = manifest if isinstance(manifest, list) else manifest["records"]
-    if args.historical_source_path or args.historical_source_digest:
+    if args.historical_evidence_manifest:
+        if not args.historical_source_path or args.historical_source_digest or args.discover or args.manifest or args.snapshot_dir:
+            parser.error("historical evidence mode requires source path and explicit references")
+        evidence = json.loads(Path(args.historical_evidence_manifest).read_text())
+        report = historical_evidence_compatibility(
+            args.repository, args.historical_source_path, evidence,
+            [args.target, *args.reference], max_revisions=args.history_limit)
+    elif args.historical_source_path or args.historical_source_digest:
         if not args.historical_source_path or not args.historical_source_digest:
             parser.error("historical source path and fingerprint required")
         if args.discover or args.manifest or args.snapshot_dir:

@@ -8,7 +8,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client_tools"))
 from source_reconciliation import (observe, classify, line_evidence,
-                                   historical_source_provenance, worker_source_features)
+                                   historical_source_provenance, worker_source_features,
+                                   historical_evidence_compatibility)
 from checkpoint_writer import publish
 
 
@@ -147,6 +148,35 @@ class SourceReconciliation(unittest.TestCase):
         self.assertEqual(worker_source_features(b"invalid syntax !!!")["state"], "SOURCE_SYNTAX_UNAVAILABLE")
         self.assertEqual(worker_source_features(b"def other(): pass")["state"], "WORKER_ENTRYPOINT_UNAVAILABLE")
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_historical_evidence_compatibility_does_not_infer_execution(self):
+        source = self.repo / "worker.py"
+        old = b"def run_worker(): pass\n"
+        source.write_bytes(old)
+        self.git("add", "worker.py")
+        self.git("commit", "-qm", "legacy worker")
+        new = b"def run_worker(): _worker_failure_observation()\ndef recover_remote_receipt(): pass\n"
+        source.write_bytes(new)
+        self.git("commit", "-qam", "detailed worker")
+        def row(n, raw, state):
+            return {"job_id": format(n, "032x"), "source_sha256": hashlib.sha256(raw).hexdigest() if raw else None,
+                    "worker_failure_state": state, "remote_receipt_state": "MISSING"}
+        rows = [row(1, old, "HISTORICAL_DETAIL_UNAVAILABLE"),
+                row(2, new, "HISTORICAL_DETAIL_UNAVAILABLE"), row(3, new, "OBSERVED"),
+                row(4, old, "OBSERVED"), row(5, None, "NOT_APPLICABLE")]
+        report = historical_evidence_compatibility(self.repo, "worker.py", rows, ["HEAD"])
+        self.assertEqual([x["failure_compatibility"] for x in report["records"]],
+                         ["LEGACY_DETAIL_NOT_OBSERVED_IN_SOURCE",
+                          "DETAIL_CALL_PRESENT_BUT_EVIDENCE_MISSING_REVIEW",
+                          "DETAIL_OBSERVED_WITH_SOURCE_CALL",
+                          "DETAIL_OBSERVED_WITHOUT_DIRECT_SOURCE_CALL_REVIEW",
+                          "SOURCE_REVIEW_UNAVAILABLE"])
+        self.assertEqual(report["records"][1]["remote_receipt_compatibility"],
+                         "RECEIPT_READER_PRESENT_BUT_EVIDENCE_MISSING")
+        self.assertFalse(report["settlement_authorized"])
+        self.assertTrue(all(not x["execution_verified"] for x in report["records"]))
+        with self.assertRaises(ValueError):
+            historical_evidence_compatibility(self.repo, "worker.py", [rows[0], rows[0]], ["HEAD"])
 
     def test_no_source_mutation(self):
         before = self.git("status", "--porcelain")
