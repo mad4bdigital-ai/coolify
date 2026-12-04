@@ -2929,6 +2929,45 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", metadata)
                 self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
+    def test_ssh_wrapped_argument_size_rejected_before_worker_and_job_directory(self):
+        limit = 32 * os.sysconf("SC_PAGE_SIZE")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \
+             patch.object(shell_jobs, "resource_status", return_value={
+                 "capacity_available": True, "new_job_reservation_bytes": 8388608}), \
+             patch.object(shell_jobs, "_worker_resource_block", return_value=None), \
+             patch.object(shell_jobs, "_pressure_admission_block", return_value=None), \
+             patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            report = shell_jobs._start_locked(["ssh", "root@fixture", "x" * (limit - 1)],
+                                             60, "fixture", capture_prefix=True, job_id="a"*32)
+            self.assertEqual(report["error"], "ssh_argument_size_limit")
+            self.assertFalse(report["execution_dispatched"])
+            self.assertGreater(report["transport_observation"]["largest_argument_bytes"], limit)
+            self.assertFalse((Path(tmp) / ("a"*32)).exists())
+            spawn.assert_not_called()
+        self.assertEqual(shell_jobs._ssh_argument_size_observation(["ssh", "x"*(limit-1)])["state"],
+                         "WITHIN_SINGLE_ARGUMENT_LIMIT")
+        self.assertEqual(shell_jobs._ssh_argument_size_observation(["ssh", "é"*(limit//2)])["state"],
+                         "SINGLE_ARGUMENT_LIMIT_EXCEEDED")
+
+    def test_large_legacy_input_projects_size_without_lexical_expansion(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            directory = Path(tmp) / ("a"*32)
+            directory.mkdir()
+            metadata = {"job_id": directory.name, "remote_intent_sha256": "b"*64}
+            payload = {"argv": ["ssh", "root@fixture",
+                       "setsid timeout -k 5 60 " + directory.name + " " + "x"*(3*1024*1024)],
+                       "timeout": 60, "remote_intent_sha256": "b"*64}
+            shell_jobs._write(directory / "status.json", metadata)
+            shell_jobs._write(directory / "input.json", payload)
+            with patch.object(shell_jobs, "_historical_shell_candidates") as lexical:
+                report = shell_jobs._historical_legacy_evidence(directory, {})
+            lexical.assert_not_called()
+            self.assertEqual(report["state"], "LEGACY_INPUT_ASSOCIATION_OBSERVED")
+            self.assertEqual(report["request_reconstruction_limit"], "LEXICAL_INPUT_BUDGET")
+            self.assertFalse(report["original_execution_verified"])
+            self.assertEqual(report["transport_size_observation"]["state"], "SINGLE_ARGUMENT_LIMIT_EXCEEDED")
+            self.assertFalse(report["local_reservation_release_authorized"])
+
     def test_e2big_spawn_failure_uses_existing_exact_pre_child_settlement(self):
         import errno
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
@@ -2958,6 +2997,30 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual((job / "result.json").read_bytes(), original)
             self.assertEqual(shell_jobs.status(job.name)["execution_evidence"]["execution_state"], "UNKNOWN")
             self.assertFalse((job / "local-drain.json").exists())
+
+    def test_e2big_receipt_recovery_guard_requires_exact_local_settlement(self):
+        import errno
+        data = {"failure_stage": "worker_runtime",
+                "worker_failure_observation": shell_jobs._worker_failure_observation(
+                    OSError(errno.E2BIG, "fixture"), "spawn_ssh_child", False),
+                "execution_evidence": {"remote_receipt_state": "MISSING"},
+                "local_reservation_observation": {"state": "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE",
+                    "failure_stage": "spawn_ssh_child", "errno_name": "E2BIG",
+                    "settlement_evidence_state": "PERSISTED"}}
+        self.assertTrue(shell_jobs._settled_pre_child_e2big(data))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            with patch.object(shell_jobs, "status", return_value=data), \
+                 patch.object(shell_jobs, "recover_remote_receipt") as recover:
+                self.assertIsNone(shell_jobs._recover_receipt_once(job.name, 100, 60, 3600))
+                recover.assert_not_called()
+                self.assertFalse((job / "receipt-recovery.json").exists())
+        data["execution_evidence"]["remote_receipt_state"] = "AVAILABLE"
+        self.assertFalse(shell_jobs._settled_pre_child_e2big(data))
+        data["execution_evidence"]["remote_receipt_state"] = "MISSING"
+        data["local_reservation_observation"]["state"] = "RETAINED"
+        self.assertFalse(shell_jobs._settled_pre_child_e2big(data))
 
     def test_persisted_pre_child_settlement_survives_context_change_and_rejects_tampering(self):
         import errno

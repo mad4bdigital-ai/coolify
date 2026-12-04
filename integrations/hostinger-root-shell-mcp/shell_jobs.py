@@ -2753,7 +2753,7 @@ def _legacy_deployment_connection_projection(names):
             if metadata.get("containment_backend") == "systemd":
                 counts["systemd_jobs"] += 1
                 continue
-            payload = _historical_batch_json(directory, "input.json", budget)
+            payload = _historical_batch_json(directory, "input.json", budget, max_bytes=8 * 1024 * 1024)
             argv = payload.get("argv")
             if (not isinstance(argv, list) or len(argv) < 3
                     or not all(isinstance(arg, str) for arg in argv)
@@ -2849,9 +2849,9 @@ def legacy_deployment_connection_discovery():
 
 def _legacy_scope_read_binding(job_id):
     directory = _path(job_id)
-    budget = [4 * 1024 * 1024]
+    budget = [12 * 1024 * 1024]
     metadata = _historical_batch_json(directory, "status.json", budget)
-    payload = _historical_batch_json(directory, "input.json", budget)
+    payload = _historical_batch_json(directory, "input.json", budget, max_bytes=8 * 1024 * 1024)
     argv = payload.get("argv")
     if (metadata.get("job_id") != job_id
             or metadata.get("containment_backend", "legacy_process_group") != "legacy_process_group"
@@ -3258,6 +3258,18 @@ def _receipt_recovery_progress(directory):
         return {**base, "state": "INVALID_OR_UNAVAILABLE_PROGRESS"}
 
 
+def _settled_pre_child_e2big(data):
+    """An exact local settlement excludes useless recovery reads, not effects."""
+    evidence = data.get("execution_evidence") or {}
+    local = data.get("local_reservation_observation") or {}
+    return (evidence.get("remote_receipt_state") == "MISSING"
+            and local.get("state") == "LOCAL_PRE_CHILD_RESERVATION_RELEASE_ELIGIBLE"
+            and local.get("failure_stage") == "spawn_ssh_child"
+            and local.get("errno_name") == "E2BIG"
+            and local.get("settlement_evidence_state") in ("PERSISTED", "LIVE_OBSERVATION")
+            and _project_worker_failure(data).get("child_started") is False)
+
+
 def _receipt_recovery_candidates(now, *, directories=None):
     """Discover only terminal or orphaned receipt-capable jobs, no remote calls."""
     candidates = []
@@ -3282,6 +3294,7 @@ def _receipt_recovery_candidates(now, *, directories=None):
             evidence = data["execution_evidence"]
             if (data.get("state") in ("queued", "running")
                     or data.get("failure_stage") == "worker_spawn"
+                    or _settled_pre_child_e2big(data)
                     or evidence.get("receipt_state") == "INVALID"
                     or "JOB_ID_MISMATCH" in data["diagnostics"]["issues"]
                     or (followup and (evidence.get("remote_receipt_state") != "AVAILABLE"
@@ -3353,6 +3366,12 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
                     or evidence.get("remote_receipt_state") != "AVAILABLE"):
                 return None
             followup = True
+        else:
+            # Re-evaluate the original local failure inside the same lock used
+            # for manual and scheduled reads. Never rewrite the old progress.
+            data = status(job_id, include_logs=False)
+            if _settled_pre_child_e2big(data):
+                return None
         marker = directory / "receipt-recovery.json"
         if marker.is_symlink():
             return None
@@ -4525,6 +4544,24 @@ def _effect_admission_context(job_id, batch_id, *, registered_readback=False, na
     return "OPAQUE_EFFECT_UNBOUND"
 
 
+def _ssh_argument_size_observation(argv):
+    """Check the Linux execve single-argument bound, not command semantics."""
+    if (not sys.platform.startswith("linux") or not isinstance(argv, list)
+            or not argv or argv[0] != "ssh"):
+        return None
+    try:
+        limit = 32 * os.sysconf("SC_PAGE_SIZE")
+        if limit <= 0:
+            return None
+        largest = max(len(os.fsencode(arg)) + 1 for arg in argv)
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None
+    return {"contract": "registry.ssh-argument-size-observation.v1",
+            "state": "SINGLE_ARGUMENT_LIMIT_EXCEEDED" if largest > limit else "WITHIN_SINGLE_ARGUMENT_LIMIT",
+            "largest_argument_bytes": largest, "single_argument_limit_bytes": limit,
+            "aggregate_exec_capacity_verified": False, "automatic_retry": False}
+
+
 def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     # No extra worker or authorization path. Coordinate only where a
     # workflow has an active claim; untouched legacy submissions use the
@@ -4592,7 +4629,6 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     started = _admission_clock()
     job_id = job_id or uuid.uuid4().hex
     directory = _path(job_id)
-    directory.mkdir(mode=0o700)
     timeout = min(max(int(timeout_seconds), 1), 86400)
     legacy_invocation = (uuid.uuid4().hex if proof_id is None and native is None and inventory is None
                          and not private_home and argv and argv[0] == "ssh" and len(argv) >= 3
@@ -4626,6 +4662,14 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             payload["private_home"] = True
         if capture_prefix:
             payload["capture_prefix"] = True
+    if "argv" in payload:
+        size = _ssh_argument_size_observation(payload["argv"])
+        if size and size["state"] == "SINGLE_ARGUMENT_LIMIT_EXCEEDED":
+            return {"state": "rejected", "error": "ssh_argument_size_limit",
+                    "transport_observation": size, "execution_dispatched": False,
+                    "automatic_retry": False,
+                    "next_action": "select_registered_artifact_or_bounded_operation"}
+    directory.mkdir(mode=0o700)
     (directory / "input.json").write_text(json.dumps(payload))
     from transport_diagnostics import service_instance_hint
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
@@ -5185,14 +5229,14 @@ def _historical_direct_request_state(job_id, data, manifest):
     return _historical_single_shell_observation(job_id, data, manifest)["state"]
 
 
-def _historical_batch_json(directory, name, budget):
+def _historical_batch_json(directory, name, budget, *, max_bytes=2 * 1024 * 1024):
     """Bound retained input reads; never follow job-directory or file symlinks."""
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
         with os.fdopen(child, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > min(2 * 1024 * 1024, budget[0]):
+            if not stat.S_ISREG(info.st_mode) or info.st_size > min(max_bytes, budget[0]):
                 raise ValueError("historical_batch_input_limit")
             raw = stream.read(info.st_size + 1)
             if len(raw) != info.st_size:
@@ -5657,6 +5701,8 @@ def _historical_verification_plan(row):
         return {**base, "state": "INTEGRITY_REVIEW_REQUIRED"}
     if row["next_evidence_route"] == "existing_remote_receipt_readback":
         return {**base, "state": "RETAINED_RECEIPT_RECOVERY_FIRST"}
+    if row["next_evidence_route"] == "local_pre_child_failure_review":
+        return {**base, "state": "EXACT_LOCAL_PRE_CHILD_FAILURE_REVIEW"}
     if context["state"] == "BOUND_READBACK_EXPECTATION":
         from readback_operations import acceptance_contract_context
         try:
@@ -5798,6 +5844,9 @@ def _historical_settlement_eligibility(row):
         return {**base, "state": "INTEGRITY_REVIEW_REQUIRED", "next_action": "review_evidence_integrity"}
     if plan.get("state") == "RETAINED_RECEIPT_RECOVERY_FIRST":
         return {**base, "state": "ORIGINAL_RECEIPT_RECOVERY_REQUIRED", "next_action": "recover_original_receipt"}
+    if plan.get("state") == "EXACT_LOCAL_PRE_CHILD_FAILURE_REVIEW":
+        return {**base, "state": "LOCAL_FAILURE_SETTLEMENT_REVIEW",
+                "next_action": "review_existing_local_settlement"}
     match = state == "MATCHING_OBSERVATION_REVIEW" or workflow == "HISTORICAL_READBACK_MATCHED"
     mismatch = state == "MISMATCHING_OBSERVATION_REVIEW" or workflow == "HISTORICAL_READBACK_MISMATCH"
     if state == "DIVERGENT_OBSERVATIONS_REVIEW" or (match and mismatch):
@@ -5904,7 +5953,7 @@ def _historical_legacy_evidence(directory, row):
             "state": "UNCONFIRMED", "original_request_verified": False,
             "original_execution_verified": False, "historical_effect_verified": False,
             "local_reservation_release_authorized": False, "automatic_retry": False}
-    budget = [4 * 1024 * 1024]
+    budget = [12 * 1024 * 1024]
     try:
         metadata = _historical_batch_json(directory, "status.json", budget)
         if not isinstance(metadata, dict) or metadata.get("job_id") != directory.name:
@@ -5913,9 +5962,15 @@ def _historical_legacy_evidence(directory, row):
             return {**base, "state": "NOT_APPLICABLE"}
         if metadata.get("containment_backend") not in (None, "legacy_process_group"):
             return {**base, "state": "NOT_APPLICABLE"}
-        payload = _historical_batch_json(directory, "input.json", budget)
-        candidates = _historical_shell_candidates(payload)
+        payload = _historical_batch_json(directory, "input.json", budget, max_bytes=8 * 1024 * 1024)
         argv = payload["argv"]
+        if not isinstance(argv, list) or len(argv) < 3 or argv[0] != "ssh":
+            raise ValueError("historical_argv_unavailable")
+        size = _ssh_argument_size_observation(argv)
+        # Avoid expanding multi-megabyte lexical candidates. Retained input
+        # association is useful even when original intent cannot be rebuilt.
+        lexical_bounded = size is None or size["largest_argument_bytes"] <= 2 * 1024 * 1024
+        candidates = _historical_shell_candidates(payload) if lexical_bounded else set()
         timeout = payload.get("timeout")
         if (not all(isinstance(value, str) for value in argv)
                 or not argv[-2].startswith("root@")
@@ -5929,7 +5984,8 @@ def _historical_legacy_evidence(directory, row):
                   "wrapper_marker_present": True,
                   "worker_identity_recorded": isinstance(metadata.get("worker_identity"), dict),
                   "request_digest_state": "NOT_RECORDED",
-                  "local_result_state": "UNAVAILABLE", "local_result_identity": "UNOBSERVED"}
+                  "local_result_state": "UNAVAILABLE", "local_result_identity": "UNOBSERVED",
+                  **({"transport_size_observation": size} if size else {})}
         expected = metadata.get("remote_intent_sha256")
         if expected is not None or payload.get("remote_intent_sha256") is not None:
             if (not isinstance(expected, str) or len(expected) != 64
@@ -5947,6 +6003,8 @@ def _historical_legacy_evidence(directory, row):
                        if hashlib.sha256(candidate.encode()).hexdigest() == expected}
             result["request_digest_state"] = ("RETAINED_INTENT_MATCHED" if len(matches) == 1
                                              else "RETAINED_INTENT_NOT_RECONSTRUCTED")
+            if not lexical_bounded:
+                result["request_reconstruction_limit"] = "LEXICAL_INPUT_BUDGET"
         try:
             receipt = _historical_batch_json(directory, "result.json", budget)
         except FileNotFoundError:
@@ -6017,6 +6075,8 @@ def _historical_evidence_rows(*, verification_requests=None):
                 route = "record_integrity_review"
             elif execution != "UNKNOWN":
                 route = "evidence_gap_review"
+            elif _settled_pre_child_e2big(data):
+                route = "local_pre_child_failure_review"
             elif receipt_capable and remote_receipt != "AVAILABLE":
                 route = "existing_remote_receipt_readback"
             else:

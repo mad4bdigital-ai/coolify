@@ -715,3 +715,18 @@ existing read-only process-state adapter. All selected bindings must match the
 receipt-bound anchor connection, and the fence and bindings are rechecked.
 No original command, signal, receipt mutation, global process inventory,
 remote tree settlement or release authority is provided.
+
+
+### Oversized SSH argument admission and historical review
+
+Before creating a job directory or spawning a worker, admission measures the
+actual wrapped SSH argument including the terminating byte against Linux's
+32-page single-argument exec limit. Rejected requests retain the existing
+admission outcome; no alternate arbitrary command, automatic retry, or
+claim about aggregate exec capacity. Use existing registered artifact or
+bounded operations when applicable. Exact local pre-child E2BIG settlement
+suppresses futile receipt recovery under the existing recovery lock and
+routes historical review separately, without modifying original receipts.
+Legacy association reads accept input up to 8 MiB within an explicit total
+budget; oversized lexical reconstruction is deferred, not assumed matched.
+The general historical batch read limit is unchanged.
