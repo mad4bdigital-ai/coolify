@@ -81,6 +81,23 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["read"]["execute"]["state"], "REGISTERED_READBACK_ROUTE")
         self.assertEqual(self.calls, [])
 
+    def test_transport_plan_inventory_uses_registered_readback_facade(self):
+        from remote_transport import READBACK_OPERATION_REGISTRY
+        inventory = next(name for name, spec in READBACK_OPERATION_REGISTRY.items()
+                         if spec["family"] == "inventory")
+        volume = 1024 * 1024
+        args = {**READ, "operation": inventory, "expected_payload_bytes": volume}
+        before = dict(args)
+        plan = w._operation_transport_plan("readback", args)
+        self.assertEqual(plan["storage_reservation_bytes"], jobs.inventory_storage_reservation(volume))
+        self.assertEqual(plan["storage_basis"], "explicit_inventory_volume_hint")
+        self.assertEqual(args, before)
+        self.assertFalse(plan["execution_authorized"])
+        self.assertNotIn("storage_reservation_bytes", w._operation_transport_plan(
+            "readback", {**args, "operation": READ["operation"]}))
+        self.assertEqual(w._observe_operation_transport(
+            "readback", {**args, "operation": "unregistered_fixture"})["state"], "UNAVAILABLE")
+
     def test_transport_plan_large_shell_reports_wrapper_limit_without_rewriting(self):
         task = write("large")
         task["args"].update(command="x" * 200000, timeout_seconds=60)

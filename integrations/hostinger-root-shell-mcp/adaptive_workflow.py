@@ -859,8 +859,8 @@ def _operation_transport_plan(kind, args):
     volume = args.get("expected_payload_bytes")
     storage = {}
     if type(volume) is int and volume > 0:
-        from remote_transport import readback_operation_spec
-        if readback_operation_spec(args["operation"])["family"] == "inventory":
+        from readback_operations import acceptance_contract_context
+        if acceptance_contract_context(args["operation"])["family"] == "inventory":
             storage = {"storage_reservation_bytes": jobs.inventory_storage_reservation(volume),
                        "storage_basis": "explicit_inventory_volume_hint"}
     return {**base, **storage, "state": "REGISTERED_READBACK_ROUTE",
