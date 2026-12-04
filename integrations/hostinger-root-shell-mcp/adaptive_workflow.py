@@ -835,6 +835,49 @@ def describe_acceptance_plan(tasks, max_parallel, readback_retries, catalog):
     return result
 
 
+def _operation_transport_plan(kind, args):
+    """Observe existing routes without changing intent or authorizing execution."""
+    base = {"kind": kind, "execution_authorized": False, "automatic_retry": False,
+            "request_modified": False, "payload_size_verified": False}
+    if kind == "shell":
+        # An omitted timeout is resolved by the submission engine from history.
+        timeout = args.get("timeout_seconds", 3600)
+        report = jobs.inspect_shell_request_contract(
+            args["command"], args.get("key_name", ""), timeout, mode="async")
+        return {**base, "state": report["state"],
+                "command_utf8_bytes": len(args["command"].encode("utf-8")),
+                "timeout_basis": "explicit" if "timeout_seconds" in args else "illustrative_default",
+                "transport_selection": report.get("transport_selection")}
+    if kind == "native":
+        from native_operations import inspect_request_contract
+        request = {k: v for k, v in args.items() if k != "timeout_seconds"}
+        report = inspect_request_contract(request)
+        # Envelope bytes are not artifact bytes or decoded application payload bytes.
+        return {**base, "state": report["state"],
+                "request_json_bytes": len(json.dumps(request, sort_keys=True,
+                                                     separators=(",", ":")).encode("utf-8")),
+                "transport_selection": report.get("transport_selection")}
+    return {**base, "state": "REGISTERED_READBACK_ROUTE",
+            "transport_selection": {"route": "existing_readback_worker"}}
+
+
+def _observe_operation_transport(kind, args):
+    try:
+        return _operation_transport_plan(kind, args)
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        return {"kind": kind, "state": "UNAVAILABLE", "execution_authorized": False,
+                "request_modified": False, "automatic_retry": False}
+
+
+def describe_transport_plan(tasks, max_parallel, readback_retries, catalog):
+    """Preview validated DAG members and independent verification routes."""
+    _validate(tasks, max_parallel, readback_retries, catalog)
+    return {task["id"]: {
+        "execute": _observe_operation_transport(task["kind"], task["args"]),
+        **({"verify": _observe_operation_transport("readback", task["verification"]["args"])}
+           if task["kind"] == "shell" else {})} for task in tasks}
+
+
 def discover_dependencies(tasks, max_parallel, readback_retries, catalog):
     """Infer only exact, uniquely produced registered readback dependencies.
 
@@ -2148,6 +2191,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             slots = min(slots, max(0, plan_limit - sum(c[0] == plan_id for c in active)))
         dispatched = []
         deferred = {}
+        transport_plan = {}
         external_active, external_unresolved = _external_activity(records)
         slots = max(0, slots - len(external_active))
         from remote_resources import resource_identity
@@ -2177,6 +2221,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                 deferred[name] = "acceptance_contract_" + contract_state.lower()
                 continue
             kind, args = _operation(task, node["phase"])
+            transport_plan[name] = _observe_operation_transport(kind, args)
             other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.
@@ -2332,6 +2377,7 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                                                     "remote_process_tree_verified": False, **capacity,
                                                     "remote_capacity_verified": False,
                                                     "remote_observations": list(observations.values()),
+                                                    "transport_plan": transport_plan,
                                                     "dependency_observation_plan": dependency_plan,
                                                     "dependency_observations": dependency_reports,
                                                     "remote_accounting_scope": "exact_enrolled_host_group_and_known_external_readbacks"}}

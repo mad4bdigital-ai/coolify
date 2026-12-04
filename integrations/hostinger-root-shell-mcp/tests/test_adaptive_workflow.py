@@ -62,6 +62,45 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def advance(self, plan_id=None):
         return await w.advance(plan_id or self.id, self.submit, self.submit)
 
+    def test_transport_plan_discovery_preserves_intent_and_verification(self):
+        task = write("shell")
+        native = {"id": "artifact", "kind": "native", "args": {
+            "operation": "artifact_delivery", "target_id": "fixture", "scope_id": "fixture:site",
+            "artifact_sha256": "a" * 64, "chunk_count": 2, "filename": "data.zip"}}
+        tasks = [task, native, read("read")]
+        before = w._digest(tasks)
+        plan = w.describe_transport_plan(tasks, None, 1, CATALOG)
+        self.assertEqual(w._digest(tasks), before)
+        self.assertEqual(plan["shell"]["execute"]["timeout_basis"], "illustrative_default")
+        self.assertEqual(plan["shell"]["execute"]["command_utf8_bytes"], len("fixture"))
+        self.assertEqual(plan["shell"]["verify"]["state"], "REGISTERED_READBACK_ROUTE")
+        route = plan["artifact"]["execute"]["transport_selection"]
+        self.assertEqual(route["route"]["route"], "verified_artifact_stream")
+        self.assertFalse(route["payload_size_verified"])
+        self.assertFalse(plan["artifact"]["execute"]["execution_authorized"])
+        self.assertEqual(plan["read"]["execute"]["state"], "REGISTERED_READBACK_ROUTE")
+        self.assertEqual(self.calls, [])
+
+    def test_transport_plan_large_shell_reports_wrapper_limit_without_rewriting(self):
+        task = write("large")
+        task["args"].update(command="x" * 200000, timeout_seconds=60)
+        with patch.object(jobs, "_ssh_argument_size_observation", return_value={
+                "state": "SINGLE_ARGUMENT_LIMIT_EXCEEDED", "largest_argument_bytes": 200001}):
+            report = w.describe_transport_plan([task], None, 1, CATALOG)["large"]["execute"]
+        self.assertEqual(report["transport_selection"]["state"], "ALL_PREVIEWED_WRAPPERS_EXCEED_LIMIT")
+        self.assertEqual(report["timeout_basis"], "explicit")
+        self.assertFalse(report["request_modified"])
+        self.assertFalse(report["automatic_retry"])
+        self.assertEqual(self.calls, [])
+
+    async def test_wave_reports_transport_without_changing_batch_identity(self):
+        task = write("shell")
+        self.create([task])
+        report = await self.advance()
+        self.assertEqual(report["dispatch"]["transport_plan"]["shell"]["kind"], "shell")
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["shell"])
+        self.assertEqual(len(self.calls), 1)
+
     def test_omitted_shell_key_preserves_independent_verification_requirement(self):
         task = write("auto")
         del task["args"]["key_name"]
