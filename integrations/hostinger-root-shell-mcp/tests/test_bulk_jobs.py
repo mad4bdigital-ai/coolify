@@ -1020,6 +1020,44 @@ class BulkJobTests(unittest.TestCase):
         history = shell_jobs.readback_duration_history()
         self.assertEqual(history[("fixture", "fixture:site", "query_inventory")], [50, 20])
 
+    def test_native_history_uses_verified_receipts_not_exit_codes(self):
+        from datetime import datetime, timezone, timedelta
+        import native_operations as native
+        request = {"operation": "artifact_delivery", "target_id": "fixture",
+                   "scope_id": "fixture:site", "artifact_sha256": "a"*64,
+                   "chunk_count": 1, "filename": "data.zip"}
+        begun = datetime.now(timezone.utc) - timedelta(seconds=60)
+        for i, (accepted, resumed) in enumerate(((True, 0), (True, 50), (False, 0))):
+            job = format(i, "032x")
+            directory = shell_jobs.ROOT / job
+            directory.mkdir()
+            receipt = {"contract": native.CONTRACT, "state": "VERIFIED" if accepted else "UNCONFIRMED",
+                       **{k: request[k] for k in ("operation", "target_id", "scope_id", "filename")},
+                       "expected_sha256": "a"*64, "observed_sha256": "a"*64,
+                       "payload_observation": {"state": "VERIFIED_TRANSFER_SIZE", "bytes": 100,
+                                               "resumed_bytes": resumed, "transferred_bytes": 100-resumed}}
+            (directory / "status.json").write_text(json.dumps({"job_id": job, "job_kind": "native",
+                "native_request": request, "started_at": begun.isoformat()}))
+            (directory / "result.json").write_text(json.dumps({"state": "completed",
+                "native_receipt": receipt, "finished_at": (begun + timedelta(seconds=20+i)).isoformat()}))
+        self.assertEqual(shell_jobs.readback_duration_history(), {})
+        samples = shell_jobs.readback_duration_history(include_volume=True, native_only=True)[
+            ("fixture", "fixture:site", "artifact_delivery")]
+        self.assertEqual(samples, [{"elapsed_seconds": 21}, {"elapsed_seconds": 20,
+            "payload_bytes": 100, "payload_basis": "digest_verified_artifact"}])
+
+    def test_native_timeout_preserves_explicit_and_cold_start_budget(self):
+        import hashlib
+        request = {"operation": "template_cas", "target_id": "fixture", "scope_id": "fixture:site",
+                   "post_id": 1, "expected_sha256": "1"*64,
+                   "replacement_sha256": hashlib.sha256(b"[]").hexdigest(), "value_base64": "W10="}
+        samples = [{"elapsed_seconds": 2000, "payload_bytes": 1,
+                    "payload_basis": "decoded_template_bytes"}] * 3
+        self.assertEqual(shell_jobs.native_timeout_observation(request, samples, 60)["seconds"], 60)
+        self.assertEqual(shell_jobs.native_timeout_observation(request, samples[:2])["seconds"], 3600)
+        self.assertEqual(shell_jobs.native_timeout_observation(request, samples)["seconds"], 8010)
+        self.assertEqual(shell_jobs.native_timeout_observation(request, [{"elapsed_seconds": 60000}]*3)["seconds"], 86400)
+
     def test_volume_history_preserves_verified_byte_measurement(self):
         from datetime import datetime, timezone, timedelta
         begun = datetime.now(timezone.utc) - timedelta(seconds=30)

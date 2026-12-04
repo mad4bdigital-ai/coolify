@@ -8317,7 +8317,53 @@ def recover_single_request(request_id, *, include_output=False):
     return result
 
 
-def readback_duration_history(*, include_volume=False):
+def native_timeout_observation(request, observations, requested=None):
+    """Use comparable verified end-to-end durations, never a transfer SLA."""
+    if requested is not None:
+        return {"seconds": validate_job_timeout(requested), "basis": "explicit",
+                "sample_count": 0}
+    from native_operations import inspect_request_contract
+    payload = inspect_request_contract(request).get("transport_selection", {}).get("payload_observation", {})
+    volume = payload.get("bytes") if payload.get("state") == "INLINE_SIZE_MEASURED" else None
+    durations = [sample["elapsed_seconds"] for sample in observations]
+    estimate = max(durations, default=0)
+    basis = "compatibility_default"
+    if len(durations) >= 3:
+        basis = "verified_native_duration"
+        comparable = [sample for sample in observations
+                      if sample.get("payload_basis") == payload.get("basis")
+                      and sample.get("payload_bytes", 0) > 0]
+        if type(volume) is int and volume > 0 and len(comparable) >= 3:
+            cost = max(sample["elapsed_seconds"] / sample["payload_bytes"] for sample in comparable)
+            estimate = max(estimate, min(86400, volume * cost))
+            basis = "verified_native_volume_estimate"
+    # Do not shrink the existing default or alter inner transport deadlines.
+    seconds = min(86400, max(3600, math.ceil(estimate * 2 + 10))) if len(durations) >= 3 else 3600
+    return {"seconds": seconds, "basis": basis, "sample_count": len(durations)}
+
+
+def _native_history_sample(metadata, receipt):
+    request = metadata["native_request"]
+    if not _verified_native({**metadata, **receipt}):
+        raise ValueError("unverified_native_receipt")
+    context = {k: request[k] for k in ("target_id", "scope_id", "operation")}
+    # Only complete transfers are useful as end-to-end volume samples.
+    # Resumed/idempotent deliveries are deliberately excluded from scaling.
+    payload = receipt["native_receipt"].get("payload_observation", {})
+    if (payload.get("state") == "VERIFIED_TRANSFER_SIZE"
+            and type(payload.get("bytes")) is int and payload["bytes"] > 0
+            and payload.get("resumed_bytes") == 0
+            and payload.get("transferred_bytes") == payload["bytes"]):
+        return context, {"payload_bytes": payload["bytes"], "payload_basis": "digest_verified_artifact"}
+    from native_operations import inspect_request_contract
+    payload = inspect_request_contract(request).get("transport_selection", {}).get("payload_observation", {})
+    if (payload.get("state") == "INLINE_SIZE_MEASURED"
+            and type(payload.get("bytes")) is int and payload["bytes"] > 0):
+        return context, {"payload_bytes": payload["bytes"], "payload_basis": payload["basis"]}
+    return context, {}
+
+
+def readback_duration_history(*, include_volume=False, native_only=False):
     """One local pass over settled receipts; no remote work or new storage."""
     history = {}
     if not ROOT.is_dir():
@@ -8328,15 +8374,22 @@ def readback_duration_history(*, include_volume=False):
                 continue
             metadata = json.loads((directory / "status.json").read_text())
             receipt = json.loads((directory / "result.json").read_text())
-            context = metadata["readback_timing_context"]
             if (metadata.get("job_id") != directory.name
                     or receipt.get("job_id", directory.name) != directory.name
                     or receipt.get("state") != "completed"
-                    or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
-                    or receipt.get("local_worker_exit_verified") is False
-                    or (metadata.get("job_kind") == "inventory"
-                        and receipt.get("inventory_result_state") != "VERIFIED")):
+                    or receipt.get("local_worker_exit_verified") is False):
                 continue
+            if native_only:
+                if metadata.get("job_kind") != "native":
+                    continue
+                context, native_volume = _native_history_sample(metadata, receipt)
+            else:
+                if (metadata.get("job_kind") == "native"
+                        or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+                        or (metadata.get("job_kind") == "inventory"
+                            and receipt.get("inventory_result_state") != "VERIFIED")):
+                    continue
+                context = metadata["readback_timing_context"]
             key = tuple(context[k] for k in ("target_id", "scope_id", "operation"))
             if not all(isinstance(k, str) and k for k in key):
                 continue
@@ -8350,7 +8403,9 @@ def readback_duration_history(*, include_volume=False):
             sample = elapsed
             if include_volume:
                 sample = {"elapsed_seconds": elapsed}
-                measured = receipt.get("inventory_measurement", {})
+                if native_only:
+                    sample.update(native_volume)
+                measured = receipt.get("inventory_measurement", {}) if not native_only else {}
                 if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
                     sample["payload_bytes"] = measured["payload_bytes"]
                     rss = measured.get("peak_worker_rss_bytes")

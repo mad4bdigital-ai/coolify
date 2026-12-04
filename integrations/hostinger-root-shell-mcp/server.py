@@ -1119,19 +1119,23 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
 
 async def _submit_native_workflow_batch(batch_id, operations):
     from native_operations import validate
-    from shell_jobs import replay_batch, start_batch, batch_request_identity
+    from shell_jobs import replay_batch, start_batch, batch_request_identity, readback_duration_history, native_timeout_observation
     identity = batch_request_identity("native", operations)
     existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=1)
     if existing is not None:
         return existing
+    history = (await asyncio.to_thread(readback_duration_history, include_volume=True, native_only=True)
+               if any("timeout_seconds" not in item for item in operations) else {})
     prepared = []
     for item in operations:
         try:
             request = {k: v for k, v in item.items() if k != "timeout_seconds"}
             validate(request)
-            timeout = item.get("timeout_seconds", 3600)
-            if type(timeout) is not int or not 1 <= timeout <= 86400:
+            if "timeout_seconds" in item and type(item["timeout_seconds"]) is not int:
                 raise ValueError("invalid_native_timeout")
+            key = tuple(request[k] for k in ("target_id", "scope_id", "operation"))
+            timeout = native_timeout_observation(request, history.get(key, ()),
+                                                 requested=item.get("timeout_seconds"))["seconds"]
             prepared.append({"native": request, "timeout_seconds": timeout, "key_name": request["target_id"]})
         except ValueError:
             prepared.append({"rejection": "invalid_native_operation"})
