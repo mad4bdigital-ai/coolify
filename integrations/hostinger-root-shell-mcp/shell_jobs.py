@@ -3148,11 +3148,27 @@ def recover_remote_receipt(job_id, *, read_timeout=15):
             if sep and rest.startswith(b"MAD4B_STOP_SCOPE_V1 "):
                 raw, scope_raw = first + sep, rest
         parsed = _parse_remote_receipt(raw, job_id, digest) if remote.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
+        if remote.returncode == 0:
+            read_observation = "RECEIPT_FORMAT_OR_IDENTITY_UNCONFIRMED"
+        elif remote.returncode == 4:
+            # Existing remote reader returns 4 for missing OR invalid store,
+            # directory or receipt. Do not claim absence or remote execution.
+            read_observation = "RECEIPT_STORE_CHECK_UNCONFIRMED"
+        elif remote.returncode == 255:
+            read_observation = "SSH_EXIT_255_UNCONFIRMED"
+        else:
+            read_observation = "REMOTE_READ_NONZERO_EXIT"
+    except subprocess.TimeoutExpired:
         parsed = None
         scope_raw = b""
+        read_observation = "RECEIPT_READ_TIMEOUT"
+    except OSError:
+        parsed = None
+        scope_raw = b""
+        read_observation = "LOCAL_RECEIPT_READ_ERROR"
     if parsed is None:
-        return {**base, "reason": "remote_receipt_unavailable"}
+        return {**base, "reason": "remote_receipt_unavailable",
+                "readback_observation": read_observation}
     if legacy and parsed["invocation_id"] != payload["legacy_receipt_invocation"]:
         return {**base, "reason": "remote_invocation_conflict"}
     # A previously observed unit incarnation must agree with the receipt.
@@ -3196,6 +3212,12 @@ _RECEIPT_RECOVERY_REASONS = frozenset((
     "unsupported_or_conflicting_job_identity", "remote_receipt_unavailable",
     "remote_invocation_conflict", "remote_invocation_unconfirmed",
     "remote_receipt_conflict", "receipt_readback_error"))
+
+
+_RECEIPT_READBACK_OBSERVATIONS = frozenset((
+    "RECEIPT_FORMAT_OR_IDENTITY_UNCONFIRMED", "RECEIPT_STORE_CHECK_UNCONFIRMED",
+    "SSH_EXIT_255_UNCONFIRMED", "REMOTE_READ_NONZERO_EXIT",
+    "RECEIPT_READ_TIMEOUT", "LOCAL_RECEIPT_READ_ERROR"))
 
 
 # Bound optional follow-up reads separately from normal receipt recovery.
@@ -3246,6 +3268,11 @@ def _receipt_recovery_progress(directory):
         reason = record.get("reason")
         if reason is not None and (not isinstance(reason, str) or reason not in _RECEIPT_RECOVERY_REASONS):
             raise ValueError("invalid_recovery_reason")
+        read_observation = record.get("readback_observation")
+        if read_observation is not None and (not isinstance(read_observation, str)
+                or read_observation not in _RECEIPT_READBACK_OBSERVATIONS
+                or reason != "remote_receipt_unavailable"):
+            raise ValueError("invalid_readback_observation")
         scope_attempts = record.get("scope_followup_attempts", 0)
         scope_state = record.get("stop_scope_recovery_state")
         if (type(scope_attempts) is not int or not 0 <= scope_attempts <= _STOP_SCOPE_FOLLOWUP_LIMIT
@@ -3255,6 +3282,7 @@ def _receipt_recovery_progress(directory):
         return {**base, "state": record["state"], "attempts": record["attempts"],
                 "next_due_unix": record["next_due"], "last_reason": reason,
                 "reason_state": "RECORDED" if reason else "NOT_RETAINED",
+                **({"readback_observation": read_observation} if read_observation else {}),
                 **({"scope_followup_attempts": scope_attempts,
                     "stop_scope_recovery_state": scope_state} if scope_state is not None else {})}
     except FileNotFoundError:
@@ -3434,6 +3462,10 @@ def _recover_receipt_once(job_id, now, base_delay, max_delay, *, include_receipt
         reason = result.get("reason")
         if isinstance(reason, str) and reason in _RECEIPT_RECOVERY_REASONS:
             record["reason"] = reason
+        observed = result.get("readback_observation")
+        if (reason == "remote_receipt_unavailable" and isinstance(observed, str)
+                and observed in _RECEIPT_READBACK_OBSERVATIONS):
+            record["readback_observation"] = observed
         _write(marker, record)
         return result if include_receipt else {"job_id": job_id, "state": state}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

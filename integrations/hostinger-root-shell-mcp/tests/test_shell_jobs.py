@@ -1502,6 +1502,38 @@ class DurableJobTests(unittest.TestCase):
                 remote.assert_not_called()
             self.assertEqual(shell_jobs.status(job.name, include_logs=False)["execution_evidence"]["execution_state"], "UNKNOWN")
 
+    def test_receipt_readback_failure_observation_retains_bounded_reason(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            identity = {"legacy_receipt_invocation": "1"*32, "remote_intent_sha256": "b"*64}
+            shell_jobs._write(job / "status.json", {"job_id": job.name, "state": "running", **identity})
+            shell_jobs._write(job / "input.json", {**identity,
+                "argv": ["ssh", "root@example.invalid", "private command"]})
+            for code, expected in ((4, "RECEIPT_STORE_CHECK_UNCONFIRMED"),
+                                   (255, "SSH_EXIT_255_UNCONFIRMED"),
+                                   (9, "REMOTE_READ_NONZERO_EXIT"),
+                                   (0, "RECEIPT_FORMAT_OR_IDENTITY_UNCONFIRMED")):
+                with patch.object(shell_jobs.subprocess, "run", return_value=type("R", (),
+                        {"returncode": code, "stdout": b"private unverified response"})()) as read:
+                    result = shell_jobs.recover_remote_receipt(job.name)
+                self.assertEqual(result["reason"], "remote_receipt_unavailable")
+                self.assertEqual(result["readback_observation"], expected)
+                self.assertNotIn("private unverified response", str(result))
+                self.assertNotIn("private command", str(read.call_args))
+                self.assertFalse(result["automatic_retry"])
+            for exc, expected in ((OSError("private"), "LOCAL_RECEIPT_READ_ERROR"),
+                     (shell_jobs.subprocess.TimeoutExpired("ssh", 15), "RECEIPT_READ_TIMEOUT")):
+                with patch.object(shell_jobs.subprocess, "run", side_effect=exc):
+                    result = shell_jobs.recover_remote_receipt(job.name)
+                self.assertEqual(result["readback_observation"], expected)
+            with patch.object(shell_jobs, "recover_remote_receipt", return_value=result):
+                shell_jobs._recover_receipt_once(job.name, 100, 60, 3600)
+            progress = shell_jobs._receipt_recovery_progress(job)
+            self.assertEqual(progress["readback_observation"], "RECEIPT_READ_TIMEOUT")
+            self.assertEqual(progress["next_due_unix"], 160)
+            self.assertFalse((job / "remote-receipt.json").exists())
+
     def test_legacy_receipt_recovery_checks_persisted_invocation_without_replay(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("a"*32)
