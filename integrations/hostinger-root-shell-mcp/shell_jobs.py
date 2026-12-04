@@ -5222,6 +5222,25 @@ def _historical_large_wrapper_candidates(value):
             if (candidate := _historical_canonical_argument(value, start)) is not None]
 
 
+def _historical_transport_intent_candidates(candidates, expected):
+    """Return exact retained transport matches, never an execution decision."""
+    if (not isinstance(expected, str) or len(expected) != 64
+            or any(c not in "0123456789abcdef" for c in expected)):
+        return set()
+    matches = set()
+    remaining = 128 * 1024 * 1024
+    for candidate in candidates:
+        for variant in (candidate, "bash -lc " + shlex.quote(candidate),
+                        "bash -c " + shlex.quote(candidate)):
+            raw = variant.encode("utf-8")
+            remaining -= len(raw)
+            if remaining < 0:
+                raise ValueError("historical_transport_digest_budget")
+            if hashlib.sha256(raw).hexdigest() == expected:
+                matches.add(variant)
+    return matches
+
+
 def _historical_single_shell_observation(job_id, data, manifest):
     """Recover exact single-shell identity; never execute or expose input."""
     contract = manifest.get("request_contract")
@@ -5284,6 +5303,34 @@ def _historical_single_shell_observation(job_id, data, manifest):
             if not following:
                 break
             frontier = following
+        # Historical receipt wrappers may quote an already wrapped root
+        # transport argument. Reconstruct the inner caller only after the
+        # retained transport digest matches uniquely, then require the
+        # independent immutable client request digest as well.
+        expected = data.get("remote_intent_sha256")
+        if not matches and expected and expected == payload.get("remote_intent_sha256"):
+            transport = _historical_transport_intent_candidates(
+                _historical_shell_candidates(payload), expected)
+            if len(transport) == 1:
+                value = next(iter(transport))
+                for prefix in ("bash -lc ", "bash -c "):
+                    if not value.startswith(prefix):
+                        continue
+                    inner = _historical_canonical_argument(value, len(prefix))
+                    if inner is None:
+                        # shlex.quote emits safe words unquoted.
+                        raw = value[len(prefix):]
+                        if raw and shlex.quote(raw) == raw:
+                            inner = raw
+                    if not inner or not inner.strip() or "\x00" in inner:
+                        continue
+                    for key_name in (key, ""):
+                        identity = shell_request_identity(inner, key_name, timeout, mode)
+                        predicates = manifest.get("effect_expectations", {}).get("predicates")
+                        if predicates and predicates[0] is not None:
+                            identity["effect_expectations"] = [predicates[0]]
+                        if _batch_request_digest(identity) == manifest["request_sha256"]:
+                            matches.add(inner)
         if len(matches) != 1:
             return {**base, "state": "REQUEST_NOT_RECONSTRUCTED"}
         command = next(iter(matches))
@@ -6088,12 +6135,10 @@ def _historical_legacy_evidence(directory, row):
             # The original receipt digest hashes the pre-wrapper SSH argument,
             # not necessarily the inner shell program. Rebuild only canonical
             # bash forms and require exact retained digest equality.
-            variants = set(candidates)
-            for candidate in candidates:
-                for prefix in ("bash -lc ", "bash -c "):
-                    variants.add(prefix + shlex.quote(candidate))
-            matches = {candidate for candidate in variants
-                       if hashlib.sha256(candidate.encode()).hexdigest() == expected}
+            try:
+                matches = _historical_transport_intent_candidates(candidates, expected)
+            except ValueError:
+                lexical_bounded, matches = False, set()
             result["request_digest_state"] = ("RETAINED_INTENT_MATCHED" if len(matches) == 1
                                              else "RETAINED_INTENT_NOT_RECONSTRUCTED")
             if not lexical_bounded:

@@ -3342,6 +3342,40 @@ class DurableJobTests(unittest.TestCase):
         self.assertIn(original, candidates)
         self.assertNotIn(original + ";", candidates)
 
+    def test_historical_transport_digest_recovers_nested_original_request(self):
+        import shlex
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            command = "printf '%s' 'historical fixture'"
+            transport = "bash -lc " + shlex.quote(command)
+            digest = hashlib.sha256(transport.encode()).hexdigest()
+            wrapper = shell_jobs._remote_wrapper(transport, job.name, 30,
+                        receipt_invocation="b"*32)
+            payload = {"argv": ["ssh", "root@fixture", wrapper], "timeout": 30,
+                       "remote_intent_sha256": digest}
+            shell_jobs._write(job / "input.json", payload)
+            data = {"job_kind": "direct_shell", "key_name": "fixture",
+                    "timeout_seconds": 30, "remote_intent_sha256": digest}
+            manifest = {"job_ids": [job.name], "request_contract": "registry.direct-root-shell.v1",
+                        "request_sha256": shell_jobs._batch_request_digest(
+                            shell_jobs.shell_request_identity(command, "", 30))}
+            # Force the older lexical path to miss the original inner command.
+            with patch.object(shell_jobs, "_historical_shell_candidates",
+                              return_value={transport}), patch.object(
+                              shell_jobs.shlex, "split", return_value=[]), patch.object(
+                              shell_jobs.subprocess, "run") as remote:
+                result = shell_jobs._historical_single_shell_observation(job.name, data, manifest)
+                self.assertEqual(result["state"], "EXACT_REQUEST_MATCHED")
+                self.assertFalse(result["execution_authorized"])
+                self.assertNotIn(command, str(result))
+                for changed_data, changed_manifest in (({**data, "remote_intent_sha256": "0"*64}, manifest),
+                     (data, {**manifest, "request_sha256": "0"*64})):
+                    result = shell_jobs._historical_single_shell_observation(job.name, changed_data, changed_manifest)
+                    self.assertEqual(result["state"], "REQUEST_NOT_RECONSTRUCTED")
+                remote.assert_not_called()
+
     def test_historical_large_canonical_wrapper_and_memory_budget(self):
         import shlex
         command = "printf '%s' " + shlex.quote("a" * (3 * 1024 * 1024))
