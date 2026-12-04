@@ -1373,7 +1373,10 @@ def _local_worker_admission_activity(directory, metadata, receipt):
     if receipt is None and metadata.get("state") == "queued":
         return True
     if (receipt is None and metadata.get("state") == "running"
-            or isinstance(receipt, dict) and receipt.get("local_worker_exit_verified") is False):
+            or isinstance(receipt, dict) and (
+                receipt.get("local_worker_exit_verified") is False
+                or (receipt.get("state") in ("interrupted", "recovery_required")
+                    and receipt.get("local_worker_exit_verified") is not True))):
         observed = _observe_local_worker(directory, metadata)
         return observed["state"] == "MATCHED_WORKER_OBSERVED"
     return False
@@ -1414,12 +1417,12 @@ def _retained_reservation_reason(directory, metadata, receipt, status_valid, rec
         if _local_settlement_binding(directory, metadata, receipt) is not None:
             return "WORKER_RETIREMENT_UNVERIFIED"
         return "LOCAL_FAILURE_SETTLEMENT_UNAVAILABLE"
-    if receipt.get("local_worker_exit_verified") is False:
-        return "LOCAL_WORKER_EXIT_UNVERIFIED"
     if receipt.get("state") == "interrupted":
         return "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT"
     if receipt.get("state") == "recovery_required":
         return "RECOVERY_REQUIRED_WITHOUT_LOCAL_SETTLEMENT"
+    if receipt.get("local_worker_exit_verified") is False:
+        return "LOCAL_WORKER_EXIT_UNVERIFIED"
     return "LOCAL_SETTLEMENT_UNVERIFIED"
 
 
@@ -7601,6 +7604,7 @@ def cancel(job_id):
         # PID/start-time mismatch means the original process is no longer alive.
         # Do not signal a reused PID; mark the job as interrupted, not cancelled.
         _publish_result(directory, {"state": "interrupted", "remote_process_gone": True,
+                                    "local_worker_exit_verified": False,
                                     "remote_cancel_observation": _remote_cancel_evidence(remote.returncode),
                                     "remote_process_tree_verified": False})
         return status(job_id)

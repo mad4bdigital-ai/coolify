@@ -2712,6 +2712,31 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
             kill.assert_not_called()
 
+    def test_interrupted_receipt_preserves_local_worker_activity_until_drain(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
+            job = Path(tmp) / ("a"*32)
+            job.mkdir()
+            metadata = {"job_id": job.name, "state": "running"}
+            shell_jobs._write(job / "status.json", metadata)
+            shell_jobs._write(job / "input.json", {"argv": ["ssh", "host", "remote"]})
+            with patch.object(shell_jobs.subprocess, "run",
+                              return_value=type("R", (), {"returncode": 6})()), \
+                 patch.object(shell_jobs, "_observe_local_worker",
+                              return_value={"state": "MATCHED_WORKER_OBSERVED"}):
+                shell_jobs.cancel(job.name)
+                receipt = json.loads((job / "result.json").read_text())
+                self.assertEqual(receipt["state"], "interrupted")
+                self.assertIs(receipt["local_worker_exit_verified"], False)
+                for observed in (receipt, {"state": "interrupted"}, {"state": "recovery_required"}):
+                    self.assertTrue(shell_jobs._local_worker_admission_activity(job, metadata, observed))
+                self.assertEqual(shell_jobs._reservation_disposition(job, metadata, receipt, True, True)["reason"],
+                                 "ACTIVE_OR_QUEUED_LOCAL_WORKER")
+            with patch.object(shell_jobs, "_observe_local_worker",
+                              return_value={"state": "DIFFERENT_PROCESS_CONTEXT"}):
+                self.assertFalse(shell_jobs._local_worker_admission_activity(job, metadata, receipt))
+                self.assertEqual(shell_jobs._reservation_disposition(job, metadata, receipt, True, True)["reason"],
+                                 "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT")
+
     def test_cancel_timeout_keeps_outcome_unconfirmed(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)):
             job = Path(tmp) / ("c" * 32)
