@@ -67,6 +67,46 @@ def observe_batch_reference(batch_id):
                 context["truncated"] = True
 
 
+def service_instance_hint():
+    """Same process-local identifier already present in lifecycle observations."""
+    return _INSTANCE
+
+
+def lifecycle_associations(instance_ids, report):
+    """Associate only exact admission-instance hints; never certify retirement."""
+    wanted = set(instance_ids)
+    records = {instance: [] for instance in wanted}
+    observed = report.get("state") == "OBSERVED"
+    if observed:
+        for row in report.get("records", []):
+            if row.get("instance_id") in wanted and row.get("event") in (
+                    "service_started", "service_shutdown_observed"):
+                records[row["instance_id"]].append(row)
+    result = {}
+    for instance, rows in records.items():
+        starts = [r for r in rows if r["event"] == "service_started"]
+        stops = [r for r in rows if r["event"] == "service_shutdown_observed"]
+        if not observed:
+            state = "LIFECYCLE_STORE_UNAVAILABLE"
+        elif len(starts) > 1 or len(stops) > 1 or (
+                starts and stops and starts[0]["observed_at_epoch"] > stops[0]["observed_at_epoch"]):
+            state = "LIFECYCLE_SEQUENCE_CONFLICT"
+        elif starts and stops:
+            state = "SERVICE_START_AND_SHUTDOWN_OBSERVED"
+        elif stops:
+            state = "SERVICE_SHUTDOWN_ONLY_OBSERVED"
+        elif starts:
+            state = "SERVICE_START_ONLY_OBSERVED"
+        else:
+            state = "NO_RETAINED_LIFECYCLE_OBSERVATION"
+        result[instance] = {"state": state, "service_instance_hint": instance,
+                            "start_observed_at_epoch": starts[0]["observed_at_epoch"] if len(starts) == 1 else None,
+                            "shutdown_observed_at_epoch": stops[0]["observed_at_epoch"] if len(stops) == 1 else None,
+                            "worker_retirement_verified": False, "local_reservation_release_authorized": False,
+                            "remote_execution_verified": False, "automatic_retry": False}
+    return result
+
+
 def _metadata():
     source = os.environ.get("REGISTRY_SOURCE_COMMIT", "") or os.environ.get("SOURCE_COMMIT", "")
     deployment = (os.environ.get("REGISTRY_DEPLOYMENT_ID", "") or
@@ -178,6 +218,10 @@ class PersistentTransportEvidence:
                     "evicted_count": data["evicted"], "matching_count": len(rows), "records": rows[-limit:]}
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return {**base, "state": "UNAVAILABLE", "records": []}
+
+
+def historical_lifecycle_associations(instance_ids):
+    return lifecycle_associations(instance_ids, durable_transport_evidence().report(limit=_LIMIT))
 
 
 def durable_transport_evidence():

@@ -667,3 +667,15 @@ existing pre-child settlement classifier now recognizes this errno, while
 retaining all exact status/receipt binding, absent child marker, same boot
 and PID namespace, and positive worker retirement requirements. No remote
 execution success, automatic retry, or cross-generation retirement is inferred.
+
+
+### Admission-to-service lifecycle association
+
+New durable job status records capture the admitting process's existing
+transport instance identifier. Historical projection joins this exact hint
+to the retained bounded transport lifecycle ring, without changing its
+record schema. Old jobs without a hint remain unassociated; missing,
+partial and conflicting lifecycle events stay distinct. Service shutdown
+observation precedes final maintenance and is not worker retirement,
+container termination, remote completion, or reservation release authority.
+No extra journal or scheduler is introduced.

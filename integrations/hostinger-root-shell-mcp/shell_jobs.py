@@ -4379,7 +4379,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         if capture_prefix:
             payload["capture_prefix"] = True
     (directory / "input.json").write_text(json.dumps(payload))
+    from transport_diagnostics import service_instance_hint
     metadata = {"job_id": job_id, "state": "queued", "key_name": key_name,
+                "admission_service_instance_hint": service_instance_hint(),
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "storage_reservation_bytes": capacity["new_job_reservation_bytes"],
                 "effect_expectation_admission": effect_context,
@@ -5722,6 +5724,7 @@ def _historical_evidence_rows(*, verification_requests=None):
     rows = []
     batch_cache = {}
     batch_requests, workflow_requests = {}, {}
+    admission_instances = {}
     for directory in sorted(ROOT.iterdir(), key=lambda p: p.name):
         try:
             if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
@@ -5776,6 +5779,10 @@ def _historical_evidence_rows(*, verification_requests=None):
                     or binding.get("historical_operation_context", {}).get("batch_identity_reconstruction")
                     == "BATCH_MEMBER_IDENTITY_CONFLICT"):
                 route = "record_integrity_review"
+            instance = data.get("admission_service_instance_hint")
+            if (isinstance(instance, str) and len(instance) == 32
+                    and all(c in "0123456789abcdef" for c in instance)):
+                admission_instances[directory.name] = instance
             rows.append({"job_id": directory.name, "execution_state": execution,
                          "receipt_state": receipt, "issues": issues,
                          "historical_batch_binding": binding,
@@ -5852,7 +5859,13 @@ def _historical_evidence_rows(*, verification_requests=None):
                     == context.get("verification_request_sha256")):
                 verification_requests[job_id] = args
     observations = _historical_verification_observations(rows)
+    from transport_diagnostics import historical_lifecycle_associations
+    lifecycle = historical_lifecycle_associations(admission_instances.values()) if admission_instances else {}
     for row in rows:
+        row["admission_service_lifecycle"] = lifecycle.get(admission_instances.get(row["job_id"]), {
+            "state": "ADMISSION_SERVICE_INSTANCE_UNAVAILABLE", "worker_retirement_verified": False,
+            "local_reservation_release_authorized": False, "remote_execution_verified": False,
+            "automatic_retry": False})
         reconciliation = observations.get(row["job_id"])
         if reconciliation is not None:
             row["historical_verification_reconciliation"] = reconciliation

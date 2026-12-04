@@ -118,6 +118,26 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(journal.report()["retained_count"], 1)
             self.assertTrue(journal.append({"event": "service_shutdown_observed"}))
 
+    async def test_lifecycle_association_requires_exact_instance_and_remains_advisory(self):
+        from shell_jobs import _write
+        from transport_diagnostics import service_instance_hint, lifecycle_associations
+        with tempfile.TemporaryDirectory() as directory:
+            journal = PersistentTransportEvidence(directory, _write)
+            self.assertTrue(journal.append({"event": "service_started"}))
+            self.assertTrue(journal.append({"event": "service_shutdown_observed"}))
+            instance = service_instance_hint()
+            report = journal.report()
+            found = lifecycle_associations([instance, "0"*32], report)
+            self.assertEqual(found[instance]["state"], "SERVICE_START_AND_SHUTDOWN_OBSERVED")
+            self.assertFalse(found[instance]["worker_retirement_verified"])
+            self.assertFalse(found[instance]["local_reservation_release_authorized"])
+            self.assertEqual(found["0"*32]["state"], "NO_RETAINED_LIFECYCLE_OBSERVATION")
+            self.assertEqual(lifecycle_associations([instance], {"state": "UNAVAILABLE"})[instance]["state"],
+                             "LIFECYCLE_STORE_UNAVAILABLE")
+            report["records"].append(report["records"][0])
+            self.assertEqual(lifecycle_associations([instance], report)[instance]["state"],
+                             "LIFECYCLE_SEQUENCE_CONFLICT")
+
     async def test_bounded_retention_and_corrupt_store_fail_closed(self):
         from shell_jobs import _write
         with tempfile.TemporaryDirectory() as directory:
