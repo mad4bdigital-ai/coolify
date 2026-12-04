@@ -1,4 +1,6 @@
+import errno
 import hashlib
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -22,6 +24,57 @@ class ChunkTransportTests(unittest.TestCase):
             result = assemble(work, digest(data), 2, target)
             self.assertEqual(result["bytes"], len(data))
             self.assertEqual(target.read_bytes(), data)
+
+    def test_assembly_preallocates_exact_chunk_total(self):
+        payload = b"fixture"
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "chunks"
+            target = Path(root) / "output.bin"
+            put_chunk(work, digest(payload), 0, payload, digest(payload))
+            with patch("chunk_transport.os.posix_fallocate") as reserve:
+                result = assemble(work, digest(payload), 1, target)
+            self.assertEqual(reserve.call_args.args[1:], (0, len(payload)))
+            self.assertEqual(result["storage_reservation"], "FILESYSTEM_PREALLOCATED")
+            self.assertEqual(target.read_bytes(), payload)
+
+    def test_assembly_low_disk_and_unsupported_preallocation(self):
+        payload = b"fixture"
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "chunks"
+            target = Path(root) / "output.bin"
+            put_chunk(work, digest(payload), 0, payload, digest(payload))
+            with patch("chunk_transport.os.posix_fallocate",
+                       side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaisesRegex(ValueError, "insufficient_artifact_assembly_storage"):
+                    assemble(work, digest(payload), 1, target)
+            self.assertFalse(target.exists())
+            self.assertFalse(target.with_name("output.bin.partial").exists())
+            with patch("chunk_transport.os.posix_fallocate",
+                       side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+                result = assemble(work, digest(payload), 1, target)
+            self.assertEqual(result["storage_reservation"], "FREE_SPACE_OBSERVED_ONLY")
+            self.assertEqual(target.read_bytes(), payload)
+
+    def test_concurrent_partial_owner_is_not_removed(self):
+        payload = b"fixture"
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "chunks"
+            target = Path(root) / "output.bin"
+            put_chunk(work, digest(payload), 0, payload, digest(payload))
+            partial = target.with_name("output.bin.partial")
+            original = Path.open
+
+            def competing_open(path, mode="r", *args, **kwargs):
+                if path == partial and mode == "xb":
+                    with original(path, "wb") as other:
+                        other.write(b"other-owner")
+                return original(path, mode, *args, **kwargs)
+
+            with patch.object(Path, "open", competing_open):
+                with self.assertRaises(FileExistsError):
+                    assemble(work, digest(payload), 1, target)
+            self.assertEqual(partial.read_bytes(), b"other-owner")
+            self.assertFalse(target.exists())
 
     def test_conflicting_replay_is_denied(self):
         with tempfile.TemporaryDirectory() as root:
@@ -95,7 +148,7 @@ class GenericTransferTests(unittest.IsolatedAsyncioTestCase):
                 imports.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 imports.add((node.module or "").split(".")[0])
-        self.assertTrue(imports <= {"hashlib", "os", "pathlib", "re", "shlex"}, imports)
+        self.assertTrue(imports <= {"errno", "hashlib", "os", "pathlib", "re", "shlex"}, imports)
 
 
 if __name__ == "__main__":

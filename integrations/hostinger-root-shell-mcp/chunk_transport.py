@@ -4,6 +4,7 @@ This module is transport-neutral: caller persists chunks in an isolated
 workspace and uses the existing enrolled SSH transport for delivery.
 No arbitrary command execution or unverified artifact application.
 """
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -52,41 +53,80 @@ def put_chunk(workspace: Path, artifact_sha256: str, index: int,
     return {"state": "VERIFIED", "index": index, "idempotent": False}
 
 
+def _reserve_assembly_space(stream, destination, expected_bytes):
+    """Reserve on the actual assembly filesystem, not the job-log volume."""
+    disk = os.statvfs(destination.parent)
+    if expected_bytes > disk.f_bavail * disk.f_frsize:
+        raise ValueError("insufficient_artifact_assembly_storage")
+    if hasattr(os, "posix_fallocate"):
+        try:
+            os.posix_fallocate(stream.fileno(), 0, expected_bytes)
+            return "FILESYSTEM_PREALLOCATED"
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise ValueError("insufficient_artifact_assembly_storage") from None
+            if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+                raise
+    # Preserve compatibility on filesystems without preallocation. A free
+    # space observation is not an exclusive capacity guarantee.
+    return "FREE_SPACE_OBSERVED_ONLY"
+
+
 def assemble(workspace: Path, artifact_sha256: str, count: int,
              destination: Path) -> dict:
     _check_digest(artifact_sha256)
     if type(count) is not int or count <= 0:
         raise ValueError("invalid_chunk_count")
-    root = Path(workspace) / artifact_sha256
+    workspace = Path(workspace)
+    root = workspace / artifact_sha256
     destination = Path(destination)
+    if workspace.is_symlink() or root.is_symlink():
+        raise ValueError("invalid_workspace")
     if destination.exists() or destination.is_symlink():
         raise ValueError("destination_already_exists")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp = destination.with_name(destination.name + ".partial")
     if temp.exists() or temp.is_symlink():
         raise ValueError("partial_artifact_exists")
+    expected = 0
+    for index in range(count):
+        part = root / f"{index:012d}.chunk"
+        if not part.is_file() or part.is_symlink():
+            raise ValueError(f"missing_chunk:{index}")
+        size = part.stat().st_size
+        if size <= 0:
+            raise ValueError("empty_chunk")
+        expected += size
     digest = hashlib.sha256()
     total = 0
-    try:
-        with temp.open("xb") as out:
+    # Only the creator of this exclusive partial may remove it. Concurrent
+    # requests for the same content cannot reserve a second assembly.
+    with temp.open("xb") as out:
+        try:
+            reservation = _reserve_assembly_space(out, destination, expected)
             for index in range(count):
                 part = root / f"{index:012d}.chunk"
                 if not part.is_file() or part.is_symlink():
                     raise ValueError(f"missing_chunk:{index}")
                 with part.open("rb") as stream:
                     while block := stream.read(1024 * 1024):
+                        total += len(block)
+                        if total > expected:
+                            raise ValueError("assembly_size_changed")
                         out.write(block)
                         digest.update(block)
-                        total += len(block)
+            if total != expected:
+                raise ValueError("assembly_size_changed")
             out.flush()
             os.fsync(out.fileno())
-        if digest.hexdigest() != artifact_sha256:
-            raise ValueError("artifact_checksum_mismatch")
-        os.replace(temp, destination)
-        return {"state": "VERIFIED", "sha256": artifact_sha256,
-                "bytes": total, "chunks": count}
-    finally:
-        temp.unlink(missing_ok=True)
+            if digest.hexdigest() != artifact_sha256:
+                raise ValueError("artifact_checksum_mismatch")
+            # Atomic no-clobber publication on the same filesystem.
+            os.link(temp, destination)
+            return {"state": "VERIFIED", "sha256": artifact_sha256,
+                    "bytes": total, "chunks": count, "storage_reservation": reservation}
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def resume_transfer_command(destination, expected_sha256, total, *, offset=None, prefix=None):
