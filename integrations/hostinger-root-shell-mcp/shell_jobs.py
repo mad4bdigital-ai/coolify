@@ -2816,9 +2816,23 @@ def legacy_deployment_connection_discovery():
             first = _legacy_deployment_connection_projection(names)
             second = _legacy_deployment_connection_projection(names)
             end = ROOT.lstat()
-            if (first != second or _release_local_inventory_names(fd) != names
+            last_names = _release_local_inventory_names(fd)
+            if (first != second or last_names != names
                     or (root.st_dev, root.st_ino, root.st_mtime_ns, root.st_ctime_ns) !=
                        (end.st_dev, end.st_ino, end.st_mtime_ns, end.st_ctime_ns)):
+                # Preserve useful diagnostic counts, never a reusable snapshot,
+                # when an unchanged observed cohort is overtaken by new work.
+                if (first == second and (root.st_dev, root.st_ino) == (end.st_dev, end.st_ino)
+                        and set(names) < set(last_names)):
+                    return {**base, "reason": "legacy_inventory_grew",
+                            "cohort_review": {"scope": "initial_names_only",
+                                "snapshot_consistent": False, "projection_counts_agree": True,
+                                "initial_name_count": len(names),
+                                "additional_name_count": len(last_names) - len(names),
+                                "counts": first["counts"],
+                                "groups": [{k: v for k, v in group.items()
+                                            if k not in ("anchor_job_id", "anchor_evidence_sha256")}
+                                           for group in first["groups"]]}}
                 return {**base, "reason": "legacy_inventory_changed"}
             counts = first["counts"]
             incomplete = any(counts.get(k, 0) for k in ("identity_conflicts",
@@ -2831,6 +2845,93 @@ def legacy_deployment_connection_discovery():
             os.close(fd)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {**base, "reason": "legacy_inventory_unavailable"}
+
+
+def _legacy_scope_read_binding(job_id):
+    directory = _path(job_id)
+    budget = [4 * 1024 * 1024]
+    metadata = _historical_batch_json(directory, "status.json", budget)
+    payload = _historical_batch_json(directory, "input.json", budget)
+    argv = payload.get("argv")
+    if (metadata.get("job_id") != job_id
+            or metadata.get("containment_backend", "legacy_process_group") != "legacy_process_group"
+            or payload.get("containment_backend", "legacy_process_group") != "legacy_process_group"
+            or not isinstance(argv, list) or len(argv) < 3
+            or not all(isinstance(arg, str) for arg in argv) or argv[0] != "ssh"
+            or not argv[-2].startswith("root@") or job_id not in argv[-1]
+            or "setsid timeout -k 5 " not in argv[-1]):
+        raise ValueError("legacy_scope_binding_unconfirmed")
+    return metadata, payload, argv
+
+
+def observe_legacy_deployment_scopes(candidate_sha, anchor_job_id, job_ids):
+    """Observe selected exact legacy job markers, not all processes on a host.
+
+    Uses the existing per-job readback and parser, without publishing remote
+    observations or executing the original command. Requires a paused fence.
+    """
+    base = {"contract": "registry.legacy-deployment-scope-observation.v1",
+            "state": "UNCONFIRMED", "items": [], "remote_settlement_verified": False,
+            "remote_process_tree_verified": False, "deployment_authorized": False,
+            "untracked_execution_excluded": False, "mutation_performed": False,
+            "automatic_retry": False}
+    if (not _valid_fence_identity(candidate_sha, 40)
+            or not _valid_fence_identity(anchor_job_id, 32)
+            or not isinstance(job_ids, list) or not 1 <= len(job_ids) <= 4
+            or not all(_valid_fence_identity(j, 32) for j in job_ids)
+            or len(set(job_ids)) != len(job_ids)):
+        return {**base, "reason": "invalid_legacy_scope_request"}
+    try:
+        root = ROOT.lstat()
+        fence = _read_deployment_fence()
+        if ROOT.is_symlink() or not fence or fence["candidate_sha"] != candidate_sha:
+            return {**base, "reason": "deployment_fence_required_or_mismatch"}
+        m, p, argv = _legacy_scope_read_binding(anchor_job_id)
+        anchor = status(anchor_job_id, include_logs=False)
+        evidence = anchor["execution_evidence"]
+        if (not _legacy_receipt_enabled(m) or not _legacy_receipt_enabled(p)
+                or m["legacy_receipt_invocation"] != p["legacy_receipt_invocation"]
+                or m.get("legacy_receipt_store") != p.get("legacy_receipt_store")
+                or not _valid_fence_identity(p.get("remote_intent_sha256"), 64)
+                or m.get("remote_intent_sha256") != p["remote_intent_sha256"]
+                or anchor.get("job_id") != anchor_job_id or anchor["diagnostics"]["issues"]
+                or evidence.get("remote_receipt_state") != "AVAILABLE"
+                or evidence.get("remote_invocation_id") != m["legacy_receipt_invocation"]):
+            return {**base, "reason": "exact_legacy_receipt_required"}
+        bindings = {}
+        for job_id in job_ids:
+            binding = _legacy_scope_read_binding(job_id)
+            if binding[2][:-1] != argv[:-1]:
+                return {**base, "reason": "legacy_scope_connection_mismatch"}
+            bindings[job_id] = binding
+        items = []
+        for job_id, (_, payload, job_argv) in bindings.items():
+            if _read_deployment_fence() != fence:
+                return {**base, "reason": "legacy_scope_fence_changed"}
+            try:
+                response = subprocess.run(_legacy_process_state_argv(
+                    job_argv, job_id, private_home=payload.get("private_home") is True),
+                    capture_output=True, timeout=10)
+                observed = (_parse_legacy_process_state(response.stdout) if response.returncode == 0
+                            else {"state": "UNCONFIRMED"})
+            except (OSError, subprocess.TimeoutExpired):
+                observed = {"state": "UNCONFIRMED"}
+            items.append({"job_id": job_id, **observed, "remote_process_tree_verified": False})
+        end = ROOT.lstat()
+        final = status(anchor_job_id, include_logs=False)
+        if (_read_deployment_fence() != fence or ROOT.is_symlink()
+                or (root.st_dev, root.st_ino) != (end.st_dev, end.st_ino)
+                or _legacy_scope_read_binding(anchor_job_id) != (m, p, argv)
+                or final.get("job_id") != anchor_job_id or final["diagnostics"]["issues"]
+                or final["execution_evidence"] != evidence
+                or any(_legacy_scope_read_binding(j) != b for j, b in bindings.items())):
+            return {**base, "reason": "legacy_scope_binding_changed"}
+        return {**base, "state": "OBSERVED_SCOPES", "items": items,
+                "candidate_sha": candidate_sha, "anchor_job_id": anchor_job_id,
+                "connection_binding_sha256": _batch_request_digest(argv[:-1]),
+                "scope": "selected_retained_legacy_markers_only"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**base, "reason": "legacy_scope_observation_unavailable"}
 
 
 def _deployment_connection_groups():

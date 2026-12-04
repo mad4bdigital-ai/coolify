@@ -1017,6 +1017,18 @@ async def discover_registry_legacy_deployment_connections() -> dict:
 
 
 @server.tool()
+async def observe_registry_legacy_deployment_scopes(candidate_sha: str, anchor_job_id: str,
+                                                     job_ids: list[str]) -> dict:
+    """Observe up to four selected retained markers on a receipt-bound connection.
+
+    Requires an exact paused candidate. No original commands, signals, writes
+    to job records or deployment authorization.
+    """
+    from shell_jobs import observe_legacy_deployment_scopes
+    return await asyncio.to_thread(observe_legacy_deployment_scopes, candidate_sha, anchor_job_id, job_ids)
+
+
+@server.tool()
 def assess_registry_deployment_settlement(candidate_sha: str, after: str = "",
                                           limit: int = 100, snapshot: str = "") -> dict:
     """Inspect retained execution evidence against an exact paused candidate.

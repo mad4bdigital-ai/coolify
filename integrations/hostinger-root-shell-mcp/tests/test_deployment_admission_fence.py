@@ -681,6 +681,37 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
             self.assertNotIn("fixture-command", json.dumps(report))
             remote.assert_not_called()
 
+    def test_legacy_scope_observation_uses_existing_reader_and_exact_fence(self):
+        from unittest.mock import Mock
+        anchor, member = "1"*32, "2"*32
+        records = {}
+        for identity in (anchor, member):
+            directory = self.root / identity
+            directory.mkdir()
+            metadata = {"job_id": identity, "legacy_receipt_invocation": "5"*32,
+                        "remote_intent_sha256": "6"*64}
+            payload = {**metadata, "argv": ["ssh", "root@fixture",
+                       "setsid timeout -k 5 10 fixture-command " + identity]}
+            jobs._write(directory / "status.json", metadata)
+            jobs._write(directory / "input.json", payload)
+            records[identity] = {**metadata, "diagnostics": {"issues": []},
+                "execution_evidence": {"remote_receipt_state": "AVAILABLE",
+                                       "remote_invocation_id": "5"*32}}
+        with patch.object(jobs, "status", side_effect=lambda identity, **kw: records[identity]), \
+             patch.object(jobs.subprocess, "run", return_value=Mock(returncode=0,
+                stdout=b"TRACKED_GROUP_AND_SESSION_NOT_OBSERVED\n")) as remote:
+            self.assertEqual(jobs.observe_legacy_deployment_scopes(self.sha, anchor, [member])["reason"],
+                             "deployment_fence_required_or_mismatch")
+            remote.assert_not_called()
+            self.change("pause")
+            report = jobs.observe_legacy_deployment_scopes(self.sha, anchor, [member])
+            self.assertEqual(report["state"], "OBSERVED_SCOPES")
+            self.assertEqual(report["items"][0]["state"], "TRACKED_GROUP_AND_SESSION_NOT_OBSERVED")
+            self.assertFalse(report["remote_process_tree_verified"])
+            self.assertFalse(report["deployment_authorized"])
+            self.assertNotIn("fixture-command", remote.call_args.args[0][-1])
+            self.assertFalse((self.root / member / "remote-state-observation.json").exists())
+
     def test_remote_connection_page_empty_and_fence_change_never_authorize(self):
         self.change("pause")
         report = jobs.deployment_remote_inventory_page(self.sha)

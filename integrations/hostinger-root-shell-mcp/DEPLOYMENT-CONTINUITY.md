@@ -703,3 +703,15 @@ It uses the bounded local inventory and compares two projections. A valid
 receipt anchor is only a candidate for a later scoped observation, not a
 remote inventory, host-equivalence claim or deployment authorization. The
 existing systemd inventory and hold-only transaction contracts are unchanged.
+
+
+### Bounded Legacy scope readback and growing-inventory diagnostics
+
+An append-only name change during otherwise matching local aggregate
+projections exposes an explicitly unconfirmed initial-cohort review, without
+an anchor or snapshot usable for deployment. The optional exact-fence-bound
+scope tool observes at most four selected retained legacy markers through the
+existing read-only process-state adapter. All selected bindings must match the
+receipt-bound anchor connection, and the fence and bindings are rechecked.
+No original command, signal, receipt mutation, global process inventory,
+remote tree settlement or release authority is provided.
