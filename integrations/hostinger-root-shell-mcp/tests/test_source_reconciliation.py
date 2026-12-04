@@ -9,7 +9,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client_tools"))
 from source_reconciliation import (observe, classify, line_evidence,
                                    historical_source_provenance, worker_source_features,
-                                   historical_evidence_compatibility, deployment_source_candidates)
+                                   historical_evidence_compatibility, deployment_source_candidates,
+                                   historical_recovery_correlation, recovery_source_features)
 from checkpoint_writer import publish
 
 
@@ -223,6 +224,36 @@ class SourceReconciliation(unittest.TestCase):
         with self.assertRaises(ValueError):
             deployment_source_candidates(self.repo, "edited.txt", {**manifest,
                 "jobs": [{**job(1, "03"), "started_at": "2026-12-01T00:03:30"}]})
+
+    def test_historical_recovery_correlation_distinguishes_writer_from_execution(self):
+        old = self.git("rev-parse", "HEAD").strip()
+        raw = b"def recover_active_jobs(): return {'state': 'interrupted', 'remote_process_gone': True}\ndef cancel(): return {'state': 'interrupted', 'remote_process_gone': True}\n"
+        (self.repo / "edited.txt").write_bytes(raw)
+        self.git("commit", "-qam", "recovery shape")
+        new = self.git("rev-parse", "HEAD").strip()
+        def dep(n, revision, start, end):
+            return {"application_uuid": "app", "deployment_uuid": str(n), "commit": revision,
+                    "status": "finished", "created_at": f"2026-12-01T00:{start}:00Z",
+                    "finished_at": f"2026-12-01T00:{end}:00Z"}
+        job = {"application_uuid": "app", "job_id": "a"*32, "state": "interrupted",
+               "started_at": "2026-12-01T00:03:00Z", "finished_at": "2026-12-01T00:07:00Z",
+               "remote_process_gone": True}
+        manifest = {"application_uuid": "app", "deployments": [dep(1, old, "01", "02"), dep(2, new, "04", "06")],
+                    "jobs": [job, {**job, "job_id": "b"*32, "remote_process_terminated": True},
+                             {**job, "job_id": "c"*32, "remote_process_gone": False, "remote_process_terminated": True}]}
+        report = historical_recovery_correlation(self.repo, "edited.txt", manifest)
+        self.assertEqual([r["state"] for r in report["records"]],
+                         ["STARTUP_RECOVERY_SHAPE_COMPATIBLE", "RECOVERY_MARKER_UNCONFIRMED",
+                          "STARTUP_RECOVERY_SHAPE_NOT_OBSERVED"])
+        first = report["records"][0]
+        self.assertEqual(first["recovery_source_candidates"][0]["compatible_literal_functions"],
+                         ["cancel", "recover_active_jobs"])
+        self.assertEqual(report["worker_source_review"]["records"][0]["source_candidates"][0]["deployments"][0]["commit"], old)
+        self.assertEqual(first["recovery_source_candidates"][0]["deployments"][0]["commit"], new)
+        self.assertFalse(report["startup_invocation_verified"])
+        self.assertFalse(first["settlement_authorized"])
+        self.assertIsNone(recovery_source_features(b"not valid python !"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_no_source_mutation(self):
         before = self.git("status", "--porcelain")

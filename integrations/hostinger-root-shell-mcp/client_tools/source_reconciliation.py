@@ -437,6 +437,87 @@ def deployment_source_candidates(repo, path, manifest):
             "runtime_identity_verified": False, "automatic_retry": False, "settlement_authorized": False}
 
 
+def recovery_source_features(raw):
+    """Observe literal result shapes; never execute historical source."""
+    try:
+        syntax = ast.parse(raw)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    writers = {}
+    for node in syntax.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        markers = set()
+        for value in ast.walk(node):
+            if not isinstance(value, ast.Dict):
+                continue
+            fields = {k.value: v.value for k, v in zip(value.keys, value.values)
+                      if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                      and isinstance(v, ast.Constant)}
+            if fields.get("state") == "interrupted":
+                markers.update(key for key in ("remote_process_gone", "remote_process_terminated")
+                               if fields.get(key) is True)
+        if markers:
+            writers[node.name] = sorted(markers)
+    return writers
+
+
+def historical_recovery_correlation(repo, path, manifest):
+    """Review recorded finish-time source candidates separately from workers."""
+    original = deployment_source_candidates(repo, path, manifest)
+    jobs = {row["job_id"]: row for row in manifest["jobs"]}
+    finish_manifest = {**manifest, "jobs": [
+        {**row, "started_at": row["finished_at"]} for row in jobs.values() if row.get("finished_at")]}
+    finish = deployment_source_candidates(repo, path, finish_manifest)
+    indexed = {row["job_id"]: row for row in finish["records"]}
+    cache, counts, records = {}, {}, []
+    budget = 128 * 1024 * 1024
+    for row in original["records"]:
+        identity = row["job_id"]
+        evidence = jobs[identity]
+        markers = [key for key in ("remote_process_gone", "remote_process_terminated")
+                   if evidence.get(key) is True]
+        candidate = indexed.get(identity, {})
+        groups = []
+        for group in candidate.get("source_candidates", []):
+            oid = group["blob"]
+            if oid not in cache:
+                cache[oid] = None
+                try:
+                    size = int(git(repo, "cat-file", "-s", oid))
+                    if not 0 <= size <= min(16 * 1024 * 1024, budget):
+                        raise ValueError("recovery_source_budget")
+                    raw = git(repo, "cat-file", "blob", oid)
+                    if len(raw) != size:
+                        raise ValueError("recovery_source_size")
+                    budget -= size
+                    cache[oid] = recovery_source_features(raw)
+                except (OSError, subprocess.CalledProcessError, ValueError):
+                    pass
+            features = cache[oid]
+            matches = sorted(name for name, values in (features or {}).items()
+                             if len(markers) == 1 and markers[0] in values)
+            groups.append({**group, "static_review_available": features is not None,
+                           "compatible_literal_functions": matches})
+        if evidence.get("state") != "interrupted" or len(markers) != 1:
+            state = "RECOVERY_MARKER_UNCONFIRMED"
+        elif candidate.get("state") != "SINGLE_SOURCE_CANDIDATE" or any(
+                not group["static_review_available"] for group in groups):
+            state = "RECOVERY_SOURCE_REVIEW_INCOMPLETE"
+        elif any("recover_active_jobs" in group["compatible_literal_functions"] for group in groups):
+            state = "STARTUP_RECOVERY_SHAPE_COMPATIBLE"
+        else:
+            state = "STARTUP_RECOVERY_SHAPE_NOT_OBSERVED"
+        counts[state] = counts.get(state, 0) + 1
+        records.append({"job_id": identity, "state": state, "recorded_marker": markers[0] if len(markers) == 1 else None,
+                        "worker_source_state": row["state"], "recovery_source_candidates": groups,
+                        "startup_invocation_verified": False, "execution_verified": False,
+                        "settlement_authorized": False})
+    return {"contract": "registry.historical-recovery-correlation.v1", "counts": counts,
+            "records": records, "worker_source_review": original, "finish_source_review": finish,
+            "startup_invocation_verified": False, "settlement_authorized": False, "automatic_retry": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository")
@@ -455,7 +536,10 @@ def main():
     parser.add_argument("--worker-source-review", action="store_true")
     parser.add_argument("--historical-evidence-manifest")
     parser.add_argument("--deployment-source-manifest")
+    parser.add_argument("--historical-recovery-review", action="store_true")
     args = parser.parse_args()
+    if args.historical_recovery_review and not args.deployment_source_manifest:
+        parser.error("historical recovery review requires deployment source manifest")
     if args.worker_source_review and not args.historical_source_path:
         parser.error("worker source review requires historical source mode")
     records = []
@@ -465,7 +549,8 @@ def main():
     if args.deployment_source_manifest:
         if not args.historical_source_path or args.historical_evidence_manifest or args.historical_source_digest or args.discover or args.manifest or args.snapshot_dir or args.worker_source_review:
             parser.error("deployment source mode requires source path and explicit manifest")
-        report = deployment_source_candidates(args.repository, args.historical_source_path,
+        review = historical_recovery_correlation if args.historical_recovery_review else deployment_source_candidates
+        report = review(args.repository, args.historical_source_path,
             json.loads(Path(args.deployment_source_manifest).read_text()))
     elif args.historical_evidence_manifest:
         if not args.historical_source_path or args.historical_source_digest or args.discover or args.manifest or args.snapshot_dir:
