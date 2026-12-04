@@ -1059,6 +1059,23 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(spawn.call_count, 2)
         self.assertEqual(capacity["reserved_bytes"], 2 * per_job)
 
+    def test_native_request_storage_budget_rejects_without_worker(self):
+        request = {"operation": "artifact_delivery", "target_id": "fixture",
+                   "scope_id": "fixture:site", "artifact_sha256": "a" * 64,
+                   "chunk_count": 2, "filename": "data.zip"}
+        budget = shell_jobs.native_request_storage_observation(request)
+        self.assertEqual(budget["storage_reservation_bytes"],
+                         4 * shell_jobs.MAX_LOG_BYTES + 3 * budget["request_json_bytes"])
+        self.assertFalse(budget["artifact_size_verified"])
+        disk = type("Disk", (), {"f_bavail": shell_jobs.MIN_FREE_BYTES + 4 * shell_jobs.MAX_LOG_BYTES,
+                                 "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs.subprocess, "Popen") as spawn:
+            report = shell_jobs.start_batch(self.batch_id, [{"native": request,
+                "timeout_seconds": 10, "key_name": "fixture"}])
+        self.assertEqual(report["items"][0]["admission"]["error"], "insufficient_job_storage")
+        spawn.assert_not_called()
+
     def test_larger_than_available_inventory_is_rejected_without_dispatch(self):
         request = {"target_id": "fixture", "scope_id": "fixture:site",
                    "operation": "query_inventory", "post_id": 0}

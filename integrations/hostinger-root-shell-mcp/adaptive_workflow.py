@@ -854,8 +854,7 @@ def _operation_transport_plan(kind, args):
         report = inspect_request_contract(request)
         # Envelope bytes are not artifact bytes or decoded application payload bytes.
         return {**base, "state": report["state"],
-                "request_json_bytes": len(json.dumps(request, sort_keys=True,
-                                                     separators=(",", ":")).encode("utf-8")),
+                **jobs.native_request_storage_observation(request),
                 "transport_selection": report.get("transport_selection")}
     return {**base, "state": "REGISTERED_READBACK_ROUTE",
             "transport_selection": {"route": "existing_readback_worker"}}
@@ -2222,6 +2221,13 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
                 continue
             kind, args = _operation(task, node["phase"])
             transport_plan[name] = _observe_operation_transport(kind, args)
+            transport = transport_plan[name].get("transport_selection") or {}
+            # A preview with an illustrative timeout or a backend-dependent
+            # result cannot override the actual worker's admission decision.
+            if (kind == "shell" and "timeout_seconds" in args
+                    and transport.get("state") == "ALL_PREVIEWED_WRAPPERS_EXCEED_LIMIT"):
+                deferred[name] = "shell_transport_requires_replanning"
+                continue
             other_claims = [claim for claim in claims if claim[:2] != (plan_id, name)]
             # Arbitrary root commands have unknown write sets. Do not infer
             # disjoint resources from a caller-provided label or key alias.

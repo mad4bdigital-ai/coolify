@@ -4562,6 +4562,16 @@ def _ssh_argument_size_observation(argv):
             "aggregate_exec_capacity_verified": False, "automatic_retry": False}
 
 
+def native_request_storage_observation(request):
+    """Estimate local durable JSON storage, not streamed artifact size or RSS."""
+    encoded_bytes = len(json.dumps(request).encode("utf-8"))
+    # Input, status and a transient status replacement all contain the request.
+    return {"contract": "registry.native-request-storage.v1",
+            "request_json_bytes": encoded_bytes,
+            "storage_reservation_bytes": 4 * MAX_LOG_BYTES + 3 * encoded_bytes,
+            "artifact_size_verified": False, "memory_requirement_verified": False}
+
+
 def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None, private_home=False, inventory=None, timing_context=None, expected_payload_bytes=None, memory_reservation_bytes=None, capture_prefix=False, native=None):
     # No extra worker or authorization path. Coordinate only where a
     # workflow has an active claim; untouched legacy submissions use the
@@ -4595,6 +4605,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
         # worker/log overhead. This is an estimate, not a payload limit.
         reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
+    native_storage = native_request_storage_observation(native) if native is not None else None
+    if native_storage is not None:
+        reservation = native_storage["storage_reservation_bytes"]
     if capture_prefix:
         reservation = (reservation or 4 * MAX_LOG_BYTES) + 4 * DIRECT_PREFIX_BYTES
     capacity_options = {"include_compute": True, "_include_advisory": False}
@@ -4692,7 +4705,8 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
         if memory_reservation_bytes is not None:
             metadata["memory_reservation_bytes"] = memory_reservation_bytes
     if native is not None:
-        metadata.update(job_kind="native", native_request=native)
+        metadata.update(job_kind="native", native_request=native,
+                        native_request_storage=native_storage)
     if private_home and inventory is None:
         metadata["job_kind"] = "scoped_readback"
     if capture_prefix:

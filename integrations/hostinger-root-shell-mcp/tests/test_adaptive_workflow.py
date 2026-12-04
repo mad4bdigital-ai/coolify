@@ -93,6 +93,35 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(report["automatic_retry"])
         self.assertEqual(self.calls, [])
 
+    async def test_wave_defers_oversized_explicit_shell_without_claim_or_dispatch(self):
+        task = write("large")
+        task["args"].update(command="x" * 200000, timeout_seconds=60)
+        self.create([task, read("other")])
+        with patch.object(jobs, "_ssh_argument_size_observation", return_value={
+                "state": "SINGLE_ARGUMENT_LIMIT_EXCEEDED", "largest_argument_bytes": 200001}):
+            report = await self.advance()
+        self.assertEqual(report["dispatch"]["deferred"]["large"], "shell_transport_requires_replanning")
+        self.assertEqual(report["nodes"]["large"]["attempts"], [])
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["other"])
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_wave_does_not_defer_backend_dependent_or_illustrative_preview(self):
+        for i, timeout in enumerate((None, 60)):
+            task = write("shell")
+            if timeout is not None:
+                task["args"]["timeout_seconds"] = timeout
+            plan_id = format(i + 1, "032x")
+            self.create([task], plan_id=plan_id)
+            state = ("ALL_PREVIEWED_WRAPPERS_EXCEED_LIMIT" if timeout is None
+                     else "BACKEND_DEPENDENT_SIZE_LIMIT")
+            with patch.object(jobs, "_inspect_shell_transport", return_value={"state": state}):
+                report = await self.advance(plan_id)
+            self.assertEqual(report["dispatch"]["submitted_intents"], ["shell"])
+            self.finish(self.calls[-1])
+            await self.advance(plan_id)
+            self.finish(self.calls[-1])
+            await self.advance(plan_id)
+
     async def test_wave_reports_transport_without_changing_batch_identity(self):
         task = write("shell")
         self.create([task])
