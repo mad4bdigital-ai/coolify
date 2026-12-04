@@ -2121,6 +2121,27 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[0]["tasks"], {"one": "UNAVAILABLE"})
             self.assertFalse(result[0]["dependency_absence_verified"])
 
+    async def test_volume_pressure_defers_before_claim_and_preserves_independent_work(self):
+        large = self.artifact_task("large", "a" * 100 + ".zip", "1" * 64)
+        small = self.artifact_task("small", "b.zip", "2" * 64)
+        self.create([large, small])
+        budget = jobs.native_request_storage_observation(small["args"])["storage_reservation_bytes"]
+        self.cap.return_value = (4, {"local_concurrency_target": 4, "disk_dispatch_slots": 4,
+                                     "local_storage_headroom_bytes": budget})
+        report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
+        self.assertEqual(report["dispatch"]["submitted_intents"], ["small"])
+        self.assertEqual(report["dispatch"]["deferred"]["large"], "local_payload_storage_pressure")
+        self.assertEqual(report["nodes"]["large"]["attempts"], [])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_volume_gate_boundary_and_unknown(self):
+        self.assertIsNone(w._volume_dispatch_block({"storage_reservation_bytes": 100},
+                                                  {"local_storage_headroom_bytes": 100}))
+        self.assertIsNone(w._volume_dispatch_block({}, {"local_storage_headroom_bytes": 0}))
+        self.assertIsNone(w._volume_dispatch_block({"storage_reservation_bytes": 100}, {}))
+        self.assertEqual(w._volume_dispatch_block({"storage_reservation_bytes": 101},
+                         {"local_storage_headroom_bytes": 100}), "local_payload_storage_pressure")
+
     async def test_disjoint_artifacts_run_in_parallel_through_shared_admission(self):
         self.create([self.artifact_task("one", "a.zip", "1" * 64),
                      self.artifact_task("two", "b.zip", "2" * 64),

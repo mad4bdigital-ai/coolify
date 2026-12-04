@@ -4562,6 +4562,11 @@ def _ssh_argument_size_observation(argv):
             "aggregate_exec_capacity_verified": False, "automatic_retry": False}
 
 
+def inventory_storage_reservation(expected_payload_bytes):
+    """Share the exact durable inventory estimate with the workflow planner."""
+    return 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
+
+
 def native_request_storage_observation(request):
     """Estimate local durable JSON storage, not streamed artifact size or RSS."""
     encoded_bytes = len(json.dumps(request).encode("utf-8"))
@@ -4604,7 +4609,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     if inventory is not None and expected_payload_bytes is not None:
         # Allow for UTF-8 to escaped ASCII JSON expansion and the normal
         # worker/log overhead. This is an estimate, not a payload limit.
-        reservation = 4 * MAX_LOG_BYTES + 3 * expected_payload_bytes
+        reservation = inventory_storage_reservation(expected_payload_bytes)
     native_storage = native_request_storage_observation(native) if native is not None else None
     if native_storage is not None:
         reservation = native_storage["storage_reservation_bytes"]

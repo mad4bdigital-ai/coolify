@@ -856,7 +856,14 @@ def _operation_transport_plan(kind, args):
         return {**base, "state": report["state"],
                 **jobs.native_request_storage_observation(request),
                 "transport_selection": report.get("transport_selection")}
-    return {**base, "state": "REGISTERED_READBACK_ROUTE",
+    volume = args.get("expected_payload_bytes")
+    storage = {}
+    if type(volume) is int and volume > 0:
+        from remote_transport import readback_operation_spec
+        if readback_operation_spec(args["operation"])["family"] == "inventory":
+            storage = {"storage_reservation_bytes": jobs.inventory_storage_reservation(volume),
+                       "storage_basis": "explicit_inventory_volume_hint"}
+    return {**base, **storage, "state": "REGISTERED_READBACK_ROUTE",
             "transport_selection": {"route": "existing_readback_worker"}}
 
 
@@ -1401,10 +1408,22 @@ def _capacity(max_parallel):
         budget = min(budget, process_slots)
     if resource_block:
         budget = 0
+    storage_headroom = max(0, data["free_bytes"] - data["required_free_bytes"] + reserve)
     return budget, {"local_concurrency_target": target, "baseline_concurrency_target": baseline_target,
+                    "local_storage_headroom_bytes": storage_headroom,
                     "worker_pressure": pressure, "pressure_dampening_active": target < baseline_target,
                     "disk_dispatch_slots": free_slots, "visible_process_slot_upper_bound": process_slots,
                     "local_resource_block": resource_block, "remote_capacity_verified": False}
+
+
+def _volume_dispatch_block(transport, capacity):
+    """Reject no intent: defer before claims if the known local budget cannot fit."""
+    required = transport.get("storage_reservation_bytes")
+    available = capacity.get("local_storage_headroom_bytes")
+    if (type(required) is int and required > 0
+            and type(available) is int and available >= 0 and required > available):
+        return "local_payload_storage_pressure"
+    return None
 
 
 def _operation(task, phase):
@@ -2287,6 +2306,11 @@ async def _advance(plan_id, submit_shell, submit_readback, *, autonomous=False, 
             if kind == "native" and dependency_states.get(name) == "CHANGED":
                 _count("defer_observation")
                 deferred[name] = "native_dependency_changed"
+                continue
+            volume_block = _volume_dispatch_block(transport_plan[name], capacity)
+            if volume_block:
+                _count("defer_capacity")
+                deferred[name] = volume_block
                 continue
             attempt = {"phase": node["phase"], "batch_id": _digest(
                 [CONTRACT, plan_id, name, node["phase"], len(node["attempts"])])[:32],
