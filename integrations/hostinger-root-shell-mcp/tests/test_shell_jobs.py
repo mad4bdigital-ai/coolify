@@ -3480,6 +3480,41 @@ class DurableJobTests(unittest.TestCase):
                                  "OBSERVATION_UNAVAILABLE")
                 worker.assert_not_called()
 
+    def test_historical_pre_spawn_review_correlates_without_synthesizing_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ("a"*32)
+            directory.mkdir()
+            metadata = {"job_id": directory.name, "worker_source_observation": {
+                "contract": "registry.worker-source-observation.v1", "module": "shell_jobs.py",
+                "source_sha256": "b"*64}}
+            receipt = {"state": "failed", "failure_stage": "worker_runtime", "error": "OSError",
+                       "local_worker_exit_verified": False}
+            legacy = {"state": "LEGACY_INPUT_ASSOCIATION_OBSERVED",
+                      "request_digest_state": "RETAINED_INTENT_MATCHED",
+                      "transport_size_observation": {"state": "SINGLE_ARGUMENT_LIMIT_EXCEEDED"}}
+            row = {"historical_batch_binding": {"historical_operation_context": {"state": "EXACT_REQUEST_MATCHED"}}}
+            review = shell_jobs._historical_pre_spawn_failure_review(directory, metadata, receipt, legacy, row)
+            self.assertEqual(review["state"], "PRE_SPAWN_E2BIG_CANDIDATE")
+            for flag in ("historical_errno_verified", "historical_kernel_limit_verified",
+                         "historical_source_verified", "worker_retirement_verified",
+                         "original_non_execution_proven", "local_reservation_release_authorized"):
+                self.assertFalse(review[flag])
+            for name in ("child.pid", "stdout.log", "remote-receipt.json"):
+                marker = directory / name
+                marker.touch()
+                self.assertEqual(shell_jobs._historical_pre_spawn_failure_review(
+                    directory, metadata, receipt, legacy, row)["state"], "OVERSIZE_INPUT_REVIEW")
+                marker.unlink()
+            self.assertEqual(shell_jobs._historical_pre_spawn_failure_review(
+                directory, metadata, receipt, legacy, {})["state"], "OVERSIZE_INPUT_REVIEW")
+            import errno
+            observed = {**receipt, "worker_failure_observation": shell_jobs._worker_failure_observation(
+                OSError(errno.E2BIG, "fixture"), "spawn_ssh_child", False)}
+            review = shell_jobs._historical_pre_spawn_failure_review(directory, metadata, observed, legacy, row)
+            self.assertEqual(review["state"], "RECORDED_PRE_SPAWN_E2BIG")
+            self.assertTrue(review["historical_errno_verified"])
+            self.assertFalse(review["local_reservation_release_authorized"])
+
     def test_historical_reservation_review_uses_existing_accounting_without_release(self):
         row = {"job_id": "a"*32, "local_reservation_accounting": {
             "state": "RETAINED", "reason": "HISTORICAL_INTERRUPTED_WITHOUT_LOCAL_SETTLEMENT",

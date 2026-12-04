@@ -6130,10 +6130,14 @@ def _historical_learning_review(rows):
     receipts = {}
     incomplete = 0
     legacy_states = Counter()
+    pre_spawn_states = Counter()
     for row in rows:
         legacy = row.get("legacy_execution_evidence")
         if legacy is not None:
             legacy_states[legacy.get("state", "UNOBSERVED")] += 1
+            review = legacy.get("pre_spawn_failure_review")
+            if isinstance(review, dict):
+                pre_spawn_states[review.get("state", "UNOBSERVED")] += 1
         eligibility = row.get("historical_settlement_eligibility", {})
         states[eligibility.get("state", "UNOBSERVED")] += 1
         routes[eligibility.get("next_action", "review_unclassified_evidence")] += 1
@@ -6150,11 +6154,69 @@ def _historical_learning_review(rows):
             "eligibility_counts": dict(states), "next_action_counts": dict(routes),
             "unique_retained_verifier_count": len(receipts), "verifier_outcome_counts": dict(outcomes),
             "incomplete_index_row_count": incomplete, "legacy_evidence_counts": dict(legacy_states),
+            "pre_spawn_failure_review_counts": dict(pre_spawn_states),
             "state": "INCOMPLETE_EVIDENCE_REVIEW" if incomplete else "REVIEW_AVAILABLE",
             "persistent_source": "existing_batch_manifests_and_receipts",
             "policy_changed": False, "historical_effect_verified": False,
             "receipt_reuse_authorized": False, "settlement_authorized": False,
             "automatic_retry": False}
+
+
+def _historical_pre_spawn_failure_review(directory, metadata, receipt, legacy, row):
+    """Correlate retained evidence; never synthesize an errno or settlement."""
+    base = {"contract": "registry.historical-pre-spawn-review.v1",
+            "state": "NOT_APPLICABLE", "historical_errno_verified": False,
+            "historical_kernel_limit_verified": False, "worker_retirement_verified": False,
+            "original_non_execution_proven": False, "local_reservation_release_authorized": False,
+            "remote_execution_verified": False, "automatic_retry": False}
+    if (receipt.get("state") != "failed" or receipt.get("failure_stage") != "worker_runtime"
+            or receipt.get("local_worker_exit_verified") is not False):
+        return base
+    observed = _project_worker_failure(receipt)
+    if observed["state"] == "OBSERVED":
+        return {**base, "state": "RECORDED_PRE_SPAWN_E2BIG" if (
+            observed["stage"] == "spawn_ssh_child" and observed["child_started"] is False
+            and observed["errno_name"] == "E2BIG") else "RECORDED_OTHER_FAILURE",
+            "historical_errno_verified": observed["errno"] is not None}
+    if observed["state"] != "HISTORICAL_DETAIL_UNAVAILABLE":
+        return {**base, "state": "FAILURE_OBSERVATION_INTEGRITY_REVIEW"}
+    size = legacy.get("transport_size_observation", {})
+    if size.get("state") != "SINGLE_ARGUMENT_LIMIT_EXCEEDED":
+        return {**base, "state": "NO_OVERSIZE_ARGUMENT_OBSERVED"}
+    source = metadata.get("worker_source_observation")
+    digest = source.get("source_sha256") if isinstance(source, dict) else None
+    source_recorded = (isinstance(source, dict)
+        and source.get("contract") == "registry.worker-source-observation.v1"
+        and source.get("module") == "shell_jobs.py"
+        and isinstance(digest, str) and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest))
+    marker_states = {}
+    for name in ("child.pid", "stdout.log", "stderr.log", "local-drain.json",
+                 "local-child-cleanup.json", "remote-receipt.json"):
+        try:
+            info = (directory / name).lstat()
+            marker_states[name] = "PRESENT" if stat.S_ISREG(info.st_mode) else "INVALID"
+        except FileNotFoundError:
+            marker_states[name] = "MISSING"
+        except OSError:
+            marker_states[name] = "UNAVAILABLE"
+    worker = _observe_local_worker(directory, metadata)["state"]
+    exact = (row.get("historical_batch_binding", {}).get("historical_operation_context", {})
+             .get("state") == "EXACT_REQUEST_MATCHED")
+    transport = legacy.get("request_digest_state") == "RETAINED_INTENT_MATCHED"
+    conflicting = ("INVALID" in marker_states.values() or worker == "IDENTITY_CONFLICT"
+                   or row.get("next_evidence_route") == "record_integrity_review")
+    correlated = (receipt.get("error") == "OSError" and exact and transport
+                  and source_recorded and legacy.get("state") == "LEGACY_INPUT_ASSOCIATION_OBSERVED"
+                  and all(state == "MISSING" for state in marker_states.values()))
+    return {**base, "state": ("EVIDENCE_INTEGRITY_REVIEW" if conflicting else
+                "PRE_SPAWN_E2BIG_CANDIDATE" if correlated else "OVERSIZE_INPUT_REVIEW"),
+            "original_request_digest_matched": exact, "retained_transport_digest_matched": transport,
+            "worker_source_fingerprint_recorded": source_recorded,
+            "historical_source_verified": False,
+            **({"worker_source_sha256": digest} if source_recorded else {}),
+            "current_argument_size_observation": size,
+            "worker_observation": worker, "marker_states": marker_states}
 
 
 def _historical_legacy_evidence(directory, row):
@@ -6235,6 +6297,8 @@ def _historical_legacy_evidence(directory, row):
                       local_worker_exit_recorded=receipt.get("local_worker_exit_verified") is True,
                       remote_tracking_observation=row.get("tracked_process_observation", "UNOBSERVED"),
                       reservation_state=row.get("local_reservation_accounting", {}).get("state", "UNOBSERVED"))
+        result["pre_spawn_failure_review"] = _historical_pre_spawn_failure_review(
+            directory, metadata, receipt, result, row)
         return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
         return {**base, "state": "LEGACY_EVIDENCE_UNAVAILABLE"}
