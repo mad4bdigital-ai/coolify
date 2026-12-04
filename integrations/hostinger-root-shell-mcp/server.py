@@ -1119,13 +1119,12 @@ async def cancel_job_batch(batch_id: str, offset: int = 0, limit: int = 100) -> 
 
 async def _submit_native_workflow_batch(batch_id, operations):
     from native_operations import validate
-    from shell_jobs import replay_batch, start_batch, batch_request_identity, readback_duration_history, native_timeout_observation
+    from shell_jobs import replay_batch, start_batch, batch_request_identity, readback_duration_history, native_timeout_observation, estimate_native_memory
     identity = batch_request_identity("native", operations)
     existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=1)
     if existing is not None:
         return existing
-    history = (await asyncio.to_thread(readback_duration_history, include_volume=True, native_only=True)
-               if any("timeout_seconds" not in item for item in operations) else {})
+    history = await asyncio.to_thread(readback_duration_history, include_volume=True, native_only=True)
     prepared = []
     for item in operations:
         try:
@@ -1136,7 +1135,11 @@ async def _submit_native_workflow_batch(batch_id, operations):
             key = tuple(request[k] for k in ("target_id", "scope_id", "operation"))
             timeout = native_timeout_observation(request, history.get(key, ()),
                                                  requested=item.get("timeout_seconds"))["seconds"]
-            prepared.append({"native": request, "timeout_seconds": timeout, "key_name": request["target_id"]})
+            memory = estimate_native_memory(request, history.get(key, ()))
+            job = {"native": request, "timeout_seconds": timeout, "key_name": request["target_id"]}
+            if memory is not None:
+                job["memory_reservation_bytes"] = memory
+            prepared.append(job)
         except ValueError:
             prepared.append({"rejection": "invalid_native_operation"})
     return await asyncio.to_thread(start_batch, batch_id, prepared, request_identity=identity, page_limit=1)

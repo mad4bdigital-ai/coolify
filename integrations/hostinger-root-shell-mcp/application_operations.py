@@ -176,11 +176,16 @@ async def _execute_row(request):
 async def _execute_sql(request):
     result = await execute_sql_artifact(request["target_id"], request["scope_id"], request["operation"],
                                         request["filename"], request["expected_sha256"])
-    return (isinstance(result, dict) and result.get("contract") == "mad4b.registry-sql-artifact.v1"
+    accepted = (isinstance(result, dict) and result.get("contract") == "mad4b.registry-sql-artifact.v1"
             and result.get("state") == "EXECUTED_REQUIRES_READBACK"
             and result.get("scope") == request["scope_id"]
             and result.get("operation") == request["operation"]
             and result.get("sha256") == request["expected_sha256"])
+    if not accepted:
+        return False
+    size = result.get("bytes_streamed")
+    return {"payload_observation": {"state": "VERIFIED_SQL_STREAM_SIZE", "bytes": size,
+                                    "basis": "expanded_sql_stream_bytes"}} if type(size) is int and size > 0 else True
 
 
 def _validate_template(request):
@@ -219,13 +224,16 @@ def verified_receipt(request, receipt):
 
 async def execute(request, dispatch):
     predicates = _predicates(request)
-    dispatched = await dispatch(request)
+    execution = await dispatch(request)
+    dispatched = bool(execution)
     matched = 0
     if dispatched:
         for predicate in predicates:
             if await _readback(request, predicate):
                 matched += 1
-    return {"contract": NATIVE_CONTRACT, "operation": request["operation"],
+    measurement = (execution if dispatched and matched == len(predicates)
+                   and isinstance(execution, dict) else {})
+    return {**measurement, "contract": NATIVE_CONTRACT, "operation": request["operation"],
             "intent_sha256": _digest(request), "acceptance_sha256": _digest(predicates),
             "execution_reported": dispatched, "verified_predicates": matched,
             "state": "VERIFIED" if dispatched and matched == len(predicates) else "UNCONFIRMED",

@@ -4613,7 +4613,7 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
     capacity_options = {"include_compute": True, "_include_advisory": False}
     if reservation is not None:
         capacity_options["new_job_reservation_bytes"] = reservation
-    if inventory is not None and memory_reservation_bytes is not None:
+    if (inventory is not None or native is not None) and memory_reservation_bytes is not None:
         capacity_options["new_job_memory_bytes"] = memory_reservation_bytes
     started = _admission_clock()
     capacity = resource_status(**capacity_options)
@@ -4706,7 +4706,9 @@ def _start_locked(argv, timeout_seconds, key_name, *, job_id=None, batch_id=None
             metadata["memory_reservation_bytes"] = memory_reservation_bytes
     if native is not None:
         metadata.update(job_kind="native", native_request=native,
-                        native_request_storage=native_storage)
+                        native_request_storage=native_storage, timeout_seconds=timeout)
+        if memory_reservation_bytes is not None:
+            metadata["memory_reservation_bytes"] = memory_reservation_bytes
     if private_home and inventory is None:
         metadata["job_kind"] = "scoped_readback"
     if capture_prefix:
@@ -7372,7 +7374,10 @@ def _run_native_worker(directory, payload):
         accepted = verified_receipt(payload["native"], receipt)
         result = {"state": "completed" if accepted else "recovery_required",
                   "native_receipt": receipt, "remote_process_tree_verified": False}
-        if not accepted:
+        if accepted:
+            result["native_worker_measurement"] = {
+                "peak_worker_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
+        else:
             result["local_worker_exit_verified"] = False
     except Exception as exc:
         result = {"state": "timed_out" if isinstance(exc, TimeoutError) else "recovery_required",
@@ -8317,6 +8322,17 @@ def recover_single_request(request_id, *, include_output=False):
     return result
 
 
+def estimate_native_memory(request, observations):
+    """Use comparable measured RSS, without treating stream size as memory."""
+    from native_operations import inspect_request_contract
+    payload = inspect_request_contract(request).get("transport_selection", {}).get("payload_observation", {})
+    volume = payload.get("bytes") if payload.get("state") == "INLINE_SIZE_MEASURED" else None
+    if type(volume) is not int or volume <= 0:
+        return None
+    comparable = [sample for sample in observations if sample.get("payload_basis") == payload.get("basis")]
+    return estimate_inventory_memory(comparable, volume)
+
+
 def native_timeout_observation(request, observations, requested=None):
     """Use comparable verified end-to-end durations, never a transfer SLA."""
     if requested is not None:
@@ -8355,6 +8371,9 @@ def _native_history_sample(metadata, receipt):
             and payload.get("resumed_bytes") == 0
             and payload.get("transferred_bytes") == payload["bytes"]):
         return context, {"payload_bytes": payload["bytes"], "payload_basis": "digest_verified_artifact"}
+    if (payload.get("state") == "VERIFIED_SQL_STREAM_SIZE"
+            and type(payload.get("bytes")) is int and payload["bytes"] > 0):
+        return context, {"payload_bytes": payload["bytes"], "payload_basis": "expanded_sql_stream_bytes"}
     from native_operations import inspect_request_contract
     payload = inspect_request_contract(request).get("transport_selection", {}).get("payload_observation", {})
     if (payload.get("state") == "INLINE_SIZE_MEASURED"
@@ -8405,6 +8424,9 @@ def readback_duration_history(*, include_volume=False, native_only=False):
                 sample = {"elapsed_seconds": elapsed}
                 if native_only:
                     sample.update(native_volume)
+                    rss = receipt.get("native_worker_measurement", {}).get("peak_worker_rss_bytes")
+                    if type(rss) is int and rss > 0:
+                        sample["peak_worker_rss_bytes"] = rss
                 measured = receipt.get("inventory_measurement", {}) if not native_only else {}
                 if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
                     sample["payload_bytes"] = measured["payload_bytes"]
@@ -8436,10 +8458,14 @@ def start_batch(batch_id, jobs, *, request_identity=None, page_limit=None, timin
     for job in jobs:
         if isinstance(job, dict) and set(job) == {"rejection"} and isinstance(job["rejection"], str):
             continue
-        if isinstance(job, dict) and set(job) == {"native", "timeout_seconds", "key_name"}:
+        if (isinstance(job, dict) and {"native", "timeout_seconds", "key_name"} <= set(job)
+                and set(job) <= {"native", "timeout_seconds", "key_name", "memory_reservation_bytes"}):
             from native_operations import validate
             validate(job["native"])
-            if type(job["timeout_seconds"]) is not int or not 1 <= job["timeout_seconds"] <= 86400 or not isinstance(job["key_name"], str):
+            memory = job.get("memory_reservation_bytes")
+            if (type(job["timeout_seconds"]) is not int or not 1 <= job["timeout_seconds"] <= 86400
+                    or not isinstance(job["key_name"], str)
+                    or (memory is not None and (type(memory) is not int or memory <= 0))):
                 raise ValueError("invalid_prepared_job")
             continue
         if (isinstance(job, dict) and {"inventory", "timeout_seconds", "key_name"} <= set(job)

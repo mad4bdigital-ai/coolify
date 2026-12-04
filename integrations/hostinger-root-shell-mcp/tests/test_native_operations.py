@@ -221,7 +221,8 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
                    "acceptance": [{"table": "wp_posts", "key": {"ID": "7"}, "row_digest": DIGEST},
                                   {"table": "wp_posts", "key": {"ID": "8"}, "row_digest": DIGEST}]}
         result = {"contract": "mad4b.registry-sql-artifact.v1", "state": "EXECUTED_REQUIRES_READBACK",
-                  "scope": request["scope_id"], "operation": request["operation"], "sha256": DIGEST}
+                  "scope": request["scope_id"], "operation": request["operation"], "sha256": DIGEST,
+                  "bytes_streamed": 123456}
         with patch.object(application, "execute_sql_artifact", new=AsyncMock(return_value=result)) as run, patch.object(
                 application, "reconcile_row", new=AsyncMock(side_effect=[
                     self.row_result(request, "inspect"), self.row_result(request, "inspect", "0" * 64)])):
@@ -229,9 +230,12 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.await_count, 1)
         self.assertEqual(receipt["verified_predicates"], 1)
         self.assertFalse(native.verified_receipt(request, receipt))
+        self.assertNotIn("payload_observation", receipt)
         with patch.object(application, "execute_sql_artifact", new=AsyncMock(return_value=result)), patch.object(
                 application, "reconcile_row", new=AsyncMock(return_value=self.row_result(request, "inspect"))):
-            self.assertTrue(native.verified_receipt(request, await native.execute(request)))
+            receipt = await native.execute(request)
+            self.assertTrue(native.verified_receipt(request, receipt))
+            self.assertEqual(receipt["payload_observation"]["bytes"], 123456)
         with self.assertRaisesRegex(ValueError, "sql_requires_independent_acceptance"):
             native.validate({**request, "acceptance": []})
 

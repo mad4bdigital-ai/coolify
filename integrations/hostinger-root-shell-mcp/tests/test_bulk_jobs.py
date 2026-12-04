@@ -1058,6 +1058,34 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(shell_jobs.native_timeout_observation(request, samples)["seconds"], 8010)
         self.assertEqual(shell_jobs.native_timeout_observation(request, [{"elapsed_seconds": 60000}]*3)["seconds"], 86400)
 
+    def test_native_memory_estimation_uses_comparable_inline_samples(self):
+        import hashlib
+        request = {"operation": "template_cas", "target_id": "fixture", "scope_id": "fixture:site",
+                   "post_id": 1, "expected_sha256": "1"*64,
+                   "replacement_sha256": hashlib.sha256(b"[]").hexdigest(), "value_base64": "W10="}
+        samples = [{"payload_bytes": 1, "peak_worker_rss_bytes": 100,
+                    "payload_basis": "decoded_template_bytes"},
+                   {"payload_bytes": 1, "peak_worker_rss_bytes": 9999,
+                    "payload_basis": "expanded_sql_stream_bytes"}]
+        self.assertEqual(shell_jobs.estimate_native_memory(request, samples), 200)
+        self.assertIsNone(shell_jobs.estimate_native_memory(request, samples[1:]))
+
+    def test_native_memory_reservation_uses_atomic_admission(self):
+        request = {"operation": "artifact_delivery", "target_id": "fixture", "scope_id": "fixture:site",
+                   "artifact_sha256": "a"*64, "chunk_count": 1, "filename": "data.zip"}
+        memory = 100 * 1024 * 1024
+        disk = type("Disk", (), {"f_bavail": 10**10, "f_frsize": 1})()
+        with patch.object(shell_jobs.os, "statvfs", return_value=disk), patch.object(
+                shell_jobs, "local_compute_capacity", return_value={"available_memory_bytes": memory}), patch.object(
+                shell_jobs.subprocess, "Popen", return_value=type("Worker", (), {"pid": 123})()) as spawn:
+            job = {"native": request, "timeout_seconds": 10, "key_name": "fixture",
+                   "memory_reservation_bytes": memory}
+            first = shell_jobs.start_batch("b"*32, [job])
+            second = shell_jobs.start_batch("c"*32, [job])
+            self.assertEqual(first["submission_counts"]["submitted"], 1)
+            self.assertEqual(second["items"][0]["admission"]["error"], "insufficient_job_memory")
+            self.assertEqual(spawn.call_count, 1)
+
     def test_volume_history_preserves_verified_byte_measurement(self):
         from datetime import datetime, timezone, timedelta
         begun = datetime.now(timezone.utc) - timedelta(seconds=30)
