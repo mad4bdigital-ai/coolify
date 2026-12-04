@@ -1046,6 +1046,31 @@ class BulkJobTests(unittest.TestCase):
         self.assertEqual(samples, [{"elapsed_seconds": 21}, {"elapsed_seconds": 20,
             "payload_bytes": 100, "payload_basis": "digest_verified_artifact"}])
 
+    def test_duration_cache_reuses_unchanged_records_and_invalidates_publications(self):
+        from datetime import datetime, timezone, timedelta
+        from cache_budget import JsonProjectionBudget
+        directory = shell_jobs.ROOT / ("b"*32)
+        directory.mkdir()
+        now = datetime.now(timezone.utc)
+        (directory / "status.json").write_text(json.dumps({
+            "job_id": directory.name, "started_at": (now-timedelta(seconds=10)).isoformat(),
+            "readback_timing_context": {"target_id": "fixture", "scope_id": "fixture:site",
+                                       "operation": "core_version"}}))
+        receipt = {"state": "completed", "exit_code": 0, "finished_at": now.isoformat()}
+        shell_jobs._write(directory / "result.json", receipt)
+        with patch("cache_budget.JSON_PROJECTION_BUDGET", JsonProjectionBudget()), patch.object(
+                shell_jobs, "_duration_history_record", wraps=shell_jobs._duration_history_record) as read, patch.object(
+                shell_jobs.time, "monotonic", return_value=100):
+            first = shell_jobs.readback_duration_history(include_volume=True, use_cache=True)
+            second = shell_jobs.readback_duration_history(include_volume=True, use_cache=True)
+            self.assertEqual(first, second)
+            self.assertEqual(read.call_count, 1)
+            second[("fixture", "fixture:site", "core_version")][0]["elapsed_seconds"] = -1
+            self.assertEqual(shell_jobs.readback_duration_history(include_volume=True, use_cache=True), first)
+            shell_jobs._write(directory / "result.json", {**receipt, "state": "failed"})
+            self.assertEqual(shell_jobs.readback_duration_history(use_cache=True), {})
+            self.assertEqual(read.call_count, 2)
+
     def test_native_timeout_preserves_explicit_and_cold_start_budget(self):
         import hashlib
         request = {"operation": "template_cas", "target_id": "fixture", "scope_id": "fixture:site",

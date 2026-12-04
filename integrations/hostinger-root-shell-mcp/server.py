@@ -1124,7 +1124,7 @@ async def _submit_native_workflow_batch(batch_id, operations):
     existing = await asyncio.to_thread(replay_batch, batch_id, identity, page_limit=1)
     if existing is not None:
         return existing
-    history = await asyncio.to_thread(readback_duration_history, include_volume=True, native_only=True)
+    history = await asyncio.to_thread(readback_duration_history, include_volume=True, native_only=True, use_cache=True)
     prepared = []
     for item in operations:
         try:

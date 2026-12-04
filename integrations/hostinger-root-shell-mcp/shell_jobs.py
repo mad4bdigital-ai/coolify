@@ -8382,58 +8382,93 @@ def _native_history_sample(metadata, receipt):
     return context, {}
 
 
-def readback_duration_history(*, include_volume=False, native_only=False):
-    """One local pass over settled receipts; no remote work or new storage."""
+_duration_history_cache_owner = object()
+
+
+def _duration_history_signature(directory):
+    # Durable writers publish with atomic rename/link. Directory timestamps
+    # observe both publications and pruning; inode identity prevents reuse.
+    # The periodic epoch also bounds stale hints after out-of-band edits.
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("invalid_history_directory")
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns,
+            int(time.monotonic() // 30))
+
+
+def _duration_history_record(directory, native_only):
+    metadata = json.loads((directory / "status.json").read_text())
+    receipt = json.loads((directory / "result.json").read_text())
+    if (metadata.get("job_id") != directory.name
+            or receipt.get("job_id", directory.name) != directory.name
+            or receipt.get("state") != "completed"
+            or receipt.get("local_worker_exit_verified") is False):
+        return None
+    if native_only:
+        if metadata.get("job_kind") != "native":
+            return None
+        context, native_volume = _native_history_sample(metadata, receipt)
+    else:
+        if (metadata.get("job_kind") == "native"
+                or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+                or (metadata.get("job_kind") == "inventory"
+                    and receipt.get("inventory_result_state") != "VERIFIED")):
+            return None
+        context = metadata["readback_timing_context"]
+    key = [context[k] for k in ("target_id", "scope_id", "operation")]
+    if not all(isinstance(k, str) and k for k in key):
+        return None
+    begun = datetime.fromisoformat(metadata["started_at"])
+    ended = datetime.fromisoformat(receipt["finished_at"])
+    elapsed = (ended - begun).total_seconds()
+    if not 0 < elapsed <= 86400 + 20:
+        return None
+    sample = {"elapsed_seconds": elapsed}
+    if native_only:
+        sample.update(native_volume)
+        rss = receipt.get("native_worker_measurement", {}).get("peak_worker_rss_bytes")
+        if type(rss) is int and rss > 0:
+            sample["peak_worker_rss_bytes"] = rss
+    else:
+        measured = receipt.get("inventory_measurement", {})
+        if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
+            sample["payload_bytes"] = measured["payload_bytes"]
+            rss = measured.get("peak_worker_rss_bytes")
+            if type(rss) is int and rss > 0:
+                sample["peak_worker_rss_bytes"] = rss
+    return [key, ended.timestamp(), sample]
+
+
+def _duration_history_projection(directory, native_only, use_cache):
+    if not use_cache:
+        return _duration_history_record(directory, native_only)
+    from cache_budget import JSON_PROJECTION_BUDGET
+    budget = JSON_PROJECTION_BUDGET
+    name = (str(directory), native_only)
+    signature = _duration_history_signature(directory)
+    cached = budget.lookup(_duration_history_cache_owner, name)
+    if cached is not None and cached[0] == signature:
+        return copy.deepcopy(cached[1])
+    budget.discard(_duration_history_cache_owner, name)
+    result = _duration_history_record(directory, native_only)
+    if result is not None and _duration_history_signature(directory) == signature:
+        budget.retain(_duration_history_cache_owner, name, signature, result)
+    return result
+
+
+def readback_duration_history(*, include_volume=False, native_only=False, use_cache=False):
+    """Scan retained job identities; optionally reuse bounded advisory projections."""
     history = {}
     if not ROOT.is_dir():
         return history
-    for directory in ROOT.iterdir():
+    for directory in _capacity_job_directories():
         try:
-            if directory.is_symlink() or not directory.is_dir() or _path(directory.name) != directory:
+            record = _duration_history_projection(directory, native_only, use_cache)
+            if record is None:
                 continue
-            metadata = json.loads((directory / "status.json").read_text())
-            receipt = json.loads((directory / "result.json").read_text())
-            if (metadata.get("job_id") != directory.name
-                    or receipt.get("job_id", directory.name) != directory.name
-                    or receipt.get("state") != "completed"
-                    or receipt.get("local_worker_exit_verified") is False):
-                continue
-            if native_only:
-                if metadata.get("job_kind") != "native":
-                    continue
-                context, native_volume = _native_history_sample(metadata, receipt)
-            else:
-                if (metadata.get("job_kind") == "native"
-                        or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
-                        or (metadata.get("job_kind") == "inventory"
-                            and receipt.get("inventory_result_state") != "VERIFIED")):
-                    continue
-                context = metadata["readback_timing_context"]
-            key = tuple(context[k] for k in ("target_id", "scope_id", "operation"))
-            if not all(isinstance(k, str) and k for k in key):
-                continue
-            begun = datetime.fromisoformat(metadata["started_at"])
-            ended = datetime.fromisoformat(receipt["finished_at"])
-            elapsed = (ended - begun).total_seconds()
-            if not 0 < elapsed <= 86400 + 20:
-                continue
-            # Keep only recent samples per comparable operation and scope.
-            samples = history.setdefault(key, [])
-            sample = elapsed
-            if include_volume:
-                sample = {"elapsed_seconds": elapsed}
-                if native_only:
-                    sample.update(native_volume)
-                    rss = receipt.get("native_worker_measurement", {}).get("peak_worker_rss_bytes")
-                    if type(rss) is int and rss > 0:
-                        sample["peak_worker_rss_bytes"] = rss
-                measured = receipt.get("inventory_measurement", {}) if not native_only else {}
-                if isinstance(measured, dict) and type(measured.get("payload_bytes")) is int and measured["payload_bytes"] > 0:
-                    sample["payload_bytes"] = measured["payload_bytes"]
-                    rss = measured.get("peak_worker_rss_bytes")
-                    if type(rss) is int and rss > 0:
-                        sample["peak_worker_rss_bytes"] = rss
-            samples.append((ended.timestamp(), sample))
+            key, ended, sample = record
+            samples = history.setdefault(tuple(key), [])
+            samples.append((ended, sample if include_volume else sample["elapsed_seconds"]))
             samples.sort(key=lambda entry: entry[0], reverse=True)
             del samples[10:]
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
