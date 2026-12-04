@@ -7117,11 +7117,17 @@ def historical_evidence_page(after="", limit=100, snapshot="", *, _verification_
 def _worker_identity(pid):
     """Collect local process identity metadata, not authorization evidence."""
     fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(") ", 1)[1].split()
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        namespace = os.readlink("/proc/self/ns/pid")
+    except FileNotFoundError as exc:
+        # Keep PID stat absence distinct from missing observation context.
+        raise OSError("worker_context_unavailable") from exc
     return {
         "pid": pid,
         "start_ticks": int(fields[19]),
-        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-        "pid_namespace": os.readlink("/proc/self/ns/pid"),
+        "boot_id": boot_id,
+        "pid_namespace": namespace,
     }, fields[0]
 
 
@@ -7155,23 +7161,15 @@ def _observe_local_worker(directory, data):
         return {**base, "state": "MATCHED_ZOMBIE" if process_state in ("Z", "X", "x")
                 else "MATCHED_WORKER_OBSERVED"}
     except FileNotFoundError:
+        # _worker_identity reserves FileNotFoundError for the PID stat.
+        # Reconfirm the process context before using that observation.
         try:
-            if (recorded["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                    or recorded["pid_namespace"] != os.readlink("/proc/self/ns/pid")):
-                return {**base, "state": "DIFFERENT_PROCESS_CONTEXT"}
-            (Path("/proc") / str(recorded["pid"])).lstat()
-        except FileNotFoundError:
-            # Recheck context separately: a missing procfs context must not
-            # be classified as a retired worker.
-            try:
-                if (recorded["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                        and recorded["pid_namespace"] == os.readlink("/proc/self/ns/pid")):
-                    return {**base, "state": "RECORDED_WORKER_NOT_OBSERVED"}
-            except OSError:
-                pass
+            if (recorded["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    and recorded["pid_namespace"] == os.readlink("/proc/self/ns/pid")):
+                return {**base, "state": "RECORDED_WORKER_NOT_OBSERVED"}
+            return {**base, "state": "DIFFERENT_PROCESS_CONTEXT"}
         except (OSError, ValueError, TypeError):
-            pass
-        return {**base, "state": "OBSERVATION_UNAVAILABLE"}
+            return {**base, "state": "OBSERVATION_UNAVAILABLE"}
     except (OSError, ValueError, TypeError, IndexError):
         return {**base, "state": "OBSERVATION_UNAVAILABLE"}
 
