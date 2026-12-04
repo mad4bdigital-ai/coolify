@@ -444,3 +444,8 @@ This project has domain-specific skills available in `**/skills/**`. You MUST ac
 - After the feature tests pass, ask the user to run the complete suite with `php artisan test --compact`.
 
 </laravel-boost-guidelines>
+
+
+## MAD4B Registry source-only pushes
+
+Both existing Coolify application routes retain their operator configuration and native webhook behavior. A source-only push to the Registry development branch must include the native `[skip cd]` marker in **every outgoing commit**. Never use CI-suppression markers. A mixed push can trigger replacement of the active Root Shell MCP channel before CI completes. Before pushing, compare the exact freshly observed remote tip to the outgoing candidate with `python integrations/hostinger-root-shell-mcp/client_tools/git_transport_discovery.py CHECKOUT --before OLD_SHA --candidate NEW_SHA --purpose source_only`. When using the GitHub connector, inspect the same outgoing commit range and all messages and use compare-and-swap; no force push or history rewrite. Stop on an unmarked source-only commit, a changed remote tip, or ambiguous range. A deliberate release is separate and requires exact successful CI, explicit release intent and runtime continuity review; do not infer release authority from the marker check. Do not change existing Auto Deploy, watch paths, webhook routing, branch bindings or credentials to enforce this convention.

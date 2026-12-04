@@ -1,15 +1,59 @@
 name: Hostinger Infrastructure Registry checks
 on:
+  workflow_dispatch:
   push:
     branches:
       - feat/dynamic-infrastructure-registry
+      - feat/registry-ssh-scoped-transport-20261031
+      - feat/registry-execution-evidence-recovery-20261202
+      - feat/registry-adaptive-bulk-orchestrator-20261202
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
+      - 'tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php'
+      - 'tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php'
+      - 'app/Mcp/**'
+      - 'app/Services/ApplicationRuntimeDiagnostics.php'
+      - 'app/Services/ProxyRouteAcceptance.php'
+      - 'tests/Unit/ProxyRouteAcceptanceTest.php'
+      - 'tests/Unit/ProxyPrivateNetworkPolicyTest.php'
+      - 'bootstrap/helpers/proxy.php'
+      - 'app/Support/ComposeExternalVolumePreflight.php'
+      - 'app/Support/ComposeNetworkMigrationPreflight.php'
+      - 'tests/Unit/ComposeNetworkMigrationPreflightTest.php'
+      - 'app/Jobs/ApplicationDeploymentJob.php'
+      - 'tests/Unit/ComposeExternalVolumePreflightTest.php'
+      - 'bootstrap/helpers/**'
+      - 'app/Models/**'
+      - 'database/**'
+      - 'config/database.php'
+      - 'composer.lock'
+      - 'composer.json'
+      - 'phpunit.xml'
   pull_request:
     paths:
       - 'integrations/hostinger-root-shell-mcp/**'
       - '.github/workflows/hostinger-infrastructure-registry.yml'
+      - 'tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php'
+      - 'tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php'
+      - 'app/Mcp/**'
+      - 'app/Services/ApplicationRuntimeDiagnostics.php'
+      - 'app/Services/ProxyRouteAcceptance.php'
+      - 'tests/Unit/ProxyRouteAcceptanceTest.php'
+      - 'tests/Unit/ProxyPrivateNetworkPolicyTest.php'
+      - 'bootstrap/helpers/proxy.php'
+      - 'app/Support/ComposeExternalVolumePreflight.php'
+      - 'app/Support/ComposeNetworkMigrationPreflight.php'
+      - 'tests/Unit/ComposeNetworkMigrationPreflightTest.php'
+      - 'app/Jobs/ApplicationDeploymentJob.php'
+      - 'tests/Unit/ComposeExternalVolumePreflightTest.php'
+      - 'bootstrap/helpers/**'
+      - 'app/Models/**'
+      - 'database/**'
+      - 'config/database.php'
+      - 'composer.lock'
+      - 'composer.json'
+      - 'phpunit.xml'
 permissions:
   contents: read
 jobs:
@@ -20,14 +64,277 @@ jobs:
         working-directory: integrations/hostinger-root-shell-mcp
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Validate committed patch formatting
+        working-directory: ${{ github.workspace }}
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --check "$PR_BASE...$PR_HEAD" -- integrations/hostinger-root-shell-mcp/ .github/workflows/hostinger-infrastructure-registry.yml
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            git diff --check "$PUSH_BEFORE" "$PUSH_AFTER" -- integrations/hostinger-root-shell-mcp/ .github/workflows/hostinger-infrastructure-registry.yml
+          else
+            git show --check "$PUSH_AFTER" -- integrations/hostinger-root-shell-mcp/ .github/workflows/hostinger-infrastructure-registry.yml
+          fi
+      - name: Report dependency-aware CI impact (advisory)
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          CHANGES="$RUNNER_TEMP/registry-changes.z"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames -z "$PR_BASE...$PR_HEAD" > "$CHANGES"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            git diff --name-only --no-renames -z "$PUSH_BEFORE" "$PUSH_AFTER" > "$CHANGES"
+          else
+            : > "$CHANGES"
+          fi
+          python ci_dependency_impact.py --changes "$CHANGES"
       - name: Validate Python syntax
-        run: python -m compileall -q registry.py providers.py hostinger_gateway.py hostinger_api.py server.py tests
-      - name: Run dependency-free tests
-        run: PYTHONPATH=. python -m unittest discover -s tests -v
-      - name: Validate modules included in container image
-        run: python -c "from pathlib import Path; assert 'ssh_binding.py' in Path('Dockerfile').read_text(), 'SSH binding module not copied into image'"
+        run: python -m compileall -q .
+      - name: Validate packaged WordPress PHP syntax
+        run: |
+          for script in application_scripts/wordpress/*.php; do
+            php -l "$script" || exit 1
+          done
+      - name: Validate offline Coolify backport package
+        run: |
+          python client_tools/compat/verify_backport.py
+          php -l client_tools/compat/coolify-4.7.10-network-render-fixture.php
+      - name: Enforce Registry architecture boundaries
+        run: PYTHONPATH=. python tests/architecture_boundary.py -v
+      - name: Install offline provider test dependency
+        run: python -m pip install "httpx>=0.27,<1"
+      - name: Run offline Registry tests
+        run: PYTHONPATH=. python ci_validation_observation.py --output "$RUNNER_TEMP/registry-validation-observation.json"
+      - name: Retain offline validation observation
+        uses: actions/upload-artifact@v4
+        with:
+          name: registry-validation-observation
+          path: ${{ runner.temp }}/registry-validation-observation.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Validate runtime dependency manifest
+        run: python runtime_dependency_audit.py
       - name: Validate sample JSON and approved fields
         run: INFRA_REGISTRY_FILE=./infrastructure-registry.example.json python -c 'import registry; assert registry.list_targets()["count"] == 4'
+      - name: Build Registry container image
+        run: docker build --tag registry-ci-smoke .
+      - name: Build authenticated gateway with native readiness probe
+        run: docker build -f gateway/Dockerfile --tag registry-gateway-ci-smoke .
+      - name: Verify gateway image routing and fail-closed readiness
+        run: |
+          set -eu
+          docker image inspect registry-gateway-ci-smoke --format '{{json .Config}}' | python -c 'import json,sys; c=json.load(sys.stdin); assert set(c["ExposedPorts"]) == {"8080/tcp"}; assert c["Entrypoint"] == ["/usr/local/bin/mcp-auth-proxy"]; assert c["User"] == "nonroot:nonroot"'
+          set +e
+          docker run --rm --network none --entrypoint /usr/local/bin/registry-gateway-health registry-gateway-ci-smoke
+          status=$?
+          set -e
+          test "$status" -eq 1
+      - name: Verify persistent nonroot gateway evidence across replacement
+        run: |
+          set -eu
+          volume="registry-gateway-evidence-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker volume create "$volume" >/dev/null
+          trap 'docker volume rm "$volume" >/dev/null' EXIT
+          for source in aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; do
+            set +e
+            docker run --rm --network none -e REGISTRY_GATEWAY_EVIDENCE=1 -e SOURCE_COMMIT="$source" -v "$volume:/var/lib/registry-gateway-evidence" --entrypoint /usr/local/bin/registry-gateway-health registry-gateway-ci-smoke
+            status=$?
+            set -e
+            test "$status" -eq 1
+          done
+          docker run --rm --network none -v "$volume:/var/lib/registry-gateway-evidence:ro" --entrypoint /usr/local/bin/registry-gateway-health registry-gateway-ci-smoke --report | python -c 'import json,sys; r=json.load(sys.stdin); assert r["contract"]=="registry.gateway-evidence.v1"; rows=r["records"]; assert len(rows)==2 and not any(x["ready"] for x in rows); assert [x["source_commit_hint"] for x in rows]==["a"*40,"b"*40]'
+      - name: Verify installed MCP SDK and tool contracts in isolated image
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/tests/mcp_image_smoke.py:/tmp/mcp_image_smoke.py:ro" \
+            --entrypoint python registry-ci-smoke /tmp/mcp_image_smoke.py
+
+      - name: Verify isolated container replacement evidence continuity
+        run: bash tests/container_replacement_smoke.sh registry-ci-smoke
+      - name: Verify isolated Redis replacement durability
+        run: bash tests/redis_replacement_smoke.sh redis:7-alpine
+      - name: Validate opt-in split Registry topology
+        run: python tests/split_topology_smoke.py
+
+  registry-parser-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: registry_parser_fixture
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: registry-ci-disposable-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U fixture -d registry_parser_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: testing
+      REGISTRY_INGRESS_COMPOSE: ${{ github.workspace }}/integrations/hostinger-root-shell-mcp/compose.yaml
+      DB_CONNECTION: testing
+      CACHE_STORE: array
+      CACHE_DRIVER: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, pdo_pgsql, mbstring, intl, bcmath, pcntl, redis, zip
+          tools: composer:v2
+          coverage: none
+      - name: Generate isolated test application key
+        run: php -r 'echo "APP_KEY=base64:".base64_encode(random_bytes(32)).PHP_EOL;' >> "$GITHUB_ENV"
+      - name: Install locked Coolify test dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Run native Parser integration on disposable SQLite
+        run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Verify deployment ingress acceptance classification
+        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ProxyPrivateNetworkPolicyTest.php
+      - name: Verify external volume preflight
+        run: vendor/bin/pest tests/Unit/ComposeExternalVolumePreflightTest.php tests/Unit/ComposeNetworkMigrationPreflightTest.php
+      - name: Verify native MCP Docker runtime diagnostics
+        run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+      - name: Checkout exact upstream Coolify compatibility target
+        uses: actions/checkout@v4
+        with:
+          repository: coollabsio/coolify
+          ref: f55221789d0f39a1157de2e4728b5538cb916d33
+          path: coolify-compat-target
+          persist-credentials: false
+      - name: Verify and apply exact compatibility candidate in isolated checkout
+        run: |
+          set -eu
+          compat="$GITHUB_WORKSPACE/integrations/hostinger-root-shell-mcp/client_tools/compat"
+          target="$GITHUB_WORKSPACE/coolify-compat-target"
+          python "$compat/verify_backport.py" --baseline "$target/bootstrap/helpers/parsers.php"
+          git -C "$target" apply --check --whitespace=error-all "$compat/coolify-4.7.10-private-networks.patch"
+          git -C "$target" apply --whitespace=error-all "$compat/coolify-4.7.10-private-networks.patch"
+          python -c 'import hashlib,json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text()); assert hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()==m["candidate_sha256"]' "$compat/coolify-4.7.10-private-networks.json" "$target/bootstrap/helpers/parsers.php"
+          php -l "$target/bootstrap/helpers/parsers.php"
+          cp tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php "$target/tests/Feature/"
+      - name: Prepare scoped runtime diagnostics on exact compatibility target
+        run: |
+          python integrations/hostinger-root-shell-mcp/client_tools/compat/prepare_runtime_diagnostics_backport.py --source "$GITHUB_WORKSPACE" --target "$GITHUB_WORKSPACE/coolify-compat-target" > "$RUNNER_TEMP/runtime-diagnostics-compatibility.json"
+          cat "$RUNNER_TEMP/runtime-diagnostics-compatibility.json"
+      - name: Prepare exact target ingress and volume acceptance candidate
+        run: |
+          python integrations/hostinger-root-shell-mcp/client_tools/compat/prepare_deployment_acceptance_backport.py --source "$GITHUB_WORKSPACE" --target "$GITHUB_WORKSPACE/coolify-compat-target" > "$RUNNER_TEMP/deployment-acceptance-compatibility.json"
+          cat "$RUNNER_TEMP/deployment-acceptance-compatibility.json"
+          php -l coolify-compat-target/app/Jobs/ApplicationDeploymentJob.php
+          php -l coolify-compat-target/bootstrap/helpers/proxy.php
+          php -l coolify-compat-target/app/Services/ProxyRouteAcceptance.php
+          php -l coolify-compat-target/app/Support/ComposeExternalVolumePreflight.php
+          php -l coolify-compat-target/app/Support/ComposeNetworkMigrationPreflight.php
+      - name: Install locked target test dependencies
+        working-directory: coolify-compat-target
+        run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Run full compatibility Parser integration on disposable SQLite
+        working-directory: coolify-compat-target
+        run: vendor/bin/pest tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+      - name: Verify exact target MCP diagnostics and read-only discovery
+        working-directory: coolify-compat-target
+        run: vendor/bin/pest tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+      - name: Verify exact target ingress and protected volume contracts
+        working-directory: coolify-compat-target
+        run: vendor/bin/pest tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ProxyPrivateNetworkPolicyTest.php tests/Unit/ComposeExternalVolumePreflightTest.php tests/Unit/ComposeNetworkMigrationPreflightTest.php
+      - name: Retain exact target deployment acceptance candidate
+        working-directory: coolify-compat-target
+        run: |
+          git add -N tests/Unit/ProxyPrivateNetworkPolicyTest.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php app/Support/ComposeNetworkMigrationPreflight.php tests/Unit/ComposeNetworkMigrationPreflightTest.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+          git diff --check -- bootstrap/helpers/proxy.php tests/Unit/ProxyPrivateNetworkPolicyTest.php app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php app/Support/ComposeNetworkMigrationPreflight.php tests/Unit/ComposeNetworkMigrationPreflightTest.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php
+          git diff -- bootstrap/helpers/proxy.php tests/Unit/ProxyPrivateNetworkPolicyTest.php app/Jobs/ApplicationDeploymentJob.php app/Services/ProxyRouteAcceptance.php app/Support/ComposeExternalVolumePreflight.php app/Support/ComposeNetworkMigrationPreflight.php tests/Unit/ComposeNetworkMigrationPreflightTest.php tests/Unit/ProxyRouteAcceptanceTest.php tests/Unit/ComposeExternalVolumePreflightTest.php > "$RUNNER_TEMP/deployment-acceptance-compatibility.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment-acceptance-compatibility
+          path: |
+            ${{ runner.temp }}/deployment-acceptance-compatibility.json
+            ${{ runner.temp }}/deployment-acceptance-compatibility.patch
+          if-no-files-found: error
+      - name: Retain exact target diagnostic compatibility candidate
+        working-directory: coolify-compat-target
+        run: |
+          git add -N app/Services/ApplicationRuntimeDiagnostics.php app/Mcp/Tools/ApplicationRuntimeTool.php app/Mcp/Tools/GetContainerInventory.php app/Mcp/Tools/GetContainerNetworks.php app/Mcp/Tools/GetContainerRouting.php app/Mcp/Tools/GetContainerHealth.php app/Mcp/Tools/GetProxyDiagnostics.php tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+          git diff --check -- app/Mcp app/Services/ApplicationRuntimeDiagnostics.php tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php
+          git diff -- app/Mcp app/Services/ApplicationRuntimeDiagnostics.php tests/Feature/Mcp/ContainerRuntimeDiagnosticsTest.php > "$RUNNER_TEMP/runtime-diagnostics-compatibility.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-diagnostics-compatibility
+          path: |
+            ${{ runner.temp }}/runtime-diagnostics-compatibility.json
+            ${{ runner.temp }}/runtime-diagnostics-compatibility.patch
+          if-no-files-found: error
+      - name: Run exact target Parser integration on disposable PostgreSQL 15
+        working-directory: coolify-compat-target
+        env:
+          DB_CONNECTION: pgsql
+          DB_HOST: 127.0.0.1
+          DB_PORT: ${{ job.services.postgres.ports[5432] }}
+          DB_DATABASE: registry_parser_fixture
+          DB_USERNAME: fixture
+          DB_PASSWORD: registry-ci-disposable-only
+        run: |
+          set -eu
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          import os
+          assert os.environ["APP_ENV"] == "testing"
+          assert os.environ["DB_HOST"] == "127.0.0.1"
+          assert os.environ["DB_DATABASE"] == "registry_parser_fixture"
+          assert os.environ["DB_PORT"].isdigit()
+          tree = ET.parse("phpunit.xml")
+          entries = tree.findall("./php/env[@name='DB_CONNECTION']")
+          assert len(entries) == 1 and entries[0].get("value") == "testing"
+          entries[0].set("value", "pgsql")
+          tree.write("phpunit.registry-pgsql.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          php -r 'chdir(getcwd()); require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); $db=Illuminate\Support\Facades\DB::connection(); if ($db->getDriverName()!=="pgsql" || $db->getDatabaseName()!=="registry_parser_fixture" || config("database.connections.pgsql.host")!=="127.0.0.1") { throw new RuntimeException("unexpected fixture database"); } echo "DISPOSABLE_POSTGRES_CONNECTION_PASS",PHP_EOL;'
+          vendor/bin/pest --configuration phpunit.registry-pgsql.xml tests/Feature/RegistryPrivateNetworkParserIntegrationTest.php
+
+  registry-public-gateway-observation:
+    # Fixed public endpoint only, never a private address or caller URL.
+    # Run on the owned release branch, not pull-request contributions.
+    # An observation is not evidence of the currently deployed source SHA.
+    if: github.event_name != 'pull_request' && github.ref_name == 'feat/registry-ssh-scoped-transport-20261031'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Observe public OAuth ingress without credentials
+        run: |
+          set +e
+          python integrations/hostinger-root-shell-mcp/client_tools/gateway_public_readback.py > "$RUNNER_TEMP/registry-public-gateway-observation.json"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/registry-public-gateway-observation.json"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registry-public-gateway-observation
+          path: ${{ runner.temp }}/registry-public-gateway-observation.json
+          if-no-files-found: error

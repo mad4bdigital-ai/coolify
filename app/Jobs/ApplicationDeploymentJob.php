@@ -355,6 +355,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         try {
+            $this->enforce_registry_deployment_interlock();
             $this->validateDeploymentEnvironmentVariableKeys();
             $this->ensureRegistryImageForMultipleServers();
             $this->warnAboutVolumesOnMultipleServers();
@@ -923,6 +924,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         // This overwrites the build-time .env with ALL variables (build-time + runtime)
         $this->save_runtime_environment_variables();
 
+        $this->validate_external_compose_volumes_before_stop();
         $this->pull_docker_compose_images();
 
         $this->stop_running_container(force: true);
@@ -948,6 +950,37 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $this->start_docker_compose_services();
 
         $this->application_deployment_queue->addLogEntry('New container started.');
+        $this->observe_proxy_route_acceptance();
+    }
+
+    /**
+     * Keep route acceptance distinct from container deployment status.
+     * A failed shared proxy must not cause rollback or stop healthy containers.
+     */
+    private function observe_proxy_route_acceptance(): void
+    {
+        if ($this->pull_request_id !== 0 || $this->is_this_additional_server
+            || $this->mainServer->isSwarm() || $this->mainServer->proxyType() !== 'TRAEFIK') {
+            return;
+        }
+        try {
+            $raw = (string) $this->application->docker_compose_raw;
+            if (! str_contains($raw, \App\Services\ProxyRouteAcceptance::LABEL)) {
+                return;
+            }
+            $domains = json_decode((string) $this->application->docker_compose_domains, true, flags: JSON_THROW_ON_ERROR);
+            $contract = \App\Services\ProxyRouteAcceptance::contract(Yaml::parse($raw), $domains);
+            if ($contract === null) {
+                return;
+            }
+            $report = app(\App\Services\ProxyRouteAcceptance::class)->observe($this->application, $contract);
+            $this->application_deployment_queue->addLogEntry('Ingress acceptance: '.json_encode($report, JSON_THROW_ON_ERROR));
+            if ($report['state'] !== 'ROUTE_ACCEPTED') {
+                $this->application_deployment_queue->addLogEntry('Warning: application containers started, but ingress acceptance is not verified. Inspect proxy diagnostics; shared proxy restart requires separate operator action.', 'stderr');
+            }
+        } catch (\Throwable) {
+            $this->application_deployment_queue->addLogEntry('Warning: ingress acceptance unavailable; no proxy mutation performed.', 'stderr');
+        }
     }
 
     /**
@@ -964,6 +997,328 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         return $composeFile;
+    }
+
+    /**
+     * Check resolved external volumes on the deployment destination while the
+     * current containers are still running. Compose config is held in memory,
+     * never written to the deployment log (it can contain runtime secrets).
+     */
+    private function validate_external_compose_volumes_before_stop(): void
+    {
+        $this->application_deployment_queue->addLogEntry('Validating external Compose volumes before stopping the current deployment.');
+        $workdir = $this->workdir;
+        $command = "{$this->coolify_variables} docker compose --env-file {$workdir}/.env --project-name {$this->application->uuid} --project-directory {$workdir} -f {$workdir}{$this->docker_compose_location} config --format json 2>/dev/null";
+
+        try {
+            $resolved = instant_remote_process([executeInDocker($this->deployment_uuid, $command)], $this->server);
+            if (is_string($resolved) && \App\Support\ComposeExternalVolumePreflight::needsRegistryStateDiscovery($resolved)) {
+                $candidate = $this->discover_mounted_registry_state();
+                // Only the ordinary single-server start path consumes this
+                // exact generated file. Custom/raw/preview paths remain explicit.
+                if ($candidate !== null
+                    && ! $this->use_build_server
+                    && ! $this->preserveRepository
+                    && ! $this->is_this_additional_server
+                    && $this->pull_request_id === 0
+                    && ! $this->application->settings->is_raw_compose_deployment_enabled
+                    && ! $this->docker_compose_custom_start_command
+                    && ! $this->docker_compose_custom_build_command) {
+                    $this->validate_protected_state_consumers($candidate);
+                    $compose = \App\Support\ComposeExternalVolumePreflight::bindMountedRegistryState(Yaml::parse($this->generated_docker_compose), $candidate);
+                    $yaml = Yaml::dump($compose, 10);
+                    $this->execute_remote_command([
+                        "docker exec -i {$this->deployment_uuid} tee {$this->workdir}{$this->docker_compose_location} > /dev/null",
+                        'input' => $yaml,
+                        'hidden' => true,
+                        'skip_command_log' => true,
+                    ]);
+                    $resolved = instant_remote_process([executeInDocker($this->deployment_uuid, $command)], $this->server);
+                    if (! is_string($resolved) || \App\Support\ComposeExternalVolumePreflight::protectedRegistryStateName($resolved) !== $candidate) {
+                        throw new \RuntimeException('Protected state binding could not be verified.');
+                    }
+                    $this->generated_docker_compose = $yaml;
+                    $this->application_deployment_queue->addLogEntry('Reusing the existing application Redis data mount for this deployment.');
+                } else {
+                    $this->report_registry_state_volume_candidate();
+                }
+            }
+            $names = \App\Support\ComposeExternalVolumePreflight::names($resolved);
+            $sharing = \App\Support\ComposeExternalVolumePreflight::sharedResources($resolved);
+            $this->application_deployment_queue->addLogEntry(sprintf(
+                'Compose resource discovery: %d shared image candidates, %d external networks, %d shared volume dependencies. Sharing does not confer access.',
+                count($sharing['image_reuse_candidates']),
+                count($sharing['external_network_dependencies']),
+                count($sharing['shared_volume_dependencies']),
+            ));
+        } catch (\Throwable) {
+            // Do not include rendered configuration or interpolation values in logs.
+            throw new DeploymentException('Compose preflight failed: unable to resolve and validate external volume declarations. Existing containers have not been stopped by this deployment.');
+        }
+
+        // Reuse the final rendered configuration, after protected state binding.
+        if (! $this->use_build_server && ! $this->preserveRepository
+            && ! $this->is_this_additional_server && $this->pull_request_id === 0
+            && ! $this->mainServer->isSwarm()
+            && ! $this->application->settings->is_raw_compose_deployment_enabled
+            && ! $this->docker_compose_custom_start_command && ! $this->docker_compose_custom_build_command) {
+            $this->validate_compose_network_migration_before_stop($resolved);
+        }
+
+        if ($names === []) {
+            return;
+        }
+
+        foreach ($names as $name) {
+            try {
+                $actual = instant_remote_process(["docker volume inspect --format '{{.Name}}' ".escapeshellarg($name)." 2>/dev/null"], $this->mainServer);
+                if ($actual !== $name) {
+                    throw new \RuntimeException('Volume identity could not be verified.');
+                }
+            } catch (\Throwable) {
+                throw new DeploymentException('Compose preflight failed: an external volume is missing or cannot be verified on the deployment destination. Existing containers have not been stopped by this deployment. Check external volume configuration and ownership before retrying.');
+            }
+        }
+
+        $protectedState = \App\Support\ComposeExternalVolumePreflight::protectedRegistryStateName($resolved);
+        if ($protectedState !== null) {
+            $this->validate_protected_state_consumers($protectedState);
+        }
+
+        $this->application_deployment_queue->addLogEntry('External Compose volumes verified on the deployment destination.');
+    }
+
+    /**
+     * Detect observed network configuration drift before the current containers
+     * stop. Do not log resolved Compose or raw Docker inspection output.
+     */
+    private function validate_compose_network_migration_before_stop(string $resolved): void
+    {
+        try {
+            $candidates = \App\Support\ComposeNetworkMigrationPreflight::candidates($resolved);
+            if ($candidates === []) {
+                return;
+            }
+            $listCommand = "docker network ls --no-trunc --format '{{.ID}} {{.Name}}'";
+            $raw = instant_remote_process([$listCommand], $this->mainServer, timeout: 15);
+            if (! is_string($raw) || trim($raw) === '') {
+                throw new \RuntimeException('network_inventory_unavailable');
+            }
+            $inventory = \App\Support\ComposeNetworkMigrationPreflight::inventory($raw);
+            $blocked = [];
+            foreach ($candidates as $name => $definition) {
+                if (! isset($inventory[$name])) {
+                    continue;
+                }
+                $id = $inventory[$name];
+                $format = '{"id":{{json .Id}},"name":{{json .Name}},"internal":{{json .Internal}},"attachable":{{json .Attachable}},"driver":{{json .Driver}},"enable_ipv6":{{json .EnableIPv6}},"labels":{{json .Labels}},"options":{{json .Options}},"endpoints":{{len .Containers}}}';
+                $output = instant_remote_process(['docker network inspect --format '.escapeshellarg($format).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+                if (! is_string($output) || strlen($output) > 65536) {
+                    throw new \RuntimeException('network_inspection_unavailable');
+                }
+                $actual = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+                $result = \App\Support\ComposeNetworkMigrationPreflight::assess($definition, $actual, $id);
+                if ($result['blocked']) {
+                    $blocked[] = $name.' ('.implode(', ', $result['changed']).'; attached endpoints: '.$result['endpoints'].')';
+                }
+            }
+            $again = instant_remote_process([$listCommand], $this->mainServer, timeout: 15);
+            if (! is_string($again) || trim($again) === '') {
+                throw new \RuntimeException('network_inventory_unavailable');
+            }
+            $latest = \App\Support\ComposeNetworkMigrationPreflight::inventory($again);
+            foreach ($candidates as $name => $definition) {
+                if (($inventory[$name] ?? null) !== ($latest[$name] ?? null)) {
+                    throw new \RuntimeException('network_identity_changed');
+                }
+            }
+        } catch (\Throwable) {
+            throw new DeploymentException('Compose network preflight could not verify current network identities. Existing containers have not been stopped by this deployment.');
+        }
+        if ($blocked !== []) {
+            throw new DeploymentException('Compose network migration requires a controlled handoff before stopping existing containers: '.implode('; ', $blocked).'. No network endpoints were detached.');
+        }
+        $this->application_deployment_queue->addLogEntry('Compose network preflight: no observed supported-attribute drift with attached endpoints. This is not proof of all Compose network hash inputs.');
+    }
+
+    /**
+     * Read-only recovery hint for this application's protected OAuth state.
+     * Never create, mount, migrate or select state from another project.
+     */
+    /**
+     * Discover the mount from an existing owned container rather than relying
+     * on volume labels, which are absent for anonymous Docker volumes.
+     */
+    private function discover_mounted_registry_state(): ?string
+    {
+        try {
+            $project = $this->application->uuid;
+            $listCommand = 'docker ps -a --no-trunc --filter '.escapeshellarg('label=com.docker.compose.project='.$project)
+                .' --filter '.escapeshellarg('label=com.docker.compose.service=oauth-redis')." --format '{{.ID}}'";
+            $id = instant_remote_process([$listCommand], $this->mainServer, timeout: 15);
+            if (! is_string($id) || ! preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                return null;
+            }
+            $format = '{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"owner":{{json (index .Config.Labels "coolify.applicationUuid")}},"state":{{json .State.Status}},"mounts":[{{range .Mounts}}{"name":{{json .Name}},"destination":{{json .Destination}},"type":{{json .Type}},"driver":{{json .Driver}},"rw":{{json .RW}}},{{end}}null]}';
+            $raw = instant_remote_process(['docker inspect --type container --format '.escapeshellarg($format).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+            if (! is_string($raw) || strlen($raw) > 32768) {
+                return null;
+            }
+            $row = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+            $candidate = \App\Support\ComposeExternalVolumePreflight::mountedRegistryState([$row], $project);
+            if ($candidate === null || instant_remote_process([$listCommand], $this->mainServer, timeout: 15) !== $id) {
+                return null;
+            }
+            // A label identifying another project is a conflicting ownership
+            // assertion. Missing labels are acceptable only with this live
+            // same-application mount evidence.
+            $volumeFormat = '{"name":{{json .Name}},"project":{{json (index .Labels "com.docker.compose.project")}},"logical":{{json (index .Labels "com.docker.compose.volume")}}}';
+            $rawVolume = instant_remote_process(['docker volume inspect --format '.escapeshellarg($volumeFormat).' '.escapeshellarg($candidate)], $this->mainServer, timeout: 15);
+            $volume = json_decode((string) $rawVolume, true, flags: JSON_THROW_ON_ERROR);
+            if (($volume['name'] ?? null) !== $candidate
+                || ! in_array($volume['project'] ?? null, [null, '', $project], true)
+                || ! in_array($volume['logical'] ?? null, [null, '', 'oauth-state'], true)) {
+                return null;
+            }
+
+            return $candidate;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function report_registry_state_volume_candidate(): void
+    {
+        $project = $this->application->uuid;
+        try {
+            $list = instant_remote_process([
+                'docker volume ls --filter '.escapeshellarg('label=com.docker.compose.project='.$project)
+                .' --filter '.escapeshellarg('label=com.docker.compose.volume=oauth-state')
+                ." --format '{{.Name}}'",
+            ], $this->mainServer, timeout: 15);
+            if (! is_string($list) || strlen($list) > 16384) {
+                throw new \RuntimeException('inventory_unavailable');
+            }
+            $volumes = preg_split('/\R/', $list, -1, PREG_SPLIT_NO_EMPTY);
+            if (count($volumes) > 16) {
+                throw new \RuntimeException('inventory_limit');
+            }
+            $observations = [];
+            foreach ($volumes as $volume) {
+                if (! preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9_.-]+\z/D', $volume)) {
+                    throw new \RuntimeException('invalid_volume_name');
+                }
+                $format = '{"name":{{json .Name}},"project":{{json (index .Labels "com.docker.compose.project")}},"logical":{{json (index .Labels "com.docker.compose.volume")}}}';
+                $raw = instant_remote_process(['docker volume inspect --format '.escapeshellarg($format).' '.escapeshellarg($volume)], $this->mainServer, timeout: 15);
+                $row = json_decode((string) $raw, true, flags: JSON_THROW_ON_ERROR);
+                if (($row['name'] ?? null) !== $volume) {
+                    throw new \RuntimeException('volume_identity_changed');
+                }
+                $ids = instant_remote_process(['docker ps -a --no-trunc --filter '.escapeshellarg('volume='.$volume)." --format '{{.ID}}'"], $this->mainServer, timeout: 15);
+                if (! is_string($ids) || strlen($ids) > 16384) {
+                    throw new \RuntimeException('consumers_unavailable');
+                }
+                $row['consumers'] = [];
+                foreach (preg_split('/\R/', $ids, -1, PREG_SPLIT_NO_EMPTY) as $id) {
+                    if (! preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                        throw new \RuntimeException('invalid_container_identity');
+                    }
+                    $consumerFormat = '{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}}}';
+                    $consumer = instant_remote_process(['docker inspect --type container --format '.escapeshellarg($consumerFormat).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+                    $row['consumers'][] = json_decode((string) $consumer, true, flags: JSON_THROW_ON_ERROR);
+                }
+                $observations[] = $row;
+            }
+            $candidate = \App\Support\ComposeExternalVolumePreflight::registryStateCandidate($observations, $project);
+            $this->application_deployment_queue->addLogEntry($candidate === null
+                ? 'Protected OAuth state discovery: no uniquely attributable candidate. Do not create or attach replacement state automatically.'
+                : 'Protected OAuth state discovery: candidate '.$candidate.'. Verify prior OAuth persistence and exclusive ownership before configuring REGISTRY_OAUTH_STATE_VOLUME.');
+        } catch (\Throwable) {
+            $this->application_deployment_queue->addLogEntry('Protected OAuth state discovery unavailable. Existing state has not been modified.');
+        }
+    }
+
+    /**
+     * Check all observed consumers, including stopped containers. Do not
+     * print environment variables, credentials, Redis data, or host paths.
+     */
+    private function validate_protected_state_consumers(string $volume): void
+    {
+        try {
+            $list = instant_remote_process([
+                'docker ps -a --no-trunc --filter '.escapeshellarg('volume='.$volume)." --format '{{.ID}}'",
+            ], $this->mainServer, timeout: 15);
+            if (! is_string($list) || strlen($list) > 16384) {
+                throw new \RuntimeException('consumer_inventory_unavailable');
+            }
+            $ids = preg_split('/\R/', $list, -1, PREG_SPLIT_NO_EMPTY);
+            if (count($ids) > 1) {
+                throw new \RuntimeException('multiple_state_consumers');
+            }
+            $consumers = [];
+            foreach ($ids as $id) {
+                if (! preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                    throw new \RuntimeException('invalid_container_identity');
+                }
+                $format = '{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}}}';
+                $raw = instant_remote_process(['docker inspect --type container --format '.escapeshellarg($format).' '.escapeshellarg($id)], $this->mainServer, timeout: 15);
+                $consumers[] = json_decode((string) $raw, true, flags: JSON_THROW_ON_ERROR);
+            }
+            if (! \App\Support\ComposeExternalVolumePreflight::protectedStateConsumersAreCompatible($consumers, $this->application->uuid)) {
+                throw new \RuntimeException('foreign_state_consumer');
+            }
+            $again = instant_remote_process([
+                'docker ps -a --no-trunc --filter '.escapeshellarg('volume='.$volume)." --format '{{.ID}}'",
+            ], $this->mainServer, timeout: 15);
+            if ($again !== $list) {
+                throw new \RuntimeException('state_consumers_changed');
+            }
+        } catch (\Throwable) {
+            throw new DeploymentException('Protected OAuth volume consumer check failed: conflicting or unverified consumers. Existing containers have not been stopped by this deployment.');
+        }
+    }
+
+    /**
+     * Explicit operator opt-in for the protected Registry application.
+     * This first native interlock is hold-only: a local drain observation
+     * is not a remote-settlement certificate or a release authorization.
+     * Run before any deployment/restart action, independent of queue origin.
+     */
+    private function enforce_registry_deployment_interlock(): void
+    {
+        $required = $this->application->environment_variables()
+            ->where('key', 'REGISTRY_DEPLOYMENT_DRAIN_REQUIRED')->exists();
+        if (! $required) {
+            return;
+        }
+
+        $reason = 'deployment_observation_unavailable';
+        try {
+            $candidate = (string) $this->commit;
+            if (! preg_match('/\A[a-f0-9]{40}\z/D', $candidate)) {
+                $reason = 'exact_candidate_required';
+            } else {
+                $project = $this->application->uuid;
+                $list = 'docker ps --no-trunc --filter '.escapeshellarg('label=com.docker.compose.project='.$project)
+                    .' --filter '.escapeshellarg('label=com.docker.compose.service=shell-mcp')
+                    .' --filter '.escapeshellarg('label=coolify.applicationUuid='.$project)." --format '{{.ID}}'";
+                $id = instant_remote_process([$list], $this->mainServer, timeout: 15);
+                if (is_string($id) && preg_match('/\A[a-f0-9]{64}\z/D', $id)) {
+                    $script = 'import json; from adaptive_workflow import deployment_observation; d=deployment_observation(); print(json.dumps({k:d.get(k) for k in ("contract","deployment_admission_fence","direct_execution","active_jobs_observed","active_workflow_tasks","execution_continuity","execution_evidence_debt","remote_process_tree_verified")}))';
+                    $raw = instant_remote_process(['docker exec '.escapeshellarg($id).' python -c '.escapeshellarg($script)], $this->mainServer, timeout: 30);
+                    if (is_string($raw) && strlen($raw) <= 65536
+                        && instant_remote_process([$list], $this->mainServer, timeout: 15) === $id) {
+                        $reason = \App\Support\ComposeExternalVolumePreflight::registryDeploymentHoldReason(
+                            json_decode($raw, true, flags: JSON_THROW_ON_ERROR), $candidate);
+                    }
+                }
+            }
+        } catch (\Throwable) {
+            // Never log raw observations, configuration, paths or credentials.
+            $reason = 'deployment_observation_unavailable';
+        }
+
+        throw new DeploymentException('Registry deployment interlock: '.$reason.'. No container replacement has been initiated by this job.');
     }
 
     private function pull_docker_compose_images(): void
@@ -3848,6 +4203,15 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
     protected function generate_coolify_env_variables(bool $forBuildTime = false): Collection
     {
         $coolify_envs = collect([]);
+        // Runtime correlation only: never add a deployment identifier to build args.
+        if (! $forBuildTime) {
+            $configured = $this->pull_request_id !== 0
+                ? $this->application->environment_variables_preview
+                : $this->application->environment_variables;
+            if ($configured->where('key', 'COOLIFY_DEPLOYMENT_UUID')->isEmpty()) {
+                $coolify_envs->put('COOLIFY_DEPLOYMENT_UUID', $this->deployment_uuid);
+            }
+        }
         $local_branch = $this->branch;
         if ($this->pull_request_id !== 0) {
             // Only add SOURCE_COMMIT for runtime OR when explicitly enabled for build-time

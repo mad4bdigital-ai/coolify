@@ -27,6 +27,45 @@ class RegistryTests(unittest.TestCase):
         data.update(changes)
         return data
 
+    def test_readback_sites_reload_and_share_transport(self):
+        from remote_transport import scope_for
+        target_id = "hostinger_primary"
+        for env in ("staging", "production"):
+            site = {"id": "shop", "environment": env, "root": "/srv/shop", "origin": "https://shop.example"}
+            self.write([self.entry(username="operator", readback_sites=[site])])
+            scope_id = f"{target_id}:{env}:shop"
+            self.assertEqual(registry.list_targets()["targets"][0]["readback_scope_ids"], [scope_id])
+            with patch("remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
+                _, scope = scope_for(target_id, scope_id, readback=True)
+                self.assertEqual(scope["environment"], env)
+                with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                    scope_for(target_id, scope_id)
+        self.write([self.entry()])
+        with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+            scope_for(target_id, scope_id, readback=True)
+
+    def test_management_is_site_specific_and_revocable(self):
+        from remote_transport import scope_for
+        site = {"id": "shop", "environment": "production", "root": "/srv/shop",
+                "origin": "https://shop.example"}
+        target = "hostinger_primary"
+        scope_id = target + ":production:shop"
+        with patch("remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
+            for enabled in (False, True, False):
+                if enabled:
+                    site["management"] = {"database_name_sha256": "a" * 64}
+                else:
+                    site.pop("management", None)
+                self.write([self.entry(username="operator", readback_sites=[site])])
+                if enabled:
+                    _, scope = scope_for(target, scope_id, managed=True)
+                    self.assertEqual(scope["management"], site["management"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                        scope_for(target, scope_id, managed=True)
+                with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                    scope_for(target, target + ":staging:shop", managed=True)
+
     def test_unconfigured(self):
         self.assertEqual(registry.list_targets(), {
             "configured": False, "count": 0, "targets": [],
@@ -47,6 +86,57 @@ class RegistryTests(unittest.TestCase):
         rendered = json.dumps(registry.list_targets())
         self.assertNotIn("do-not-return", rendered)
         self.assertNotIn("private", rendered)
+
+    def test_backup_capability_is_explicit_and_ssh_only(self):
+        self.write([self.entry(), self.entry(id="second", staging_backup_enabled=True),
+                    self.entry(id="third", staging_backup_enabled="true"),
+                    self.entry(id="fourth", kind="wordpress", staging_backup_enabled=True)])
+        self.assertEqual([t["staging_backup_enabled"] for t in registry.load_registry()["targets"]],
+                         [False, True, False, False])
+
+    def test_external_inventory_atomic_replacement_and_missing_no_fallback(self):
+        self.write([self.entry()])
+        self.assertEqual(registry.list_targets()["count"], 1)
+        replacement = self.path.with_suffix(".next")
+        replacement.write_text(json.dumps({"targets": [self.entry(enabled=False)]}), encoding="utf-8")
+        replacement.replace(self.path)
+        self.assertFalse(registry.list_targets()["targets"][0]["enabled"])
+        self.path.unlink()
+        self.assertFalse(registry.list_targets()["configured"])
+
+    def test_invalid_registry_kind_is_classified_without_exposing_config(self):
+        for kind in ([], {}, None, 7):
+            self.write([self.entry(), self.entry(id="invalid_target", kind=kind)])
+            with self.subTest(kind=kind), self.assertLogs("registry", level="ERROR"):
+                response = registry.inventory_response()
+            self.assertEqual(response["error"], "registry_configuration_invalid")
+            self.assertFalse(response["inventory_complete"])
+            self.assertEqual(response["targets"], [])
+            with self.assertRaises(ValueError):
+                registry.load_registry()
+
+    def test_inventory_boundary_returns_redacted_failure_and_recovers(self):
+        self.write([self.entry()])
+        for exc, code in ((PermissionError("/private/registry.json"), "registry_storage_unavailable"),
+                          (RuntimeError("private-data"), "registry_inventory_unavailable")):
+            with patch.object(registry, "load_registry", side_effect=exc), self.assertLogs("registry", level="ERROR") as logs:
+                response = registry.inventory_response()
+            self.assertEqual(response["error"], code)
+            self.assertEqual(response["targets"], [])
+            self.assertIsNone(response["configured"])
+            self.assertNotIn("private", json.dumps(response) + str(logs.output))
+        self.assertEqual(registry.inventory_response()["count"], 1)
+
+    def test_optional_binding_failure_keeps_other_enrolled_targets_visible(self):
+        self.write([self.entry(), self.entry(id="second")])
+        with patch.object(registry, "summarize_ssh_binding", side_effect=[
+                PermissionError("/private/key"), {"status": "identity_directory_not_mounted"}]), self.assertLogs("registry", level="WARNING") as logs:
+            result = registry.inventory_response()
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["targets"][0]["ssh_binding"]["status"], "observation_unavailable")
+        self.assertFalse(result["targets"][0]["ssh_binding"]["authenticated"])
+        self.assertEqual(result["targets"][1]["ssh_binding"]["status"], "identity_directory_not_mounted")
+        self.assertNotIn("private", json.dumps(result) + str(logs.output))
 
     def test_duplicate_ids(self):
         self.write([self.entry(), self.entry()])

@@ -6,9 +6,29 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Match the split backend: allow normal shutdown to drain owned workers.
+    stop_grace_period: "${REGISTRY_BACKEND_STOP_GRACE:-45s}"
     environment:
       SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
+      INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
+      # Optional HTTPS MCP provider; credentials remain in a private file.
+      COOLIFY_PROVIDER_MCP_URL: "${COOLIFY_PROVIDER_MCP_URL:-}"
+      # Optional existing Coolify team API token: runtime only, never a build arg.
+      COOLIFY_API_TOKEN: "${COOLIFY_API_TOKEN:-}"
+      MIGRATION_CHUNK_WORKSPACE: "/run/mad4b/migration-chunks"
+      SHELL_JOB_LOG_BYTES: "${SHELL_JOB_LOG_BYTES:-2097152}"
+      SHELL_JOB_RESPONSE_BYTES: "${SHELL_JOB_RESPONSE_BYTES:-262144}"
+      SHELL_JOB_HISTORY_TARGET: "${SHELL_JOB_HISTORY_TARGET:-500}"
+      SHELL_JOB_MIN_FREE_BYTES: "${SHELL_JOB_MIN_FREE_BYTES:-67108864}"
+      SHELL_SHUTDOWN_WORKER_GRACE_SECONDS: "${SHELL_SHUTDOWN_WORKER_GRACE_SECONDS:-5}"
+      SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS: "${SHELL_LOCAL_COMPACTION_INTERVAL_SECONDS:-300}"
+      SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS: "${SHELL_LOCAL_COMPACTION_MIN_AGE_SECONDS:-86400}"
+      SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK: "${SHELL_LOCAL_COMPACTION_STREAMS_PER_TICK:-16}"
+      SHELL_RECEIPT_RECOVERY_INTERVAL_SECONDS: "${SHELL_RECEIPT_RECOVERY_INTERVAL_SECONDS:-30}"
+      SHELL_RECEIPT_RECOVERY_READS_PER_TICK: "${SHELL_RECEIPT_RECOVERY_READS_PER_TICK:-4}"
+      SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS: "${SHELL_RECEIPT_RECOVERY_BASE_DELAY_SECONDS:-60}"
+      SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS: "${SHELL_RECEIPT_RECOVERY_MAX_DELAY_SECONDS:-3600}"
     volumes:
       # Long-form binds prevent Coolify from interpreting placeholder text as
       # Docker's short source:target:mode syntax. No auto-created key paths.
@@ -33,8 +53,33 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Operator-owned inventory is separate from the image; directory mount
+      # preserves atomic file replacement. No enrollment is inferred.
+      - type: bind
+        source: "${INFRA_REGISTRY_CONFIG_SOURCE:-/opt/hostinger-shell-mcp/registry-config}"
+        target: /run/mad4b/registry
+        read_only: true
+        bind:
+          create_host_path: false
+      # Persistent private chunk staging for resumable artifact transport.
+      - type: volume
+        source: migration-chunks
+        target: /run/mad4b/migration-chunks
+      # Private SQL artifacts; no write enrollment is created by mounting them.
+      - type: bind
+        source: "${MIGRATION_SQL_ARTIFACTS_SOURCE:-/opt/hostinger-shell-mcp/staging-sql-artifacts}"
+        target: /run/mad4b/sql-artifacts
+        read_only: true
+        bind:
+          create_host_path: false
     expose:
       - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:8000/healthz\u0027, timeout=2); assert r.status == 200"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
     networks: [shell-private, default]
     read_only: true
     tmpfs:
@@ -44,11 +89,20 @@ services:
     cap_drop: [ALL]
 
   shell-oauth:
-    image: ghcr.io/babs/mcp-auth-proxy:2.1.0
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
     restart: unless-stopped
-    depends_on: [shell-mcp, oauth-redis]
+    depends_on:
+      shell-mcp:
+        condition: service_healthy
+      oauth-redis:
+        condition: service_healthy
     environment:
       PROD_MODE: "true"
+      LISTEN_ADDR: ":8080"
+      METRICS_ADDR: "127.0.0.1:9090"
+      REGISTRY_GATEWAY_EVIDENCE: "1"
       # Non-expiring DCR client_id for long-lived ChatGPT MCP connections.
       # Does not change access/refresh token lifetimes or the OIDC identity gate.
       CLIENT_REGISTRATION_TTL: "0"
@@ -59,9 +113,23 @@ services:
       UPSTREAM_MCP_URL: "http://shell-mcp:8000/mcp"
       TOKEN_SIGNING_SECRET: "${SHELL_TOKEN_SIGNING_SECRET:?Strong signing secret required}"
       REDIS_URL: "redis://oauth-redis:6379/0"
+    volumes:
+      - gateway-evidence:/var/lib/registry-gateway-evidence
     expose:
       - "8080"
-    networks: [default, shell-private, oauth-private]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/registry-gateway-health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    # Share the existing Coolify ingress network explicitly, even when
+    # the application-specific network is not attached to Traefik.
+    # Only the authenticated gateway receives this explicit membership.
+    labels:
+      - "traefik.docker.network=coolify"
+      - "com.mad4b.ingress.health-path=/healthz"
+    networks: [default, shell-private, oauth-private, coolify]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
 
@@ -69,8 +137,11 @@ services:
     image: redis:7-alpine
     user: redis
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - oauth-state:/data
     expose: ["6379"]
+    x-coolify-private-networks: true
     networks: [oauth-private]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -80,7 +151,24 @@ services:
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
 
+volumes:
+  gateway-evidence:
+  migration-chunks:
+  # Explicitly reuse the protected state volume; never replace live OAuth data
+  # with a freshly generated project-prefixed volume.
+  oauth-state:
+    external: true
+    # Coolify validates external names before Compose interpolation and only
+    # accepts ${VAR} and ${VAR:-default}. The reserved fallback must never
+    # be provisioned; external:true makes missing configuration fail closed.
+    name: "${REGISTRY_OAUTH_STATE_VOLUME:-mad4b-registry-oauth-state-configuration-required}"
+
 networks:
+  # Use the destination network key itself so Coolify's automatic
+  # destination insertion cannot create a second alias for this network.
+  coolify:
+    external: true
+    name: coolify
   shell-private:
     internal: true
   oauth-private:
