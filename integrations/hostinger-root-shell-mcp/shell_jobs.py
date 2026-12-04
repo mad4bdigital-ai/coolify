@@ -861,7 +861,9 @@ class MaintenanceDirectoryInventory:
 
     @staticmethod
     def root_signature(info):
-        return (ROOT, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        # Directory additions may share the same filesystem timestamp tick.
+        return (ROOT, info.st_dev, info.st_ino, info.st_nlink, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
 
     def observe(self, signature, budget, names, stop_event):
         # Include room for string objects, tuple references and sort workspace.
@@ -8391,14 +8393,12 @@ _duration_history_cache_owner = object()
 
 
 def _duration_history_signature(directory):
-    # Durable writers publish with atomic rename/link. Directory timestamps
-    # observe both publications and pruning; inode identity prevents reuse.
-    # The periodic epoch also bounds stale hints after out-of-band edits.
-    info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode):
+    # Reuse exact receipt/status identities: directory timestamps alone
+    # may coincide for rapid atomic publications on the same filesystem.
+    signature = SettlementDiscoveryCache.signature(directory)
+    if signature is None:
         raise ValueError("invalid_history_directory")
-    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns,
-            int(time.monotonic() // 30))
+    return (signature, int(time.monotonic() // 30))
 
 
 def _duration_history_record(directory, native_only):

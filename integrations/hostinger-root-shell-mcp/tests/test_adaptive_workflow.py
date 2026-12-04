@@ -2126,7 +2126,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         small = self.artifact_task("small", "b.zip", "2" * 64)
         self.create([large, small])
         budget = jobs.native_request_storage_observation(small["args"])["storage_reservation_bytes"]
-        self.cap.return_value = (4, {"local_concurrency_target": 4, "disk_dispatch_slots": 4,
+        w._capacity.return_value = (4, {"local_concurrency_target": 4, "disk_dispatch_slots": 4,
                                      "local_storage_headroom_bytes": budget})
         report = await w.advance(self.id, self.submit, self.submit, submit_native=self.submit)
         self.assertEqual(report["dispatch"]["submitted_intents"], ["small"])
