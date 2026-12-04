@@ -390,6 +390,31 @@ class CoolifyCLIProviderTests(unittest.IsolatedAsyncioTestCase):
                              text=True, capture_output=True)
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_native_source_identity_projection(self):
+        import subprocess
+        import sys
+        import json
+        base = {"uuid": "app-one", "name": "Example", "status": "running", "git_branch": "main"}
+        for source, expected in (("owner/repo", "owner/repo"),
+                                 ("https://fixture-secret@github.com/owner/repo", None),
+                                 ("owner/..", None), (None, None)):
+            raw = subprocess.run([sys.executable, "-c", cp._CLI_PROJECTION],
+                                 input=json.dumps([{**base, "git_repository": source}]),
+                                 text=True, capture_output=True, check=True).stdout
+            self.assertNotIn("fixture-secret", raw)
+            self.assertEqual(cp.cli_inventory_projection(raw)[0]["git_repository"], expected)
+        self.assertEqual(cp.cli_inventory_projection(json.dumps([base])), [base])
+        with self.assertRaises(ValueError):
+            cp.cli_inventory_projection(json.dumps([{**base, "git_repository": "https://invalid"}]))
+
+    def test_historical_inventory_template_retained(self):
+        catalog = cp.historical_root_observation_catalog()
+        self.assertEqual(catalog["coolify_application_inventory"],
+                         cp._cli_command(cp._LEGACY_CLI_PROJECTION))
+        self.assertEqual(catalog["coolify_application_source_inventory"], cp.cli_inventory_command())
+        self.assertNotEqual(catalog["coolify_application_inventory"], cp.cli_inventory_command())
+        self.assertNotIn("git_repository", cp._LEGACY_CLI_PROJECTION)
+
     def test_no_route_switch_for_denial_or_uncertain_failure(self):
         with patch.object(cp, "admission_block", return_value=None):
             for reason in ("provider_authentication_or_access_denied", "provider_rate_limited",

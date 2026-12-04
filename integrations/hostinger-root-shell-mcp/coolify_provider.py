@@ -424,7 +424,7 @@ async def observe_server_resources(server_uuid):
 # Explicit root-authorized route. It is not an escalation path for the
 # optional MCP provider and is never selected by its readback adapter.
 CLI_CONTRACT = "registry.coolify-cli-application-inventory.v1"
-_CLI_PROJECTION = """import json, sys
+_LEGACY_CLI_PROJECTION = """import json, sys
 value = json.load(sys.stdin)
 if isinstance(value, dict):
     if any(k in value for k in ("_pagination", "next_cursor", "nextCursor", "links", "meta")):
@@ -439,17 +439,44 @@ for row in value:
     rows.append({k: row.get(k) for k in ("uuid", "name", "status", "git_branch")})
 print(json.dumps(rows, separators=(",", ":")))
 """
+_CLI_PROJECTION = """import json, re, sys
+value = json.load(sys.stdin)
+if isinstance(value, dict):
+    if any(k in value for k in ("_pagination", "next_cursor", "nextCursor", "links", "meta")):
+        raise ValueError("cli_inventory_pagination_unsupported")
+    value = value.get("data")
+if not isinstance(value, list):
+    raise ValueError("cli_inventory_invalid")
+rows = []
+for row in value:
+    if not isinstance(row, dict):
+        raise ValueError("cli_inventory_invalid")
+    item = {k: row.get(k) for k in ("uuid", "name", "status", "git_branch")}
+    repository = row.get("git_repository")
+    # Only canonical owner/name identities enter retained logs, never URL credentials.
+    item["git_repository"] = repository if (
+        isinstance(repository, str) and len(repository) <= 256
+        and re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository)
+        and repository.split("/")[1] not in (".", "..")) else None
+    rows.append(item)
+print(json.dumps(rows, separators=(",", ":")))
+"""
 # No caller URL, token, context, flags or executable text. Keep the projection
 # on the remote host so unrelated configuration does not enter durable logs.
-def cli_inventory_command():
+def _cli_command(projection):
     import shlex
     return "bash -o pipefail -c " + shlex.quote(
-        "coolify app list --format json | python3 -c " + shlex.quote(_CLI_PROJECTION))
+        "coolify app list --format json | python3 -c " + shlex.quote(projection))
+
+
+def cli_inventory_command():
+    return _cli_command(_CLI_PROJECTION)
 
 
 def historical_root_observation_catalog():
     """Describe the existing fixed CLI observation, without accessing it."""
-    return {"coolify_application_inventory": cli_inventory_command()}
+    return {"coolify_application_inventory": _cli_command(_LEGACY_CLI_PROJECTION),
+            "coolify_application_source_inventory": cli_inventory_command()}
 
 
 def cli_inventory_projection(raw):
@@ -458,8 +485,16 @@ def cli_inventory_projection(raw):
         raise ValueError("cli_inventory_invalid")
     items = {}
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {"uuid", "name", "status", "git_branch"}:
+        # Retain compatibility with previously persisted v1 inventory receipts.
+        required = {"uuid", "name", "status", "git_branch"}
+        if not isinstance(row, dict) or set(row) not in (required, required | {"git_repository"}):
             raise ValueError("cli_inventory_invalid")
+        repository = row.get("git_repository")
+        if repository is not None and (
+                not isinstance(repository, str) or len(repository) > 256
+                or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository)
+                or repository.split("/")[1] in (".", "..")):
+            raise ValueError("cli_inventory_repository_invalid")
         identity = row["uuid"]
         if (not isinstance(identity, str) or not UUID.fullmatch(identity)
                 or identity in items):
