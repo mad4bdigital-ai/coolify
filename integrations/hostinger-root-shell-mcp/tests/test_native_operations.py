@@ -30,6 +30,25 @@ class NativeOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["request_modified"])
         self.assertFalse(result["automatic_retry"])
 
+    async def test_transport_discovery_reuses_registered_adapter_contract(self):
+        from unittest.mock import AsyncMock
+        requests = [REQUEST, self.row_request(),
+                    {"operation": "template_cas", "target_id": "fixture", "scope_id": "fixture:site",
+                     "post_id": 1, "expected_sha256": "1"*64, "replacement_sha256": "2"*64,
+                     "value_base64": "W10="}]
+        for request, route in zip(requests, ("verified_artifact_stream", "scoped_row_stdin", "scoped_template_stdin")):
+            with patch.object(native, "execute", new=AsyncMock()) as execute:
+                result = native.inspect_request_contract(request)
+                execute.assert_not_awaited()
+            selected = result["transport_selection"]
+            self.assertEqual(selected["state"], "REGISTERED_ROUTE_SELECTED")
+            self.assertEqual(selected["route"]["route"], route)
+            self.assertEqual(selected["route"], native.catalog()[request["operation"]]["transport"])
+            self.assertFalse(selected["authorization_verified"])
+            self.assertFalse(selected["fallback_selected"])
+            self.assertNotIn("private-value", json.dumps(selected))
+        self.assertNotIn("transport_selection", native.inspect_request_contract({**REQUEST, "chunk_count": 0}))
+
     async def test_contract_inspection_reports_registered_missing_parameters(self):
         request = {k: v for k, v in REQUEST.items() if k != "filename"}
         request["private-extra-key"] = "private-value"

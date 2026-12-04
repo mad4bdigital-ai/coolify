@@ -2929,6 +2929,21 @@ class DurableJobTests(unittest.TestCase):
                 shell_jobs._write(job / "status.json", metadata)
                 self.assertEqual(shell_jobs.resource_status()["pending_reservation_count"], 1)
 
+    def test_shell_transport_preview_uses_existing_wrappers_without_admission(self):
+        limit = 32 * os.sysconf("SC_PAGE_SIZE")
+        with patch.object(shell_jobs, "_resolve_systemd_backend") as select, \
+             patch.object(shell_jobs.subprocess, "Popen") as spawn:
+            small = shell_jobs.inspect_shell_request_contract("true", "fixture", 60, "async")
+            large = shell_jobs.inspect_shell_request_contract("x"*limit, "fixture", 60, "direct")
+            self.assertEqual(small["transport_selection"]["state"], "PREVIEWED_WRAPPERS_WITHIN_LIMIT")
+            self.assertEqual(set(small["transport_selection"]["wrapper_observations"]),
+                             {"legacy_receipt", "systemd"})
+            self.assertEqual(large["transport_selection"]["state"], "ALL_PREVIEWED_WRAPPERS_EXCEED_LIMIT")
+            self.assertFalse(large["transport_selection"]["backend_selected"])
+            self.assertFalse(large["execution_authorized"])
+            select.assert_not_called()
+            spawn.assert_not_called()
+
     def test_ssh_wrapped_argument_size_rejected_before_worker_and_job_directory(self):
         limit = 32 * os.sysconf("SC_PAGE_SIZE")
         with tempfile.TemporaryDirectory() as tmp, patch.object(shell_jobs, "ROOT", Path(tmp)), \

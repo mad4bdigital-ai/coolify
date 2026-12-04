@@ -730,3 +730,15 @@ routes historical review separately, without modifying original receipts.
 Legacy association reads accept input up to 8 MiB within an explicit total
 budget; oversized lexical reconstruction is deferred, not assumed matched.
 The general historical batch read limit is unchanged.
+
+
+### Registered transport discovery
+
+Existing artifact, SQL and scoped CAS adapters expose their actual data carriers
+in the native operation registry. Validated explicit native requests discover
+the registered transport without inspecting credentials, artifact bytes or
+changing execution. Shell request inspection previews the existing receipt
+wrapper and, for asynchronous requests, the systemd wrapper against the local
+argument limit; backend selection and exact admission checks remain at the
+original boundary. Opaque shell is not automatically translated into a file
+transfer or a database mutation. No new executor, fallback authority or retry.

@@ -8037,6 +8037,35 @@ def batch_request_identity(kind, items, default_key_name="", default_timeout_sec
     raise ValueError("invalid_batch_request_kind")
 
 
+def _inspect_shell_transport(identity, mode):
+    """Preview known wrappers without resolving credentials or selecting a backend."""
+    command = "bash -lc " + shlex.quote(identity["command"])
+    timeout = identity["timeout_seconds"]
+    job_id, invocation = "1"*32, "2"*32
+    wrappers = {"legacy_receipt": _remote_wrapper(command, job_id, timeout,
+                    receipt_invocation=invocation, receipt_store="private_home")}
+    if mode == "async":
+        wrappers["systemd"] = _systemd_job_wrapper(command, job_id, timeout)
+    observations = {name: _ssh_argument_size_observation(["ssh", wrapper])
+                    for name, wrapper in wrappers.items()}
+    known = [x for x in observations.values() if x is not None]
+    exceeds = sum(x["state"] == "SINGLE_ARGUMENT_LIMIT_EXCEEDED" for x in known)
+    if len(known) != len(wrappers):
+        state = "SIZE_LIMIT_UNAVAILABLE"
+    elif exceeds == len(known):
+        state = "ALL_PREVIEWED_WRAPPERS_EXCEED_LIMIT"
+    elif exceeds:
+        state = "BACKEND_DEPENDENT_SIZE_LIMIT"
+    else:
+        state = "PREVIEWED_WRAPPERS_WITHIN_LIMIT"
+    return {"contract": "registry.shell-transport-preview.v1", "state": state,
+            "route": "existing_ssh_worker", "wrapper_observations": observations,
+            "backend_selected": False, "execution_authorized": False,
+            "request_modified": False, "automatic_retry": False,
+            "next_action": ("select_registered_artifact_or_bounded_operation" if exceeds
+                            else "existing_admission_preflight")}
+
+
 def inspect_shell_request_contract(command, key_name, timeout_seconds, mode="direct", verification=None):
     """Inspect technical input shape only; no command rewriting or admission."""
     from request_inspection import inspection_base
@@ -8050,6 +8079,7 @@ def inspect_shell_request_contract(command, key_name, timeout_seconds, mode="dir
     return {**base, "state": "CONTRACT_VALIDATED",
             "effective_timeout_seconds": identity["timeout_seconds"],
             "timeout_adjusted_by_existing_contract": timeout_seconds != identity["timeout_seconds"],
+            "transport_selection": _inspect_shell_transport(identity, mode),
             "authorization_verified": False}
 
 

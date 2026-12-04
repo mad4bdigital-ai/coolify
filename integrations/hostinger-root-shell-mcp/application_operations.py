@@ -256,19 +256,28 @@ def adapters():
         "row_reconciliation": {
             "spec": {"operation": "row_reconciliation", "provider": "registry",
                      "parameters": ["target_id", "scope_id", "table", "key", "action", "expected", "values", "expected_row_digest"],
-                     "acceptance": "independent_exact_row_digest", "effect": "enrolled_row_cas", "automatic_retry": False},
+                     "acceptance": "independent_exact_row_digest", "effect": "enrolled_row_cas", "automatic_retry": False,
+                     "transport": {"route": "scoped_row_stdin", "payload_carrier": "json",
+                                   "remote_delivery": "ssh_stdin", "size_basis": "serialized_scoped_payload",
+                                   "size_discovery": "existing_transport_preflight"}},
             "validate": _validate_row, "execute": _execute_row},
     }
     definitions["template_cas"] = {
         "spec": {"operation": "template_cas", "provider": "registry",
                  "parameters": ["target_id", "scope_id", "post_id", "expected_sha256", "replacement_sha256", "value_base64"],
-                 "acceptance": "independent_template_meta_sha256", "effect": "enrolled_template_cas", "automatic_retry": False},
+                 "acceptance": "independent_template_meta_sha256", "effect": "enrolled_template_cas", "automatic_retry": False,
+                 "transport": {"route": "scoped_template_stdin", "payload_carrier": "json",
+                               "remote_delivery": "ssh_stdin", "size_basis": "decoded_template_bytes",
+                               "size_discovery": "existing_transport_preflight"}},
         "validate": _validate_template, "execute": _execute_template}
     for _operation in ("database_import", "sql_execute"):
         definitions[_operation] = {
             "spec": {"operation": _operation, "provider": "registry",
                      "parameters": ["target_id", "scope_id", "filename", "expected_sha256", "acceptance"],
                      "acceptance": "all_declared_independent_predicates", "effect": "enrolled_sql_artifact",
+                     "transport": {"route": "verified_sql_artifact_stream", "payload_carrier": "digest_pinned_artifact",
+                                   "remote_delivery": "ssh_stdin", "size_basis": "verified_artifact_bytes",
+                                   "size_discovery": "existing_artifact_preflight"},
                      "automatic_retry": False},
             "validate": _validate_sql, "execute": _execute_sql}
 

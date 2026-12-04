@@ -23,7 +23,10 @@ def _artifact_catalog():
         "operation": "artifact_delivery", "provider": "registry",
         "parameters": ["target_id", "scope_id", "artifact_sha256", "chunk_count", "filename"],
         "acceptance": "remote_sha256_matches_artifact",
-        "effect": "scoped_file_delivery", "automatic_retry": False}}
+        "effect": "scoped_file_delivery", "automatic_retry": False,
+        "transport": {"route": "verified_artifact_stream", "payload_carrier": "content_addressed_chunks",
+                      "remote_delivery": "ssh_stdin", "size_basis": "verified_artifact_bytes",
+                      "size_discovery": "assembled_artifact_at_execution"}}}
 
 
 def _validate_artifact(request):
@@ -346,7 +349,15 @@ def inspect_request_contract(request):
         return {**base, **details, "state": "INVALID", "reason": "native_argument_validation_failed"}
     except OSError:
         return {**base, **details, "state": "UNAVAILABLE", "reason": "validation_unavailable"}
+    route = adapter["spec"].get("transport")
     return {**base, **details, "state": "CONTRACT_VALIDATED",
+            "transport_selection": {
+                "state": "REGISTERED_ROUTE_SELECTED" if route else "ADAPTER_MANAGED_ROUTE",
+                "route": route, "operation": request["operation"],
+                "basis": "validated_registered_operation",
+                "payload_size_verified": False,
+                "authorization_verified": False, "execution_dispatched": False,
+                "fallback_selected": False, "automatic_retry": False},
             "authorization_verified": False}
 
 
