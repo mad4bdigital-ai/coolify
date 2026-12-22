@@ -19,7 +19,7 @@ from transport_diagnostics import TransportDiagnostics, durable_transport_eviden
 from registry import inventory_response
 from shell_jobs import fence_direct_call
 from ssh_binding import probe_authenticated_ssh
-from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip
+from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip, production_install_signed_zip as scoped_production_install_signed_zip
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
 from chunk_transport import put_chunk, assemble
@@ -352,6 +352,29 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
     Flushes cache and returns the readback plugin version list.
     """
     return await scoped_staging_install_signed_zip(target_id, scope_id, filename, expected_sha256)
+
+@server.tool()
+@fence_direct_call
+async def production_install_signed_zip(
+    target_id: str,
+    scope_id: str,
+    plugin_slug: str,
+    filename: str,
+    expected_sha256: str,
+    approved_commit_sha: str,
+    approval_token: str,
+) -> dict:
+    """Install a SHA-256 verified ZIP on an explicitly opted-in Production scope.
+
+    Requires target.production_plugin_deploy_enabled=True, an exact approval_token
+    bound to scope_id + approved_commit_sha + expected_sha256, verified pre-install
+    DB and plugin backups, and an HTTP 200 post-install health check with automatic
+    plugin rollback on failure.
+    """
+    return await scoped_production_install_signed_zip(
+        target_id, scope_id, plugin_slug, filename,
+        expected_sha256, approved_commit_sha, approval_token,
+    )
 
 @server.tool()
 def list_hostinger_hpanel_accounts() -> dict:

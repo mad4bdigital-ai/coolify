@@ -722,6 +722,141 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
         }
 
 
+
+PLUGIN_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{1,80}$")
+COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+async def production_install_signed_zip(
+    target_id: str,
+    scope_id: str,
+    plugin_slug: str,
+    filename: str,
+    expected_sha256: str,
+    approved_commit_sha: str,
+    approval_token: str,
+) -> dict:
+    """Install one SHA-256 verified ZIP on an explicitly opted-in Production scope.
+
+    Safeguards (all fail-closed):
+    - Requires an enrolled Production scope AND target.production_plugin_deploy_enabled is True.
+    - Requires exact approval_token bound to scope_id, approved_commit_sha, and expected_sha256.
+    - Verifies artifact is a regular non-symlink ZIP with exact SHA-256 match.
+    - Creates verified pre-install DB and plugin-directory backups before mutation.
+    - Runs post-install health check (WP core + HTTP 200) and automatically rolls back
+      the plugin directory on failure.
+    """
+    contract = "mad4b.registry-production-install-signed-zip.v1"
+    try:
+        if not scope_id.endswith(":production") and ":production:" not in scope_id:
+            raise ValueError("production_scope_required")
+        if not PLUGIN_SLUG.fullmatch(plugin_slug):
+            raise ValueError("invalid_plugin_slug")
+        if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
+            raise ValueError("invalid_filename_or_digest")
+        if not COMMIT_SHA.fullmatch(approved_commit_sha):
+            raise ValueError("invalid_commit_sha")
+        expected_token = f"APPROVE_PRODUCTION_DEPLOY:{scope_id}:{approved_commit_sha}:{expected_sha256}"
+        if approval_token != expected_token:
+            raise ValueError("approval_token_mismatch")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        if target.get("production_plugin_deploy_enabled") is not True:
+            raise ValueError("production_plugin_deploy_not_enrolled")
+        root = await assert_scope(target, scope)
+        if root.endswith("/staging") or not root.endswith("/public_html"):
+            raise ValueError("production_root_boundary_violation")
+        parent = upload_dir(scope)
+        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+            raise ValueError("artifact_scope_mismatch")
+        artifact = parent + "/" + filename
+        is_regular = await ssh(
+            target,
+            "test -f " + shlex.quote(artifact) + " && test ! -L " + shlex.quote(artifact) + " && echo ok || echo missing",
+        )
+        if is_regular != "ok":
+            raise ValueError("staged_artifact_missing")
+        digest = (await ssh(target, "sha256sum " + shlex.quote(artifact))).split()[0]
+        if digest != expected_sha256:
+            raise ValueError("artifact_checksum_mismatch")
+        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        await ssh(target, wp + " core is-installed")
+
+        # Mandatory pre-install backups (DB + existing plugin folder)
+        backup_id = uuid.uuid4().hex[:16]
+        backup_dir = parent + "/.backups/" + backup_id
+        db_backup = backup_dir + "/db.sql"
+        plugins_dir = root + "/wp-content/plugins"
+        plugin_dir = plugins_dir + "/" + plugin_slug
+        plugin_backup = backup_dir + "/" + plugin_slug + ".tar.gz"
+        await ssh(target, "mkdir -p " + shlex.quote(backup_dir))
+        await ssh(target, wp + " db export " + shlex.quote(db_backup))
+        has_plugin = await ssh(target, "test -d " + shlex.quote(plugin_dir) + " && echo yes || echo no")
+        if has_plugin == "yes":
+            await ssh(target, "tar -czf " + shlex.quote(plugin_backup) + " -C " + shlex.quote(plugins_dir) + " " + shlex.quote(plugin_slug))
+            backup_ok = await ssh(target, "test -s " + shlex.quote(db_backup) + " && test -s " + shlex.quote(plugin_backup) + " && echo ok || echo bad")
+        else:
+            backup_ok = await ssh(target, "test -s " + shlex.quote(db_backup) + " && echo ok || echo bad")
+        if backup_ok != "ok":
+            raise ValueError("backup_verification_failed")
+
+        # Install, flush cache, and verify health; roll back plugin directory on failure.
+        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force")
+        await ssh(target, wp + " cache flush")
+        try:
+            await ssh(target, wp + " core is-installed")
+            home_url = (await ssh(target, wp + " option get home")).strip()
+            http_status = (await ssh(
+                target,
+                "curl -sS -m 15 -o /dev/null -w '%{http_code}' " + shlex.quote(home_url),
+            )).strip()
+            if http_status != "200":
+                raise ValueError(f"health_check_http_{http_status}")
+            raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version")
+            plugins = json.loads(raw_plugins) if raw_plugins else []
+        except (OSError, ValueError, json.JSONDecodeError) as health_exc:
+            if has_plugin == "yes":
+                await ssh(
+                    target,
+                    "rm -rf " + shlex.quote(plugin_dir)
+                    + " && tar -xzf " + shlex.quote(plugin_backup) + " -C " + shlex.quote(plugins_dir),
+                )
+                await ssh(target, wp + " cache flush")
+            return {
+                "contract": contract,
+                "state": "ROLLED_BACK",
+                "reason": str(health_exc)[:120],
+                "target": target_id,
+                "scope": scope_id,
+                "plugin_slug": plugin_slug,
+                "backup_dir": backup_dir,
+                "backup_verified": True,
+                "rolled_back": has_plugin == "yes",
+            }
+        return {
+            "contract": contract,
+            "state": "INSTALLED_AND_VERIFIED",
+            "target": target_id,
+            "scope": scope_id,
+            "production_root": root,
+            "plugin_slug": plugin_slug,
+            "filename": filename,
+            "sha256": digest,
+            "approved_commit_sha": approved_commit_sha,
+            "backup_dir": backup_dir,
+            "backup_verified": True,
+            "health_check_http": 200,
+            "rolled_back": False,
+            "plugins": plugins,
+        }
+    except (OSError, ValueError, IndexError) as exc:
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "reason": str(exc)[:120],
+            "rolled_back": False,
+        }
+
+
 # Only the fixed Elementor postmeta operation is implemented. No caller SQL,
 # PHP, shell, target path, table name, or database name is accepted.
 TEMPLATE_READ_PHP = _wordpress_script("template_read.php")
