@@ -53,7 +53,7 @@ class ProductionInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_checksum_mismatch_before_backup_or_install(self):
         calls = []
 
-        async def fake_ssh(_target, cmd):
+        async def fake_ssh(_target, cmd, **_kwargs):
             calls.append(cmd)
             if cmd.startswith("realpath "):
                 return UPLOAD_DIR
@@ -79,7 +79,7 @@ class ProductionInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
     async def test_rolls_back_plugin_on_failed_http_health_check(self):
         calls = []
 
-        async def fake_ssh(_target, cmd):
+        async def fake_ssh(_target, cmd, **_kwargs):
             calls.append(cmd)
             if cmd.startswith("realpath "):
                 return UPLOAD_DIR
@@ -129,7 +129,7 @@ class ProductionInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
     async def test_installs_backs_up_and_verifies_production(self):
         plugin_list = [{"name": SLUG, "status": "active", "version": "0.4.29"}]
 
-        async def fake_ssh(_target, cmd):
+        async def fake_ssh(_target, cmd, **_kwargs):
             if cmd.startswith("realpath "):
                 return UPLOAD_DIR
             if "test -f " in cmd:

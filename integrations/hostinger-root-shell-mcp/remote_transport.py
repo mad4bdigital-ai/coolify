@@ -698,9 +698,9 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
                 raise ValueError("database_name_unverified")
             if staging_db == production_db:
                 raise ValueError("staging_database_name_matches_production")
-        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force")
-        await ssh(target, wp + " cache flush")
-        raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version")
+        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force", max_output=65536, timeout_seconds=120)
+        await ssh(target, wp + " cache flush", max_output=65536)
+        raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version", max_output=65536)
         plugins = json.loads(raw_plugins) if raw_plugins else []
         return {
             "contract": contract,
@@ -789,7 +789,7 @@ async def production_install_signed_zip(
         plugin_dir = plugins_dir + "/" + plugin_slug
         plugin_backup = backup_dir + "/" + plugin_slug + ".tar.gz"
         await ssh(target, "mkdir -p " + shlex.quote(backup_dir))
-        await ssh(target, wp + " db export " + shlex.quote(db_backup))
+        await ssh(target, wp + " db export " + shlex.quote(db_backup), max_output=65536, timeout_seconds=120)
         has_plugin = await ssh(target, "test -d " + shlex.quote(plugin_dir) + " && echo yes || echo no")
         if has_plugin == "yes":
             await ssh(target, "tar -czf " + shlex.quote(plugin_backup) + " -C " + shlex.quote(plugins_dir) + " " + shlex.quote(plugin_slug))
@@ -800,8 +800,8 @@ async def production_install_signed_zip(
             raise ValueError("backup_verification_failed")
 
         # Install, flush cache, and verify health; roll back plugin directory on failure.
-        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force")
-        await ssh(target, wp + " cache flush")
+        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force", max_output=65536, timeout_seconds=120)
+        await ssh(target, wp + " cache flush", max_output=65536)
         try:
             await ssh(target, wp + " core is-installed")
             home_url = (await ssh(target, wp + " option get home")).strip()
@@ -811,7 +811,7 @@ async def production_install_signed_zip(
             )).strip()
             if http_status != "200":
                 raise ValueError(f"health_check_http_{http_status}")
-            raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version")
+            raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version", max_output=65536)
             plugins = json.loads(raw_plugins) if raw_plugins else []
         except (OSError, ValueError, json.JSONDecodeError) as health_exc:
             if has_plugin == "yes":

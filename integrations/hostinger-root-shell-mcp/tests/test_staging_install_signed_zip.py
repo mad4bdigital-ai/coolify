@@ -46,7 +46,7 @@ class StagingInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_checksum_mismatch_before_install(self):
         calls = []
 
-        async def fake_ssh(_target, cmd):
+        async def fake_ssh(_target, cmd, **_kwargs):
             calls.append(cmd)
             if cmd.startswith("realpath "):
                 return UPLOAD_DIR
@@ -69,7 +69,7 @@ class StagingInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
         async def fake_assert(_target, scope):
             return scope["root"]
 
-        async def fake_ssh(_target, cmd):
+        async def fake_ssh(_target, cmd, **_kwargs):
             calls.append(cmd)
             if cmd.startswith("realpath "):
                 return UPLOAD_DIR
@@ -98,7 +98,7 @@ class StagingInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
         async def fake_assert(_target, scope):
             return scope["root"]
 
-        async def fake_ssh(_target, cmd):
+        async def fake_ssh(_target, cmd, **_kwargs):
             calls.append(cmd)
             if cmd.startswith("realpath "):
                 return UPLOAD_DIR
