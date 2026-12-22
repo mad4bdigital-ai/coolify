@@ -653,6 +653,75 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
                 "mutation_performed": False}
 
 
+
+async def staging_install_signed_zip(target_id: str, scope_id: str, filename: str,
+                                     expected_sha256: str) -> dict:
+    """Install one SHA-256 verified ZIP already staged in a Staging scope.
+
+    Hard fail-closed against Production: requires an enrolled Staging scope,
+    a resolved root ending with /public_html/staging, a distinct Staging DB
+    name when a Production comparison scope exists, and an exact SHA-256 match
+    before invoking wp plugin install --force.
+    """
+    contract = "mad4b.registry-staging-install-signed-zip.v1"
+    try:
+        if scope_id not in SCOPES or (not scope_id.endswith(":staging") and ":staging:" not in scope_id):
+            raise ValueError("staging_scope_required")
+        if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
+            raise ValueError("invalid_filename_or_digest")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        root = await assert_scope(target, scope)
+        if not root.endswith("/public_html/staging"):
+            raise ValueError("staging_root_boundary_violation")
+        parent = upload_dir(scope)
+        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+            raise ValueError("artifact_scope_mismatch")
+        artifact = parent + "/" + filename
+        is_regular = await ssh(
+            target,
+            "test -f " + shlex.quote(artifact) + " && test ! -L " + shlex.quote(artifact) + " && echo ok || echo missing",
+        )
+        if is_regular != "ok":
+            raise ValueError("staged_artifact_missing")
+        digest = (await ssh(target, "sha256sum " + shlex.quote(artifact))).split()[0]
+        if digest != expected_sha256:
+            raise ValueError("artifact_checksum_mismatch")
+        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        await ssh(target, wp + " core is-installed")
+        production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
+        if production and production["target_id"] == target_id:
+            production_root = await assert_scope(target, production)
+            production_wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(production_root)
+            staging_db = await ssh(target, wp + " config get DB_NAME --type=constant")
+            production_db = await ssh(target, production_wp + " config get DB_NAME --type=constant")
+            if not staging_db or not production_db:
+                raise ValueError("database_name_unverified")
+            if staging_db == production_db:
+                raise ValueError("staging_database_name_matches_production")
+        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force")
+        await ssh(target, wp + " cache flush")
+        raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version")
+        plugins = json.loads(raw_plugins) if raw_plugins else []
+        return {
+            "contract": contract,
+            "state": "INSTALLED_AND_VERIFIED",
+            "target": target_id,
+            "scope": scope_id,
+            "staging_root": root,
+            "filename": filename,
+            "sha256": digest,
+            "plugins": plugins,
+            "production_touched": False,
+        }
+    except (OSError, ValueError, IndexError, json.JSONDecodeError) as exc:
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "reason": str(exc)[:120],
+            "production_touched": False,
+        }
+
+
 # Only the fixed Elementor postmeta operation is implemented. No caller SQL,
 # PHP, shell, target path, table name, or database name is accepted.
 TEMPLATE_READ_PHP = _wordpress_script("template_read.php")

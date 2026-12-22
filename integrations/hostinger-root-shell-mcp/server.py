@@ -19,7 +19,7 @@ from transport_diagnostics import TransportDiagnostics, durable_transport_eviden
 from registry import inventory_response
 from shell_jobs import fence_direct_call
 from ssh_binding import probe_authenticated_ssh
-from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer
+from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
 from chunk_transport import put_chunk, assemble
@@ -340,6 +340,18 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
     """
     return await scoped_remote_file_transfer(target_id, scope_id, filename,
                                              content_base64, expected_sha256)
+
+@server.tool()
+@fence_direct_call
+async def staging_install_signed_zip(target_id: str, scope_id: str, filename: str,
+                                     expected_sha256: str) -> dict:
+    """Install a SHA-256 verified ZIP already staged in an enrolled Staging scope.
+
+    Fail-closed against Production: rejects non-Staging scopes, roots outside
+    /public_html/staging, mismatched digests, symlinks, and shared DB names.
+    Flushes cache and returns the readback plugin version list.
+    """
+    return await scoped_staging_install_signed_zip(target_id, scope_id, filename, expected_sha256)
 
 @server.tool()
 def list_hostinger_hpanel_accounts() -> dict:
