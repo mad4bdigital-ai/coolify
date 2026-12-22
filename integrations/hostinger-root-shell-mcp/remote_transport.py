@@ -1282,3 +1282,81 @@ async def transfer_verified_local_artifact(target_id: str, scope_id: str,
     except (OSError, ValueError, KeyError) as exc:
         return {"contract": contract, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
                 "reason": str(exc)[:120], "automatic_retry": False}
+
+
+_MU_AUDIT_SCRIPT = r"""
+import glob, hashlib, json, os, re, sys
+root = sys.argv[1]
+mu_dir = os.path.join(root, "wp-content", "mu-plugins")
+pinned = {
+    "mad4b-eligible-tour-price-display-staging.php": "0e3489fa717cb10f58659e1e6ab8da0794d9707553676fc071791f0ac868ba0c",
+}
+risk_re = re.compile(r"(staging|outbound|lifecycle|p256|init-compat)", re.I)
+gate_re = re.compile(r"(WP_ENVIRONMENT_TYPE|wp_get_environment_type|staging\.|mad4b_is_staging_runtime)", re.I)
+items = []
+for path in sorted(glob.glob(os.path.join(mu_dir, "*.php"))):
+    name = os.path.basename(path)
+    if not risk_re.search(name):
+        continue
+    try:
+        raw = open(path, "rb").read()
+    except OSError:
+        continue
+    sha = hashlib.sha256(raw).hexdigest()
+    text = raw.decode("utf-8", "ignore")
+    has_gate = bool(gate_re.search(text))
+    is_pinned = name in pinned
+    if is_pinned:
+        status = "pinned_known" if sha == pinned[name] else "pinned_drift"
+    elif has_gate:
+        status = "self_gated"
+    else:
+        status = "unguarded_risk"
+    items.append({
+        "name": name,
+        "bytes": len(raw),
+        "sha256": sha,
+        "has_env_gate": has_gate,
+        "pinned": is_pinned,
+        "status": status,
+    })
+print(json.dumps(items))
+"""
+
+
+async def staging_audit_mu_plugins(target_id: str, scope_id: str) -> dict:
+    """Read-only parity audit of staging-scoped mu-plugins in an enrolled Staging scope.
+
+    Identifies files matching staging/outbound/lifecycle/p256/init-compat and checks
+    whether each contains an explicit environment self-gate so Hostinger Publish
+    cannot accidentally activate staging guards on Production.
+    """
+    contract = "mad4b.registry-staging-audit-mu-plugins.v1"
+    try:
+        if scope_id not in SCOPES or (not scope_id.endswith(":staging") and ":staging:" not in scope_id):
+            raise ValueError("staging_scope_required")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        root = await assert_scope(target, scope)
+        if not root.endswith("/public_html/staging"):
+            raise ValueError("staging_root_boundary_violation")
+        cmd = "python3 -c " + shlex.quote(_MU_AUDIT_SCRIPT) + " " + shlex.quote(root)
+        raw = await ssh(target, cmd, max_output=65536, timeout_seconds=60)
+        items = json.loads(raw) if raw else []
+        return {
+            "contract": contract,
+            "state": "AUDITED",
+            "target": target_id,
+            "scope": scope_id,
+            "staging_root": root,
+            "count": len(items),
+            "unguarded_count": sum(1 for x in items if x.get("status") == "unguarded_risk"),
+            "items": items,
+            "production_touched": False,
+        }
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "reason": str(exc)[:120],
+            "production_touched": False,
+        }
