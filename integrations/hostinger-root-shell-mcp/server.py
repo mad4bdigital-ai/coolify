@@ -24,6 +24,8 @@ from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
 from chunk_transport import put_chunk, assemble
 from remote_transport import transfer_verified_local_artifact, remote_wordpress_maintenance
+from remote_transport import remote_ssh_command as external_ssh_command
+from remote_transport import remote_url_options_write as scoped_url_options_write
 from media_reconciliation import gallery_plan
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
@@ -85,7 +87,7 @@ server = RegistryFastMCP(
     # mode buffers the entire result and loses responses to long operations.
     json_response=False,
     stateless_http=True,
-    instructions="Root-level shell on the enrolled VPS. All commands run as root via SSH. Commands may change or delete production data. Never claim commands are read-only unless they are.",
+    instructions="The dedicated exec_root_shell route runs as root on its enrolled VPS. Registry external-target remote_ssh_command runs a free-form command only as that target's enrolled non-root account; it is not read-only and may change data. These identities are separate. Never claim commands are read-only unless they are.",
 )
 
 @server.custom_route("/healthz", methods=["GET"], include_in_schema=False)
@@ -121,12 +123,28 @@ async def authenticate_registered_ssh(target_id: str) -> dict:
     """
     return await probe_authenticated_ssh(target_id)
 
+
+@server.tool()
+@fence_direct_call
+async def remote_ssh_command(target_id: str, command: str,
+                             timeout_seconds: int = 60) -> dict:
+    """Run a caller-supplied command as the enrolled external SSH user.
+
+    This is not read-only and does not classify side effects. It is enabled for
+    registered external SSH accounts with a prepared identity, never uses the
+    primary root shell or a root account, caps output at 16 KiB and timeout at
+    300 seconds, and never retries automatically. Verify state before retrying
+    an unknown outcome.
+    """
+    return await external_ssh_command(target_id, command, timeout_seconds)
+
+
 @server.tool()
 @fence_direct_call
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
     """Execute a bounded readback on an explicitly enrolled site scope.
 
-    Operations: site_root, wp_cli_version, file_sha256, migration_preflight,
+    Operations: site_root, site_url_options (WordPress home/siteurl), wp_cli_version, file_sha256, migration_preflight,
     database_backup (explicitly enrolled Staging export to private server storage).
     No database writes or migration apply authorization are provided.
     No arbitrary shell commands, target paths or private keys are accepted.
@@ -309,6 +327,19 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
     """
     return await scoped_database_write(target_id, scope_id, post_id, expected_sha256,
                                        replacement_sha256, value_base64)
+
+
+@server.tool()
+@fence_direct_call
+async def remote_url_options_write(target_id: str, scope_id: str,
+                                   expected: dict[str, str],
+                                   replacement: dict[str, str]) -> dict:
+    """CAS-update only WordPress home/siteurl on an opted-in registered site.
+
+    Requires management.wordpress_url_options_write=true and the registered
+    database hash. Unknown outcomes must be read back before any retry.
+    """
+    return await scoped_url_options_write(target_id, scope_id, expected, replacement)
 
 
 @server.tool()

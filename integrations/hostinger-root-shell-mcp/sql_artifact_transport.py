@@ -9,7 +9,7 @@ import re
 import shlex
 import stat
 
-from remote_transport import scope_for, assert_scope, database_identity, ssh, ssh_args, PRODUCTION_READ_SCOPES
+from remote_transport import scope_for, paired_scope, assert_scope, database_identity, ssh, ssh_args
 from registry import validate_sql_artifact_job, validate_sql_artifact_scope
 
 ARTIFACT_DIR = Path(os.environ.get("MIGRATION_SQL_DIR", "/run/mad4b/sql-artifacts"))
@@ -86,9 +86,7 @@ async def dedicated_client(target, scope, root, expected_db):
     wp, db_hash = await database_identity(target, scope, root)
     if db_hash != expected_db:
         raise ValueError("database_scope_mismatch")
-    production = PRODUCTION_READ_SCOPES.get(target["id"] + ":production")
-    if not production:
-        raise ValueError("production_comparison_scope_missing")
+    _, production = paired_scope(target["id"], scope, "production")
     _, production_hash = await database_identity(target, production, await assert_scope(target, production))
     if production_hash == db_hash:
         raise ValueError("staging_database_matches_production")

@@ -7,7 +7,8 @@ from pathlib import Path
 
 _DIRECTORY = Path(__file__).resolve().parent / "application_scripts" / "wordpress"
 _SCRIPTS = frozenset({"template_read.php", "template_write.php",
-                      "content_inventory.php", "row_reconcile.php"})
+                      "url_options_write.php", "content_inventory.php",
+                      "row_reconcile.php"})
 
 
 def script_body(name):

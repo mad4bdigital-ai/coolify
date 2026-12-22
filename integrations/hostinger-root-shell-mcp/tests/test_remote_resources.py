@@ -28,7 +28,7 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scoped_cached_probe_and_revalidation(self):
         target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
-        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
+        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid", "environment": "staging"}
         with patch.object(site_adapter, "scope_for", return_value=(target, scope)) as resolve, patch.object(
                 rr, "ssh", new=AsyncMock(return_value="4 0.5 1000000 1000000 100")) as ssh:
             first = await site_adapter.observe_site_resources("fixture", "fixture:site")
@@ -49,7 +49,7 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_same_scope_shares_probe_not_other_scope(self):
         import asyncio
         target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
-        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
+        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid", "environment": "staging"}
         async def probe(*args, **kwargs):
             await asyncio.sleep(.01)
             return "4 0.5 1000000 1000000 100"
@@ -120,7 +120,7 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
                 if result.returncode:
                     raise ValueError("remote_execution_failed")
                 return result.stdout.decode().strip()
-            scope = {"root": str(root), "origin": "https://fixture.invalid"}
+            scope = {"root": str(root), "origin": "https://fixture.invalid", "environment": "staging"}
             with patch("remote_transport.ssh", side_effect=local_ssh):
                 with self.assertRaisesRegex(ValueError, "remote_execution_failed"):
                     await assert_scope({}, scope)
@@ -129,7 +129,7 @@ class RemoteResourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_coalesced_probe_is_cached_without_extra_connection(self):
         target = {"host": "fixture.invalid", "port": 22, "username": "fixture"}
-        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid"}
+        scope = {"root": "/fixture/site", "origin": "https://fixture.invalid", "environment": "staging"}
         with patch.object(site_adapter, "scope_for", return_value=(target, scope)), \
              patch.object(rr, "ssh", new=AsyncMock(side_effect=ValueError("remote_execution_failed"))) as ssh:
             first = await site_adapter.observe_site_resources("fixture", "fixture:site")

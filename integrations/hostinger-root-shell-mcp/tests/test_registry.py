@@ -39,7 +39,7 @@ class RegistryTests(unittest.TestCase):
                 _, scope = scope_for(target_id, scope_id, readback=True)
                 self.assertEqual(scope["environment"], env)
                 with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
-                    scope_for(target_id, scope_id)
+                    scope_for(target_id, scope_id, managed=True)
         self.write([self.entry()])
         with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
             scope_for(target_id, scope_id, readback=True)
@@ -65,6 +65,47 @@ class RegistryTests(unittest.TestCase):
                         scope_for(target, scope_id, managed=True)
                 with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
                     scope_for(target, target + ":staging:shop", managed=True)
+
+    def test_dynamic_url_option_scope_capabilities_are_projected(self):
+        sites = [
+            {"id": "shop", "environment": "production", "root": "/srv/shop",
+             "origin": "https://shop.example", "management": {
+                 "database_name_sha256": "a" * 64,
+                 "wordpress_url_options_write": True}},
+            {"id": "shop", "environment": "staging", "root": "/srv/shop/staging",
+             "origin": "https://staging.shop.example", "management": {
+                 "database_name_sha256": "b" * 64}},
+        ]
+        self.write([self.entry(id="hosting-2", username="hostuser", readback_sites=sites)])
+        with patch.object(registry, "summarize_ssh_binding", return_value={
+                "status": "identity_prepared_host_key_file_present"}):
+            target = registry.list_targets()["targets"][0]
+        self.assertEqual(target["readback_scope_ids"], [
+            "hosting-2:production:shop", "hosting-2:staging:shop"])
+        self.assertEqual(target["write_scope_ids"], [
+            "hosting-2:production:shop", "hosting-2:staging:shop"])
+        self.assertEqual(target["wordpress_url_options_write_scope_ids"], [
+            "hosting-2:production:shop"])
+
+    def test_external_ssh_command_enabled_by_default_for_registered_nonroot_account(self):
+        self.write([self.entry(id="hosting-2", username="hostuser"),
+                    self.entry(id="hosting-3", username="root"),
+                    self.entry(id="hostinger-primary", username="hostuser")])
+        with patch.object(registry, "summarize_ssh_binding", return_value={
+                "status": "identity_prepared_host_key_file_present"}):
+            targets = {target["id"]: target for target in registry.list_targets()["targets"]}
+        self.assertTrue(targets["hosting-2"]["ssh_command_enabled"])
+        self.assertFalse(targets["hosting-3"]["ssh_command_enabled"])
+        self.assertFalse(targets["hostinger-primary"]["ssh_command_enabled"])
+
+    def test_url_option_write_permission_must_be_boolean(self):
+        site = {"id": "shop", "environment": "production", "root": "/srv/shop",
+                "origin": "https://shop.example", "management": {
+                    "database_name_sha256": "a" * 64,
+                    "wordpress_url_options_write": "true"}}
+        self.write([self.entry(username="operator", readback_sites=[site])])
+        with self.assertRaisesRegex(ValueError, "invalid_wordpress_url_options_write"):
+            registry.load_registry()
 
     def test_unconfigured(self):
         self.assertEqual(registry.list_targets(), {

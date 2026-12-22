@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import remote_transport as transport
 
 TARGET = "hosting-2"
-SCOPE = "hosting-2:production"
+SCOPE = "hosting-2:production:allroyalegypt"
 ROOT = "/home/u948953904/domains/allroyalegypt.com/public_html"
 SLUG = "dynamic-filter-seo-bridge"
 FILENAME = "dynamic-filter-seo-bridge-0.4.29.zip"
@@ -20,7 +20,7 @@ UPLOAD_DIR = ROOT + "/wp-content/uploads/mad4b-registry"
 class ProductionInstallSignedZipTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_non_production_scope(self):
         result = await transport.production_install_signed_zip(
-            TARGET, "hosting-2:staging", SLUG, FILENAME, DIGEST, COMMIT, TOKEN
+            TARGET, "hosting-2:staging:allroyalegypt", SLUG, FILENAME, DIGEST, COMMIT, TOKEN
         )
         self.assertEqual(result["state"], "DENIED")
         self.assertEqual(result["reason"], "production_scope_required")

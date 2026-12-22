@@ -1,15 +1,15 @@
-# Dynamic Infrastructure Registry (phase 1)
+# Dynamic Infrastructure Registry
 
-This branch adds `list_infrastructure_targets(environment="", kind="")` to the existing Shell MCP server. It reads an **explicitly approved** JSON inventory, never scans external networks, and never returns credentials. Targets are displayed with ID, provider-agnostic type, host, port, label, environment, and enabled flag.
+The Shell MCP server reads an **explicitly approved** JSON inventory, never scans external networks, and never returns credentials. In addition to inventory, current routes use enrolled external SSH identities and Registry-owned site scopes for bounded readbacks and explicitly authorized writes.
 
-Supported target kinds: `ssh`, `sftp`, `mysql`, `postgres`, `https_api`, `wordpress`. This first phase is **inventory only**, not automatic remote access. The pre-existing `exec_root_shell` is unchanged.
+Supported target kinds: `ssh`, `sftp`, `mysql`, `postgres`, `https_api`, `wordpress`. The existing primary root-shell remains separate; Registry external-target operations use only the enrolled account identity and verified host-key pin.
 
 Configuration:
 - Image contains a non-secret example at `/app/infrastructure-registry.json`, which may be replaced by a read-only mount from an operator-approved inventory file.
 - Override path with `INFRA_REGISTRY_FILE` if needed.
 - The JSON root must include `{"targets":[...]}`. Each ID must be unique and use lowercase letters, digits, underscores or dashes.
-- Do **not** put passwords, tokens, private keys or other secrets in inventory JSON. Credential bindings will be separately implemented later.
-- All future remote connections will require an explicit target ID, independent credential binding, and distinct authorization policy. Scanning arbitrary hosts is not part of registry discovery.
+- Do **not** put passwords, tokens, private keys or other secrets in inventory JSON. External SSH key and verified host-key bindings are provisioned separately.
+- Remote access requires an explicit target ID and enrolled identity. Site-scoped tools additionally require the matching Registry scope and operation policy. Scanning arbitrary hosts is not part of registry discovery.
 
 Acceptance:
 1. Local syntax test for `registry.py` and `server.py`.
@@ -135,19 +135,27 @@ A standing SQL artifact scope is optional and owner-provisioned in the existing 
 
 ### Discovering enrolled WordPress sites
 
-An SSH target can declare `readback_sites` in the mounted inventory. Each entry has exactly four fields, for example:
+An SSH target can declare `readback_sites` in the mounted inventory. Each entry requires four fields, with optional `site_uuid` for exact legacy jobs and optional per-site `management`, for example:
 
 ```json
 {"id":"shop","environment":"production","root":"/srv/shop","origin":"https://shop.example.com"}
 ```
 
-List the target's `readback_scope_ids` through MCP. Use the returned ID (for example `hosting-2:production:shop`) with `remote_exec` for `site_root`, `wp_cli_version`, `file_sha256`, or `database_identity`. The last operation verifies the local wp-config path and returns the database name hash. Inventory changes take effect on the next request. Staging and production use the same readback handler. Site discovery grants no migration, export, or write operations.
+List the target's `readback_scope_ids` through MCP. Use the returned ID (for example `hosting-2:production:shop`) with `remote_exec` for `site_root`, `site_url_options`, `wp_cli_version`, `file_sha256`, or `database_identity`. `site_url_options` reads the WordPress `home` and `siteurl` values; unlike ordinary scope checks, it deliberately does not require `home` to equal the enrolled origin, so it can diagnose a wrong URL while still verifying the exact root, wp-config path and environment. `database_identity` returns the database name hash. Inventory changes take effect on the next request. Staging and production use the same readback handler. Site discovery grants no write operations.
 
 ### Enable site management over SSH
 
-Edit the existing site's entry in the owner-managed inventory on the Registry host. Add `"management": {"database_name_sha256": "<64 lowercase hex digits>"}` using the verified database_identity result for that site. Publish the inventory by atomic replacement with its original owner and permissions. Remove the management field to revoke on subsequent requests.
+Edit the existing site's entry in the owner-managed inventory on the Registry host. Add `"management": {"database_name_sha256": "<64 lowercase hex digits>"}` using the verified database_identity result for that site. This enrolls the existing per-site management handlers; publish the inventory by atomic replacement with its original owner and permissions. Remove the management field to revoke on subsequent requests.
 
-For that site ID, MCP remote_file_transfer accepts checksum-pinned ZIPs, remote_wpcli supports its documented read operations and remote_database_write accepts Elementor template updates with prior-value and replacement digests. Both environments use the same handlers. Artifact SQL import enrollment is separate.
+For that site ID, MCP `remote_file_transfer` accepts checksum-pinned ZIPs, `remote_wpcli` supports its documented read operations and `remote_database_write` accepts Elementor template updates with prior-value and replacement digests. Both environments use the same handlers. Artifact SQL import enrollment is separate.
+
+To read or update WordPress URL options, add `"wordpress_url_options_write": true` under that site's `management` object, alongside the database hash. This is an explicit per-site opt-in. `remote_url_options_write` accepts only the expected and replacement pairs for `home` and `siteurl`; it verifies the enrolled root, environment and database hash, requires the options table to use InnoDB, and applies both values in one transaction with exact old-value CAS and readback. No other option or table is writable through this route. Unknown outcomes require an independent readback before any retry. Do not use this tool unless a change is specifically requested and approved.
+
+### Free-form commands on registered external SSH accounts
+
+`remote_ssh_command(target_id, command, timeout_seconds=60)` is enabled by default for every enabled registered external SSH account with a prepared key and verified host-key binding; there is no per-target opt-in flag. It passes the caller's command through as-is, without a blacklist, and runs only as that target's enrolled non-root SSH username. It is not read-only: commands may alter or delete site files and data, including production data. It does not use the primary VPS root shell.
+
+The request is limited to 4 KiB, timeout to 1–300 seconds, and returned stdout to 16 KiB. The result is explicitly classified as `unclassified`; a timeout, disconnect or nonzero remote exit after dispatch yields `OUTCOME_UNKNOWN`, not proof of failure. There are no automatic retries. Read back the relevant remote state before manually retrying an uncertain command. `ssh_command_enabled` in inventory reflects local identity/pin readiness only, not successful remote authentication or a guarantee of command safety.
 
 For row reconciliation, list exact physical table names in `management.row_tables` for each participating site. Use InnoDB application tables whose rows can be maintained directly; database writes run without WordPress hooks or object-cache invalidation. Normal database triggers and foreign key actions apply.
 
@@ -249,9 +257,10 @@ Bulk work is a separate requirement from transport reliability. Grouping
 requests does not create execution authority: each operation must retain
 its existing operation-specific validation, authorization, resource checks and
 individual result. Denied or uncertain operations must not be automatically
-resubmitted through a different channel. Bulk submission is not implemented
-by this extension; no new general-purpose shell submission or dispatch
-interface is introduced.
+resubmitted through a different channel. The separately documented
+`remote_ssh_command` is the intentionally unfiltered external-account command
+route; it has the bounded timeout/output contract above and is not a bulk
+dispatcher, a read-only tool or a substitute for the primary root shell.
 
 The internal summarize_execution_observations helper summarizes evidence
 objects already obtained by a caller. It accepts no job identifiers or

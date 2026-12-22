@@ -1,8 +1,8 @@
-"""Bounded, site-scoped SSH operations using Registry's existing enrolled identity.
+"""SSH operations using Registry's explicitly enrolled site scopes and identities.
 
-No caller-supplied shell command, remote absolute path, or private key material.
-Staging scopes are explicitly declared; the host's inventory environment is
-not substituted for the WordPress site's deployment environment.
+Typed site operations use registered roots and policies. A separately exposed
+external-account command route deliberately accepts free-form commands and is
+not read-only; it never uses the primary root-shell identity.
 """
 import asyncio
 import base64
@@ -17,41 +17,15 @@ import tempfile
 import time
 import math
 import uuid
+from urllib.parse import urlsplit
 
 from wordpress_scripts import script_body as _wordpress_script
 from providers import registered_target
+from registry import validate_host
 from chunk_transport import (resume_transfer_command as _resume_transfer_command,
                              hash_prefix as _hash_prefix, resume_verified_stream)
 from ssh_binding import (REMOTE_SECONDS, summarize_ssh_binding, ssh_args, call, ssh, ssh_write_input)
 
-# Scope roots MUST correspond to independently enrolled WordPress site profiles.
-SCOPES = {
-    "hosting-2:staging": {
-        "target_id": "hosting-2",
-        "root": "/home/u948953904/domains/allroyalegypt.com/public_html/staging",
-        "site_uuid": "49c562d1-8f2f-456f-b454-26816c6ba4cb",
-        "staging_origin": "https://staging.allroyalegypt.com",
-    },
-    "hosting-3:staging": {
-        "target_id": "hosting-3",
-        "root": "/home/u783534439/domains/egypttourgates.com/public_html/staging",
-        "site_uuid": "d745d81f-6fc4-5c6a-99dd-d953c92137bf",
-        "staging_origin": "https://staging.egypttourgates.com",
-    },
-}
-# Verified production origins for readback; artifact transfer uses SCOPES only.
-PRODUCTION_READ_SCOPES = {
-    "hosting-2:production": {
-        "target_id": "hosting-2",
-        "root": "/home/u948953904/domains/allroyalegypt.com/public_html",
-        "origin": "https://www.allroyalegypt.com",
-    },
-    "hosting-3:production": {
-        "target_id": "hosting-3",
-        "root": "/home/u783534439/domains/egypttourgates.com/public_html",
-        "origin": "https://egypttourgates.com",
-    },
-}
 FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 MAX_BYTES = 5 * 1024 * 1024
@@ -61,38 +35,12 @@ BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/m
 
 
 def scope_for(target_id, scope_id, *, readback=False, managed=False):
-    scope = SCOPES.get(scope_id)
-    if scope is None and (readback or managed):
-        scope = PRODUCTION_READ_SCOPES.get(scope_id)
-    inventory_scope = (readback or managed) and scope_id.startswith(target_id + ":") and scope_id.count(":") == 2
-    if scope is None and not inventory_scope:
+    target = registered_target(target_id)
+    scope = target.get("readback_sites", {}).get(scope_id)
+    if not scope or scope.get("target_id") != target_id:
         raise ValueError("scope_not_enrolled")
-    if scope and scope["target_id"] != target_id:
+    if managed and not scope.get("management"):
         raise ValueError("scope_not_enrolled")
-    production_alias = managed and scope_id in PRODUCTION_READ_SCOPES
-    try:
-        target = registered_target(target_id)
-    except ValueError as exc:
-        if production_alias and str(exc) == "target not enrolled":
-            raise ValueError("scope_not_enrolled") from exc
-        raise
-    if scope and managed:
-        environment = "production" if production_alias else "staging"
-        origin = scope.get("origin") or scope.get("staging_origin")
-        matches = [site for site in target.get("readback_sites", {}).values()
-                   if site.get("management") and site["target_id"] == target_id
-                   and site["environment"] == environment and site["root"] == scope["root"]
-                   and site["origin"] == origin]
-        if len(matches) > 1:
-            raise ValueError("ambiguous_site_management")
-        if matches:
-            scope = matches[0]
-        elif production_alias:
-            raise ValueError("scope_not_enrolled")
-    if scope is None:
-        scope = target.get("readback_sites", {}).get(scope_id)
-        if not scope or (managed and not scope.get("management")):
-            raise ValueError("scope_not_enrolled")
     if target.get("kind") != "ssh" or not target.get("enabled", False):
         raise ValueError("target_not_enabled")
     if summarize_ssh_binding(target).get("status") != "identity_prepared_host_key_file_present":
@@ -102,15 +50,24 @@ def scope_for(target_id, scope_id, *, readback=False, managed=False):
     return target, scope
 
 
+def paired_scope(target_id, scope, environment):
+    """Resolve the same registered site in another environment; never guess a root."""
+    site_id = scope.get("site_id")
+    if not isinstance(site_id, str) or not site_id:
+        raise ValueError("paired_site_identity_missing")
+    scope_id = f"{target_id}:{environment}:{site_id}"
+    return scope_for(target_id, scope_id, readback=True)
+
+
 def upload_dir(scope):
     return scope["root"] + "/wp-content/uploads/mad4b-central-transport"
 
 
 def _scope_identity_spec(scope):
     root = scope["root"]
-    origin = scope.get("staging_origin") or scope.get("origin")
-    environment = scope.get("environment") or ("staging" if "staging_origin" in scope else "production")
-    if not origin:
+    origin = scope.get("origin")
+    environment = scope.get("environment")
+    if not origin or environment not in ("staging", "production"):
         raise ValueError("site_identity_not_enrolled")
     wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
     return root, origin, environment, wp
@@ -159,7 +116,7 @@ async def observe_site_dependencies(group):
     return await observe_scoped_docker_dependencies(group, resolve=resolve)
 
 
-async def assert_scope(target, scope, *, deadline=None, stop_check=None):
+async def assert_scope(target, scope, *, deadline=None, stop_check=None, verify_home=True):
     async def check(command):
         if stop_check is not None:
             stop_check()
@@ -173,10 +130,25 @@ async def assert_scope(target, scope, *, deadline=None, stop_check=None):
     actual = await check("test -d " + uploads + " && realpath -e -- " + uploads)
     if actual != root + "/wp-content/uploads":
         raise ValueError("site_scope_mismatch")
-    origin = await check(wp + " option get home")
+    if verify_home:
+        origin = await check(wp + " option get home")
+        if origin.rstrip("/") != expected_origin:
+            raise ValueError("site_scope_mismatch")
+    else:
+        config = root + "/wp-config.php"
+        observed = await check("test -f " + shlex.quote(config) + " && realpath " + shlex.quote(config))
+        if observed != config:
+            raise ValueError("wpcli_config_scope_mismatch")
     environment = await check(wp + " eval " + shlex.quote("echo wp_get_environment_type();"))
-    if origin.rstrip("/") != expected_origin or environment != expected_environment:
+    if environment != expected_environment:
         raise ValueError("site_scope_mismatch")
+    if not verify_home:
+        management = scope.get("management") or {}
+        expected_database = management.get("database_name_sha256")
+        if expected_database:
+            _, actual_database = await database_identity(target, scope, root)
+            if actual_database != expected_database:
+                raise ValueError("database_scope_mismatch")
     return root
 
 
@@ -241,6 +213,13 @@ def register_readback(name, family, parameters=(), *, kind=None):
 @register_readback("site_root", "simple")
 def _site_root_command(scope, root, filename):
     return "realpath " + shlex.quote(root)
+
+
+@register_readback("site_url_options", "simple")
+def _site_url_options_command(scope, root, filename):
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    php = 'echo json_encode(["home" => get_option("home"), "siteurl" => get_option("siteurl")], JSON_UNESCAPED_SLASHES);'
+    return wp + " eval " + shlex.quote(php)
 
 
 @register_readback("wp_cli_version", "simple")
@@ -534,17 +513,15 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
     try:
         target, scope = scope_for(target_id, scope_id, readback=True)
         migration_ops = ("migration_preflight", "database_backup")
-        if operation in migration_ops and scope_id not in SCOPES:
+        if operation in migration_ops and scope.get("environment") != "staging":
             raise ValueError("migration_staging_only")
         if operation == "database_backup" and target.get("staging_backup_enabled") is not True:
             raise ValueError("database_backup_not_enrolled")
-        root = await assert_scope(target, scope)
+        root = await assert_scope(target, scope, verify_home=operation != "site_url_options")
         if operation in migration_ops:
             wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
             await ssh(target, wp + " core is-installed")
-            production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
-            if not production or production["target_id"] != target_id:
-                raise ValueError("production_comparison_scope_missing")
+            _, production = paired_scope(target_id, scope, "production")
             production_root = await assert_scope(target, production)
             production_wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(production_root)
             staging_db = await ssh(target, wp + " config get DB_NAME --type=constant")
@@ -567,7 +544,7 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
             return {"contract": "mad4b.registry-remote-exec.v1",
                     "state": "VERIFIED", "target": target_id, "scope": scope_id,
                     "operation": operation, "result": "staging_identity_and_database_read_verified",
-                    "origin": scope["staging_origin"], "environment": "staging",
+                    "origin": scope["origin"], "environment": "staging",
                     "production_database_name_distinct": True,
                     "mysql_client_tools_available": tools == "available",
                     "full_database_isolation_verified": False,
@@ -577,6 +554,15 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
             _, result = await database_identity(target, scope, root)
         else:
             result = await ssh(target, _simple_readback_command(scope, root, operation, filename))
+            if operation == "site_url_options":
+                try:
+                    options = json.loads(result)
+                except (TypeError, json.JSONDecodeError):
+                    raise ValueError("invalid_site_url_options") from None
+                if (not isinstance(options, dict) or set(options) != {"home", "siteurl"}
+                        or any(not isinstance(options[key], str) for key in ("home", "siteurl"))):
+                    raise ValueError("invalid_site_url_options")
+                result = json.dumps(options, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             if operation == "file_sha256":
                 result = result.split()[0]
         return {"contract": "mad4b.registry-remote-exec.v1", "state": "VERIFIED",
@@ -585,6 +571,108 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
     except (OSError, ValueError, IndexError) as exc:
         return {"contract": "mad4b.registry-remote-exec.v1", "state": "DENIED",
                 "reason": str(exc)[:120], "mutation_performed": False}
+
+
+def _validate_url_options(options, label):
+    if not isinstance(options, dict) or set(options) != {"home", "siteurl"}:
+        raise ValueError("invalid_url_options_" + label)
+    clean = {}
+    for key in ("home", "siteurl"):
+        value = options[key]
+        if not isinstance(value, str) or not 1 <= len(value) <= 2048 or any(ord(c) < 32 for c in value):
+            raise ValueError("invalid_url_options_" + label)
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+            validate_host(parsed.hostname)
+        except ValueError:
+            raise ValueError("invalid_url_options_" + label) from None
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or (port is not None and port == 0) or parsed.query or parsed.fragment):
+            raise ValueError("invalid_url_options_" + label)
+        clean[key] = value
+    return clean
+
+
+async def remote_url_options_write(target_id: str, scope_id: str,
+                                   expected: dict, replacement: dict) -> dict:
+    """CAS-write only WordPress home/siteurl under explicit per-site enrollment."""
+    contract = "mad4b.registry-wordpress-url-options-write.v1"
+    result = {"contract": contract, "target": target_id, "scope": scope_id}
+    dispatched = False
+    try:
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        management = scope.get("management", {})
+        if management.get("wordpress_url_options_write") is not True:
+            raise ValueError("wordpress_url_options_write_not_enrolled")
+        old = _validate_url_options(expected, "expected")
+        new = _validate_url_options(replacement, "replacement")
+        if old == new:
+            raise ValueError("url_options_replacement_unchanged")
+        root = await assert_scope(target, scope, verify_home=False)
+        wp, database_hash = await database_identity(target, scope, root)
+        if database_hash != management.get("database_name_sha256"):
+            raise ValueError("database_scope_mismatch")
+        payload = json.dumps({"old": old, "new": new, "db": database_hash,
+                              "environment": scope["environment"]},
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        dispatched = True
+        state = await ssh_write_input(target, wp + " eval " + shlex.quote(WORDPRESS_URL_OPTIONS_WRITE_PHP), payload)
+        if state in ("APPLIED_VERIFIED", "ALREADY_APPLIED"):
+            return {**result, "state": state,
+                    "result": new,
+                    "mutation_performed": state == "APPLIED_VERIFIED",
+                    "readback_verified": True, "automatic_retry": False}
+        if state in ("IDENTITY_MISMATCH", "PRECONDITION_FAILED", "INVALID_INPUT",
+                     "OPTIONS_TABLE_NOT_INNODB", "OPTIONS_NOT_UNIQUE",
+                     "TRANSACTION_UNAVAILABLE", "CAS_NOT_APPLIED"):
+            return {**result, "state": "DENIED", "reason": state,
+                    "mutation_performed": False, "automatic_retry": False}
+        return {**result, "state": "OUTCOME_UNKNOWN", "mutation_performed": None,
+                "readback_verified": False, "readback_required_before_retry": True,
+                "automatic_retry": False}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {**result, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
+                "reason": "execution_unverified" if dispatched else str(exc)[:120],
+                "mutation_performed": None if dispatched else False,
+                "readback_required_before_retry": dispatched, "automatic_retry": False}
+
+
+async def remote_ssh_command(target_id: str, command: str,
+                             timeout_seconds: int = 60) -> dict:
+    """Run an unclassified free-form command as the enrolled external SSH user."""
+    contract = "mad4b.registry-external-ssh-command.v1"
+    dispatched = False
+    try:
+        if not isinstance(command, str) or not command.strip() or "\x00" in command:
+            raise ValueError("invalid_ssh_command")
+        if len(command.encode("utf-8")) > 4096:
+            raise ValueError("ssh_command_too_large")
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
+            raise ValueError("invalid_ssh_timeout")
+        target = registered_target(target_id)
+        if (target.get("kind") != "ssh" or target_id == "hostinger-primary"
+                or not target.get("enabled") or not target.get("username")
+                or target.get("username") == "root"):
+            raise ValueError("external_ssh_account_required")
+        if summarize_ssh_binding(target).get("status") != "identity_prepared_host_key_file_present":
+            raise ValueError("ssh_identity_unavailable")
+        command_digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
+        dispatched = True
+        output = await ssh(target, command, max_output=16384, timeout_seconds=timeout_seconds)
+        return {"contract": contract, "state": "COMPLETED_UNCLASSIFIED",
+                "target": target_id, "command_sha256": command_digest,
+                "stdout": output, "timeout_seconds": timeout_seconds,
+                "effect_classification": "unclassified", "mutation_performed": None,
+                "automatic_retry": False}
+    except (OSError, ValueError, UnicodeError, KeyError) as exc:
+        return {"contract": contract, "state": "OUTCOME_UNKNOWN" if dispatched else "DENIED",
+                "target": target_id,
+                "reason": "execution_unverified" if dispatched else str(exc)[:120],
+                "effect_classification": "unclassified" if dispatched else None,
+                "mutation_performed": None if dispatched else False,
+                "readback_required_before_retry": dispatched, "automatic_retry": False}
 
 
 async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
@@ -659,17 +747,19 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
     """Install one SHA-256 verified ZIP already staged in a Staging scope.
 
     Hard fail-closed against Production: requires an enrolled Staging scope,
-    a resolved root ending with /public_html/staging, a distinct Staging DB
-    name when a Production comparison scope exists, and an exact SHA-256 match
+    its registered Production counterpart, a resolved root ending with
+    /public_html/staging, a distinct Staging DB name, and an exact SHA-256 match
     before invoking wp plugin install --force.
     """
     contract = "mad4b.registry-staging-install-signed-zip.v1"
     try:
-        if scope_id not in SCOPES or (not scope_id.endswith(":staging") and ":staging:" not in scope_id):
+        if scope_id.count(":") != 2 or not scope_id.startswith(target_id + ":staging:"):
             raise ValueError("staging_scope_required")
         if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
             raise ValueError("invalid_filename_or_digest")
         target, scope = scope_for(target_id, scope_id, managed=True)
+        if scope.get("environment") != "staging":
+            raise ValueError("staging_scope_required")
         root = await assert_scope(target, scope)
         if not root.endswith("/public_html/staging"):
             raise ValueError("staging_root_boundary_violation")
@@ -688,16 +778,15 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
             raise ValueError("artifact_checksum_mismatch")
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         await ssh(target, wp + " core is-installed")
-        production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
-        if production and production["target_id"] == target_id:
-            production_root = await assert_scope(target, production)
-            production_wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(production_root)
-            staging_db = await ssh(target, wp + " config get DB_NAME --type=constant")
-            production_db = await ssh(target, production_wp + " config get DB_NAME --type=constant")
-            if not staging_db or not production_db:
-                raise ValueError("database_name_unverified")
-            if staging_db == production_db:
-                raise ValueError("staging_database_name_matches_production")
+        _, production = paired_scope(target_id, scope, "production")
+        production_root = await assert_scope(target, production)
+        production_wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(production_root)
+        staging_db = await ssh(target, wp + " config get DB_NAME --type=constant")
+        production_db = await ssh(target, production_wp + " config get DB_NAME --type=constant")
+        if not staging_db or not production_db:
+            raise ValueError("database_name_unverified")
+        if staging_db == production_db:
+            raise ValueError("staging_database_name_matches_production")
         await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force", max_output=65536, timeout_seconds=120)
         await ssh(target, wp + " cache flush", max_output=65536)
         raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version", max_output=65536)
@@ -857,10 +946,11 @@ async def production_install_signed_zip(
         }
 
 
-# Only the fixed Elementor postmeta operation is implemented. No caller SQL,
-# PHP, shell, target path, table name, or database name is accepted.
+# Typed database operations use only trusted fixed PHP bodies. No caller SQL,
+# PHP, shell, target path, table name, or database name is accepted by them.
 TEMPLATE_READ_PHP = _wordpress_script("template_read.php")
 TEMPLATE_WRITE_PHP = _wordpress_script("template_write.php")
+WORDPRESS_URL_OPTIONS_WRITE_PHP = _wordpress_script("url_options_write.php")
 
 
 CONTENT_INVENTORY_PHP = _wordpress_script("content_inventory.php")
@@ -1009,7 +1099,7 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
     result = {"contract": contract, "scope": scope_id, "post_id": post_id}
     dispatched = False
     try:
-        target, scope = scope_for(target_id, scope_id, managed=True)
+        target, scope = scope_for(target_id, scope_id, readback=True)
         management = scope.get("management")
         if management:
             if (type(post_id) is not int or not 1 <= post_id <= 2147483647
@@ -1018,9 +1108,9 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
             expected_database = management["database_name_sha256"]
         else:
             job = target.get("staging_sql_job")
-            if not job:
+            if not job or scope.get("environment") != "staging":
                 raise ValueError("staging_sql_job_not_enrolled")
-            if (type(post_id) is not int or job["site_uuid"] != scope["site_uuid"]
+            if (type(post_id) is not int or job["site_uuid"] != scope.get("site_uuid")
                     or job["post_id"] != post_id or job["expected_sha256"] != expected_sha256
                     or job["replacement_sha256"] != replacement_sha256):
                 raise ValueError("exact_sql_job_mismatch")
@@ -1041,9 +1131,7 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
         root = await assert_scope(target, scope)
         wp, db = await database_identity(target, scope, root)
         if not management:
-            production = PRODUCTION_READ_SCOPES.get(target_id + ":production")
-            if not production or production["target_id"] != target_id:
-                raise ValueError("production_comparison_scope_missing")
+            _, production = paired_scope(target_id, scope, "production")
             production_root = await assert_scope(target, production)
             _, production_db = await database_identity(target, production, production_root)
             if db == production_db:
@@ -1051,8 +1139,8 @@ async def remote_database_write(target_id: str, scope_id: str, post_id: int,
         if db != expected_database:
             raise ValueError("database_scope_mismatch")
         payload = json.dumps({"post_id": post_id, "old": expected_sha256, "new": replacement_sha256,
-                              "value": value, "db": db, "origin": scope.get("origin") or scope["staging_origin"],
-                              "environment": scope.get("environment", "staging")},
+                              "value": value, "db": db, "origin": scope["origin"],
+                              "environment": scope["environment"]},
                              ensure_ascii=False).encode("utf-8")
         dispatched = True
         state = await ssh_write_input(target, wp + " eval " + shlex.quote(TEMPLATE_WRITE_PHP), payload)
@@ -1333,9 +1421,11 @@ async def staging_audit_mu_plugins(target_id: str, scope_id: str) -> dict:
     """
     contract = "mad4b.registry-staging-audit-mu-plugins.v1"
     try:
-        if scope_id not in SCOPES or (not scope_id.endswith(":staging") and ":staging:" not in scope_id):
+        if scope_id.count(":") != 2 or not scope_id.startswith(target_id + ":staging:"):
             raise ValueError("staging_scope_required")
         target, scope = scope_for(target_id, scope_id, managed=True)
+        if scope.get("environment") != "staging":
+            raise ValueError("staging_scope_required")
         root = await assert_scope(target, scope)
         if not root.endswith("/public_html/staging"):
             raise ValueError("staging_root_boundary_violation")
@@ -1478,9 +1568,11 @@ async def staging_harden_mu_plugins(target_id: str, scope_id: str) -> dict:
     """
     contract = "mad4b.registry-staging-harden-mu-plugins.v1"
     try:
-        if scope_id not in SCOPES or (not scope_id.endswith(":staging") and ":staging:" not in scope_id):
+        if scope_id.count(":") != 2 or not scope_id.startswith(target_id + ":staging:"):
             raise ValueError("staging_scope_required")
         target, scope = scope_for(target_id, scope_id, managed=True)
+        if scope.get("environment") != "staging":
+            raise ValueError("staging_scope_required")
         root = await assert_scope(target, scope)
         if not root.endswith("/public_html/staging"):
             raise ValueError("staging_root_boundary_violation")

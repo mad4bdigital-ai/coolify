@@ -15,6 +15,7 @@ REGISTRY_FILE = Path(os.environ.get("INFRA_REGISTRY_FILE", "/app/infrastructure-
 VALID_ID = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 SUPPORTED_KINDS = {"ssh", "sftp", "mysql", "postgres", "https_api", "wordpress"}
 VALID_HOST = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}[a-zA-Z0-9]$")
+WORDPRESS_URL_OPTIONS = {"home", "siteurl"}
 
 def validate_host(value: object) -> str:
     if not isinstance(value, str) or not value or len(value) > 253:
@@ -99,7 +100,10 @@ def readback_sites(target_id, entries):
         raise ValueError("invalid_readback_sites")
     sites = {}
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) - {"management"} != {"id", "environment", "root", "origin"}:
+        required = {"id", "environment", "root", "origin"}
+        allowed = required | {"site_uuid", "management"}
+        if (not isinstance(entry, dict) or not required <= set(entry)
+                or set(entry) - allowed):
             raise ValueError("invalid_readback_site")
         site, environment, root, origin = (entry[k] for k in ("id", "environment", "root", "origin"))
         if (not isinstance(site, str) or not VALID_ID.fullmatch(site)
@@ -107,17 +111,26 @@ def readback_sites(target_id, entries):
                 or not isinstance(root, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+", root)
                 or not isinstance(origin, str) or not origin.startswith("https://")):
             raise ValueError("invalid_readback_site")
+        if ("site_uuid" in entry and (not isinstance(entry["site_uuid"], str)
+                or not re.fullmatch(r"[a-f0-9-]{36}", entry["site_uuid"]))):
+            raise ValueError("invalid_site_uuid")
         validate_host(origin[len("https://"):])
         scope_id = f"{target_id}:{environment}:{site}"
         if scope_id in sites:
             raise ValueError("duplicate_readback_site")
-        sites[scope_id] = {"target_id": target_id, "environment": environment, "root": root, "origin": origin}
+        sites[scope_id] = {"target_id": target_id, "site_id": site, "scope_id": scope_id,
+                           "environment": environment, "root": root, "origin": origin}
+        if "site_uuid" in entry:
+            sites[scope_id]["site_uuid"] = entry["site_uuid"]
         if "management" in entry:
             management = entry["management"]
-            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database", "reconcile_exclusions", "insert_missing_tables"} != {"database_name_sha256"}
+            if (not isinstance(management, dict) or set(management) - {"row_tables", "source_tables", "reconcile_database", "reconcile_exclusions", "insert_missing_tables", "wordpress_url_options_write"} != {"database_name_sha256"}
                     or not isinstance(management["database_name_sha256"], str)
                     or not re.fullmatch(r"[a-f0-9]{64}", management["database_name_sha256"])):
                 raise ValueError("invalid_site_management")
+            if ("wordpress_url_options_write" in management
+                    and type(management["wordpress_url_options_write"]) is not bool):
+                raise ValueError("invalid_wordpress_url_options_write")
             if type(management.get("reconcile_database", False)) is not bool:
                 raise ValueError("invalid_reconcile_database")
             exclusions = management.get("reconcile_exclusions", {})
@@ -207,6 +220,12 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
         public["staging_sql_artifact_scope_enrolled"] = target.get("staging_sql_artifact_scope") is not None
         if target["kind"] == "ssh":
             public["readback_scope_ids"] = sorted(target["readback_sites"])
+            public["write_scope_ids"] = sorted(
+                scope_id for scope_id, scope in target["readback_sites"].items()
+                if scope.get("management") is not None)
+            public["wordpress_url_options_write_scope_ids"] = sorted(
+                scope_id for scope_id, scope in target["readback_sites"].items()
+                if scope.get("management", {}).get("wordpress_url_options_write") is True)
             try:
                 public["ssh_binding"] = summarize_ssh_binding(target)
             except (OSError, ValueError) as exc:
@@ -216,6 +235,10 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
                     "inventory binding observation unavailable exception_type=%s", type(exc).__name__)
                 public["ssh_binding"] = {"status": "observation_unavailable",
                                          "authenticated": False, "data_access_verified": False}
+            public["ssh_command_enabled"] = bool(
+                target.get("id") != "hostinger-primary" and target.get("enabled") is True
+                and target.get("username") and target.get("username") != "root"
+                and public["ssh_binding"].get("status") == "identity_prepared_host_key_file_present")
         presented.append(public)
     return {"configured": data["configured"], "count": len(presented),
             "targets": presented, "secrets_included": False}

@@ -48,25 +48,58 @@ def ssh_args(target):
     return opts, destination
 
 
+async def _read_bounded(reader, limit):
+    captured = bytearray()
+    total = 0
+    while True:
+        chunk = await reader.read(4096)
+        if not chunk:
+            break
+        total += len(chunk)
+        remaining = limit + 1 - len(captured)
+        if remaining > 0:
+            captured.extend(chunk[:remaining])
+    return bytes(captured), total
+
+
 async def call(argv, *, max_output=8192, timeout_seconds=None):
+    if type(max_output) is not int or max_output < 0:
+        raise ValueError("invalid_output_limit")
     proc = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        limit=4096
     )
+    stdout_task = asyncio.create_task(_read_bounded(proc.stdout, max_output))
+    stderr_task = asyncio.create_task(_read_bounded(proc.stderr, max_output))
+    wait_task = asyncio.create_task(proc.wait())
+    tasks = (stdout_task, stderr_task, wait_task)
+    timeout = REMOTE_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=REMOTE_SECONDS if timeout_seconds is None else timeout_seconds)
-    except asyncio.TimeoutError:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
-        raise ValueError("remote_timeout")
+        _, pending = await asyncio.wait(
+            tasks, timeout=timeout, return_when=asyncio.ALL_COMPLETED)
+        if pending:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.gather(wait_task, return_exceptions=True)
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            raise ValueError("remote_timeout")
     except asyncio.CancelledError:
         if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.gather(wait_task, return_exceptions=True)
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         raise
+    out, stdout_bytes = stdout_task.result()
+    _, stderr_bytes = stderr_task.result()
     if proc.returncode != 0:
         raise ValueError("remote_execution_failed")
-    if len(out) > max_output:
+    if stdout_bytes + stderr_bytes > max_output:
         raise ValueError("remote_output_limit_exceeded")
     return out.decode("utf-8", "replace").strip()
 
@@ -216,10 +249,19 @@ def summarize_ssh_binding(target: dict) -> dict:
     public_ready = _regular_file(directory / "id_ed25519.pub")
     candidate = _regular_file(directory / "host_keys_candidate")
     pinned = _regular_file(directory / "known_hosts_verified")
+    pin_valid = False
+    if private_ready and pinned:
+        try:
+            ssh_args(target)
+            pin_valid = True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     if not private_ready or not public_ready:
         status = "identity_incomplete_or_permissions_invalid"
     elif not pinned:
         status = "identity_prepared_host_key_not_verified"
+    elif not pin_valid:
+        status = "identity_prepared_host_key_pin_invalid"
     else:
         status = "identity_prepared_host_key_file_present"
 
@@ -229,6 +271,7 @@ def summarize_ssh_binding(target: dict) -> dict:
         "public_identity_present": public_ready,
         "host_key_candidate_present": candidate,
         "verified_host_key_file_present": pinned,
+        "verified_host_key_pin_valid": pin_valid,
         "authenticated": False,
         "data_access_verified": False,
     }
@@ -256,7 +299,9 @@ async def probe_authenticated_ssh(target_id: str) -> dict:
         "data_access_verified": False,
         "mutation_performed": False,
     }
-    if readiness["status"] != "identity_prepared_host_key_file_present":
+    if readiness["status"] not in (
+            "identity_prepared_host_key_file_present",
+            "identity_prepared_host_key_pin_invalid"):
         return {**base, "status": readiness["status"]}
 
     hostfile = directory / "known_hosts_verified"

@@ -7,7 +7,7 @@ from remote_transport import remote_database_write, remote_wpcli
 from registry import validate_sql_job
 
 TARGET = "hosting-2"
-SCOPE = "hosting-2:staging"
+SCOPE = "hosting-2:staging:allroyalegypt"
 ROOT = "/staging"
 UUID = "49c562d1-8f2f-456f-b454-26816c6ba4cb"
 RAW = b'[{"id":"fixture"}]'
@@ -16,7 +16,9 @@ OLD = "a" * 64
 DB = "b" * 64
 JOB = {"site_uuid": UUID, "post_id": 25188, "database_name_sha256": DB,
        "expected_sha256": OLD, "replacement_sha256": NEW}
-SITE = {"site_uuid": UUID, "root": ROOT, "staging_origin": "https://staging.example.test"}
+SITE = {"site_uuid": UUID, "site_id": "allroyalegypt", "scope_id": SCOPE,
+        "environment": "staging", "root": ROOT,
+        "origin": "https://staging.example.test"}
 
 class ScopedWrites(unittest.IsolatedAsyncioTestCase):
     def test_job_exact_schema(self):
@@ -26,6 +28,9 @@ class ScopedWrites(unittest.IsolatedAsyncioTestCase):
 
     async def invoke(self, target, outcome="APPLIED_VERIFIED", production_db="c"*64, old=OLD):
         with patch("remote_transport.scope_for", return_value=(target, SITE)), \
+             patch("remote_transport.paired_scope", return_value=(target, {
+                 "site_id": "allroyalegypt", "environment": "production", "root": "/production",
+                 "origin": "https://example.test"})), \
              patch("remote_transport.assert_scope", new=AsyncMock(side_effect=[ROOT, "/production"])), \
              patch("remote_transport.database_identity", new=AsyncMock(side_effect=[("wp", DB), ("wp", production_db)])), \
              patch("remote_transport.ssh_write_input", new=AsyncMock(return_value=outcome)) as send:
@@ -82,8 +87,8 @@ class ScopedWrites(unittest.IsolatedAsyncioTestCase):
             self.assertIs(result["mutation_performed"], {"APPLIED_VERIFIED": True, "ALREADY_APPLIED": False, "OUTCOME_UNKNOWN": None, "PRECONDITION_FAILED": False}[state])
 
     async def test_production_scope_denied(self):
-        result = await remote_database_write(TARGET, "hosting-2:production", 25188, OLD, NEW, "")
-        self.assertEqual(result["reason"], "scope_not_enrolled")
+        result = await remote_database_write(TARGET, "hosting-2:production:allroyalegypt", 25188, OLD, NEW, "")
+        self.assertEqual(result["reason"], "target not enrolled")
 
     async def test_arbitrary_cli_denied(self):
         result = await remote_wpcli(TARGET, SCOPE, "eval")

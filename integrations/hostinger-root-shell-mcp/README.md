@@ -1,15 +1,15 @@
-# Hostinger VPS: unrestricted root Shell via MCP (experimental)
+# Hostinger VPS root shell and Registry SSH via MCP (experimental)
 
 ## Scope
 
-Separate MCP server for **real root-level Bash commands on the VPS via SSH**. No command allowlist: arbitrary commands, Docker, package manager, filesystem and service operations execute with **root permissions**. This is distinct from the original read-only Coolify MCP integration.
+Separate MCP server with two distinct SSH routes. The primary `exec_root_shell` route runs Bash as **root** on its enrolled VPS. The Registry `remote_ssh_command` route runs a free-form command as the explicitly enrolled **non-root external account** for that target. Neither route has a command allowlist; commands may change or delete data. These routes use separate identities and are distinct from the original read-only Coolify MCP integration.
 
 **Not deployed. Do not auto-deploy this branch. Do not merge to the running OAuth adapter's branch.** Deployment exposes a high-impact administrative capability to anyone who passes the configured OAuth sign-in. Review identity restrictions before any public HTTPS endpoint is enabled.
 
 ## Components
 
 - Python MCP SDK Streamable HTTP server on private network, port 8000, `exec_root_shell` tool.
-- OpenSSH client authenticates **as root** against Hostinger with dedicated SSH private key and **pinned known_hosts**.
+- OpenSSH uses a dedicated root identity for the primary root-shell route; registered external targets use their own per-target SSH identity and pinned `known_hosts` file.
 - Separate Google OIDC OAuth proxy on port 8080 (the only service to expose via HTTPS), separate Redis.
 - No host network, no Docker socket mount, no published host ports.
 - Compose uses an absolute existing key mount path. It does **not** create root credentials or change sshd on the VPS.
@@ -28,6 +28,9 @@ Separate MCP server for **real root-level Bash commands on the VPS via SSH**. No
 Tool: `exec_root_shell(command: str, timeout_seconds: int = 60)`.
 Each invocation runs `bash -lc` as root on the configured host, using SSH without a pseudo-terminal. Output includes exit code, truncated stdout/stderr, and timeout result. **Calls do not preserve shell state between executions**; persistent interactive PTY support is a separate future capability. Timeout 1–300 seconds, maximum 256 KiB stdout and stderr.
 
+Tool: `remote_ssh_command(target_id: str, command: str, timeout_seconds: int = 60)`.
+This route is enabled by default for registered external SSH targets with a valid non-root account and usable pinned identity; it passes the command as supplied, with no command filter. The command is limited to 4 KiB, timeout to 1–300 seconds, and combined stdout/stderr is bounded to 16 KiB in memory; stdout is returned. Effects are unclassified, and an unconfirmed result is not automatically retried. It never uses the primary root-shell identity.
+
 ## Risks and non-goals
 
 - Root commands may irreversibly modify the VPS, secrets and running workloads. Authentication is required even though the **command set is unrestricted**.
@@ -35,7 +38,7 @@ Each invocation runs `bash -lc` as root on the configured host, using SSH withou
 - The dedicated root key enables passwordless high-privilege SSH. Protect it, monitor audit logs, revoke it immediately if compromised, and avoid deploying an unrestricted tool without a strict identity allowlist and explicit owner acceptance.
 - The host-key and credential mount mechanism must be tested on this Coolify version. Compose interpolates runtime secrets and may expose them in rendered configuration; no raw secret is committed here.
 - Python MCP SDK version is range-constrained to v2 but not digest-locked; pin a tested exact version and image digests before production.
-- No write is performed on the VPS in this PR, and this is not an authorization to grant root SSH access.
+- No live-site write was performed while preparing this PR. The new code paths do not themselves authorize adding root credentials or granting production write scope.
 
 ## Initial acceptance checks
 

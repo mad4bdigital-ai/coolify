@@ -37,6 +37,19 @@ class SshBindingTests(unittest.TestCase):
         self.assertFalse(got["authenticated"])
         self.assertFalse(got["data_access_verified"])
 
+    def test_mismatched_host_key_pin_is_not_reported_as_ready(self):
+        folder = self.root / "hosting-2"
+        folder.mkdir()
+        (folder / "id_ed25519").write_text("dummy")
+        (folder / "id_ed25519").chmod(0o600)
+        (folder / "id_ed25519.pub").write_text("dummy-public")
+        pin = folder / "known_hosts_verified"
+        pin.write_text("[other.invalid]:65002 ssh-ed25519 AAAATEST\n")
+        pin.chmod(0o600)
+        got = ssh_binding.summarize_ssh_binding(self.target)
+        self.assertEqual(got["status"], "identity_prepared_host_key_pin_invalid")
+        self.assertFalse(got["verified_host_key_pin_valid"])
+
     def test_unprotected_key_rejected(self):
         folder = self.root / "hosting-2"
         folder.mkdir()
@@ -234,6 +247,10 @@ class GenericSshTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "fixture")
         with self.assertRaisesRegex(ValueError, "remote_output_limit_exceeded"):
             await ssh_binding.call([sys.executable, "-c", "print('fixture')"], max_output=2)
+        with self.assertRaisesRegex(ValueError, "remote_output_limit_exceeded"):
+            await ssh_binding.call(
+                [sys.executable, "-c", "import sys; sys.stderr.write('x' * 100000)"],
+                max_output=16)
         with self.assertRaisesRegex(ValueError, "remote_execution_failed"):
             await ssh_binding.call([sys.executable, "-c", "raise SystemExit(9)"])
         with self.assertRaisesRegex(ValueError, "remote_timeout"):

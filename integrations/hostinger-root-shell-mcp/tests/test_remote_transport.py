@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from remote_transport import remote_exec, remote_file_transfer, save_database_backup
 
 TARGET = "hosting-2"
-SCOPE = "hosting-2:staging"
+SCOPE = "hosting-2:staging:allroyalegypt"
 ROOT = "/home/u948953904/domains/allroyalegypt.com/public_html/staging"
 
 class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -21,6 +21,7 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         scripts = {
             "template_read.php": (transport.TEMPLATE_READ_PHP, "MAD4B_TEMPLATE_ID"),
             "template_write.php": (transport.TEMPLATE_WRITE_PHP, "PRECONDITION_FAILED"),
+            "url_options_write.php": (transport.WORDPRESS_URL_OPTIONS_WRITE_PHP, "OPTIONS_TABLE_NOT_INNODB"),
             "content_inventory.php": (transport.CONTENT_INVENTORY_PHP, "MAD4B_INVENTORY_OFFSET"),
             "row_reconcile.php": (transport.ROW_RECONCILE_PHP, "row_digest"),
         }
@@ -33,6 +34,20 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         for name in ("../remote_transport.py", "/etc/passwd", "missing.php"):
             with self.assertRaisesRegex(ValueError, "wordpress_script_not_registered"):
                 script_body(name)
+
+    def test_url_options_write_invalidates_cache_before_unknown_commit_result(self):
+        import remote_transport as transport
+        body = transport.WORDPRESS_URL_OPTIONS_WRITE_PHP
+        commit = "$committed = $wpdb->query('COMMIT');"
+        cache_invalidation = "$invalidate_options_cache();"
+        unknown = "if ($committed === false) { echo 'OUTCOME_UNKNOWN'; return; }"
+        self.assertEqual(body.count(commit), 2)
+        self.assertEqual(body.count(cache_invalidation), 2)
+        for start in (index for index in range(len(body)) if body.startswith(commit, index)):
+            invalidate_at = body.index(cache_invalidation, start)
+            unknown_at = body.index(unknown, start)
+            self.assertLess(start, invalidate_at)
+            self.assertLess(invalidate_at, unknown_at)
 
     def test_packaged_wordpress_script_missing_or_malformed_fails_closed(self):
         from wordpress_scripts import script_body
@@ -51,25 +66,26 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "wordpress_script_missing"):
                 script_body(path.name)
 
-    def test_legacy_alias_uses_matching_managed_site(self):
-        from remote_transport import SCOPES, PRODUCTION_READ_SCOPES, scope_for
-        for env, aliases in (("staging", SCOPES), ("production", PRODUCTION_READ_SCOPES)):
-            alias = TARGET + ":" + env
-            legacy = aliases[alias]
-            site = {"target_id": TARGET, "environment": env, "root": legacy["root"],
-                    "origin": legacy.get("origin") or legacy["staging_origin"],
-                    "management": {"database_name_sha256": "a" * 64}}
-            target = {"kind": "ssh", "enabled": True, "username": "operator",
-                      "readback_sites": {alias + ":shop": site}}
-            with patch("remote_transport.registered_target", return_value=target), patch(
-                    "remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
-                self.assertEqual(scope_for(TARGET, alias, managed=True)[1], site)
-                site["origin"] = "https://different.example"
-                if env == "production":
-                    with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
-                        scope_for(TARGET, alias, managed=True)
-                else:
-                    self.assertNotIn("management", scope_for(TARGET, alias, managed=True)[1])
+    def test_scope_resolution_and_pairing_are_registry_driven(self):
+        from remote_transport import paired_scope, scope_for
+        staging_id = TARGET + ":staging:allroyalegypt"
+        production_id = TARGET + ":production:allroyalegypt"
+        staging = {"target_id": TARGET, "site_id": "allroyalegypt", "scope_id": staging_id,
+                   "environment": "staging", "root": ROOT,
+                   "origin": "https://staging.allroyalegypt.com",
+                   "management": {"database_name_sha256": "a" * 64}}
+        production = {"target_id": TARGET, "site_id": "allroyalegypt", "scope_id": production_id,
+                      "environment": "production", "root": ROOT.removesuffix("/staging"),
+                      "origin": "https://www.allroyalegypt.com",
+                      "management": {"database_name_sha256": "b" * 64}}
+        target = {"id": TARGET, "kind": "ssh", "enabled": True, "username": "operator",
+                  "readback_sites": {staging_id: staging, production_id: production}}
+        with patch("remote_transport.registered_target", return_value=target), patch(
+                "remote_transport.summarize_ssh_binding", return_value={"status": "identity_prepared_host_key_file_present"}):
+            self.assertEqual(scope_for(TARGET, staging_id, managed=True)[1], staging)
+            self.assertEqual(paired_scope(TARGET, staging, "production")[1], production)
+            with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
+                scope_for(TARGET, TARGET + ":staging", readback=True)
 
     def test_semantic_readback_identity_binds_scope_args_and_key_generation(self):
         import ssh_binding
@@ -101,13 +117,106 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_other_target_cannot_use_staging_scope(self):
         result = await remote_exec("hosting-1", SCOPE, "site_root")
         self.assertEqual(result["state"], "DENIED")
-        self.assertEqual(result["reason"], "scope_not_enrolled")
+        self.assertEqual(result["reason"], "target not enrolled")
 
     async def test_unknown_scope_is_rejected(self):
         result = await remote_file_transfer(TARGET, "hosting-2:production",
                                             "test.zip", "ZmlsZQ==", "0" * 64)
         self.assertEqual(result["state"], "DENIED")
-        self.assertEqual(result["reason"], "scope_not_enrolled")
+        self.assertEqual(result["reason"], "target not enrolled")
+
+    async def test_site_url_options_readback_allows_observing_mismatch(self):
+        import json
+        values = {"home": "https://staging.allroyalegypt.com",
+                  "siteurl": "https://www.allroyalegypt.com/wp"}
+        target = {"id": TARGET}
+        scope = {"root": ROOT, "origin": "https://www.allroyalegypt.com",
+                 "environment": "production"}
+        with patch("remote_transport.scope_for", return_value=(target, scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=ROOT)) as check, \
+             patch("remote_transport.ssh", new=AsyncMock(return_value=json.dumps(values))) as ssh:
+            result = await remote_exec(TARGET, TARGET + ":production:allroyalegypt", "site_url_options")
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(json.loads(result["result"]), values)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        self.assertIn("get_option", ssh.await_args.args[1])
+
+    async def test_url_options_write_requires_opt_in_and_exact_values(self):
+        import remote_transport as transport
+        target = {"id": TARGET}
+        scope = {"root": ROOT, "environment": "production", "origin": "https://example.com",
+                 "management": {"database_name_sha256": "a" * 64,
+                                "wordpress_url_options_write": False}}
+        values = {"home": "https://old.example", "siteurl": "https://old.example/wp"}
+        replacement = {"home": "https://new.example", "siteurl": "https://new.example/wp"}
+        with patch("remote_transport.scope_for", return_value=(target, scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock()) as check, \
+             patch("remote_transport.ssh_write_input", new=AsyncMock()) as send:
+            result = await transport.remote_url_options_write(TARGET, TARGET + ":production:allroyalegypt",
+                                                               values, replacement)
+        self.assertEqual(result["state"], "DENIED")
+        self.assertEqual(result["reason"], "wordpress_url_options_write_not_enrolled")
+        check.assert_not_awaited()
+        send.assert_not_awaited()
+
+    async def test_url_options_write_dispatches_only_registered_pair_cas(self):
+        import json
+        import remote_transport as transport
+        digest = "a" * 64
+        target = {"id": TARGET}
+        scope = {"root": ROOT, "environment": "production", "origin": "https://example.com",
+                 "management": {"database_name_sha256": digest,
+                                "wordpress_url_options_write": True}}
+        values = {"home": "https://old.example", "siteurl": "https://old.example/wp"}
+        replacement = {"home": "https://new.example", "siteurl": "https://new.example/wp"}
+        with patch("remote_transport.scope_for", return_value=(target, scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=ROOT)), \
+             patch("remote_transport.database_identity", new=AsyncMock(return_value=("wp", digest))), \
+             patch("remote_transport.ssh_write_input", new=AsyncMock(return_value="APPLIED_VERIFIED")) as send:
+            result = await transport.remote_url_options_write(TARGET, TARGET + ":production:allroyalegypt",
+                                                               values, replacement)
+        self.assertEqual(result["state"], "APPLIED_VERIFIED")
+        self.assertTrue(result["readback_verified"])
+        self.assertFalse(result["automatic_retry"])
+        self.assertEqual(json.loads(send.await_args.args[2]), {
+            "old": values, "new": replacement, "db": digest, "environment": "production"})
+
+    async def test_free_command_runs_unmodified_as_external_nonroot_account(self):
+        import remote_transport as transport
+        target = {"id": TARGET, "kind": "ssh", "enabled": True, "username": "hostuser"}
+        command = "printf 'registered account only'"
+        with patch("remote_transport.registered_target", return_value=target), \
+             patch("remote_transport.summarize_ssh_binding", return_value={
+                 "status": "identity_prepared_host_key_file_present"}), \
+             patch("remote_transport.ssh", new=AsyncMock(return_value="registered account only")) as ssh:
+            result = await transport.remote_ssh_command(TARGET, command, 120)
+        self.assertEqual(result["state"], "COMPLETED_UNCLASSIFIED")
+        self.assertEqual(result["stdout"], "registered account only")
+        self.assertEqual(result["effect_classification"], "unclassified")
+        self.assertIsNone(result["mutation_performed"])
+        self.assertFalse(result["automatic_retry"])
+        ssh.assert_awaited_once_with(target, command, max_output=16384, timeout_seconds=120)
+
+    async def test_free_command_unknown_outcome_is_not_retried_and_root_is_denied(self):
+        import remote_transport as transport
+        target = {"id": TARGET, "kind": "ssh", "enabled": True, "username": "hostuser"}
+        with patch("remote_transport.registered_target", return_value=target), \
+             patch("remote_transport.summarize_ssh_binding", return_value={
+                 "status": "identity_prepared_host_key_file_present"}), \
+             patch("remote_transport.ssh", new=AsyncMock(side_effect=ValueError("remote_timeout"))) as ssh:
+            result = await transport.remote_ssh_command(TARGET, "possibly-mutating-command")
+        self.assertEqual(result["state"], "OUTCOME_UNKNOWN")
+        self.assertTrue(result["readback_required_before_retry"])
+        self.assertFalse(result["automatic_retry"])
+        ssh.assert_awaited_once()
+        root_target = {**target, "username": "root"}
+        with patch("remote_transport.registered_target", return_value=root_target), \
+             patch("remote_transport.summarize_ssh_binding") as binding, \
+             patch("remote_transport.ssh", new=AsyncMock()) as denied_ssh:
+            denied = await transport.remote_ssh_command(TARGET, "id")
+        self.assertEqual(denied["reason"], "external_ssh_account_required")
+        binding.assert_not_called()
+        denied_ssh.assert_not_awaited()
 
     async def test_path_traversal_is_rejected_before_ssh(self):
         fake_target = {"id": TARGET, "port": 65002}
@@ -137,10 +246,15 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_migration_preflight_is_read_only(self):
         fake_target = {"id": TARGET, "port": 65002}
-        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        fake_scope = {"root": ROOT, "origin": "https://staging.allroyalegypt.com",
+                      "environment": "staging", "site_id": "allroyalegypt"}
+        prod_scope = {"root": ROOT.removesuffix("/staging"),
+                      "origin": "https://www.allroyalegypt.com", "environment": "production",
+                      "site_id": "allroyalegypt"}
         with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.paired_scope", return_value=(fake_target, prod_scope)), \
              patch("remote_transport.ssh", new=AsyncMock(side_effect=[
-                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", "",
+                 ROOT + "/wp-content/uploads", fake_scope["origin"], "staging", "",
                  ROOT.removesuffix("/staging") + "/wp-content/uploads",
                  "https://www.allroyalegypt.com", "production", "staging_db", "production_db",
                  "available"])) as ssh:
@@ -157,10 +271,15 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_migration_preflight_rejects_shared_database_name(self):
         fake_target = {"id": TARGET, "port": 65002}
-        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        fake_scope = {"root": ROOT, "origin": "https://staging.allroyalegypt.com",
+                      "environment": "staging", "site_id": "allroyalegypt"}
+        prod_scope = {"root": ROOT.removesuffix("/staging"),
+                      "origin": "https://www.allroyalegypt.com", "environment": "production",
+                      "site_id": "allroyalegypt"}
         with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.paired_scope", return_value=(fake_target, prod_scope)), \
              patch("remote_transport.ssh", new=AsyncMock(side_effect=[
-                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", "",
+                 ROOT + "/wp-content/uploads", fake_scope["origin"], "staging", "",
                  ROOT.removesuffix("/staging") + "/wp-content/uploads",
                  "https://www.allroyalegypt.com", "production", "shared_db", "shared_db"])) as ssh:
             result = await remote_exec(TARGET, SCOPE, "migration_preflight")
@@ -172,18 +291,19 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_migration_preflight_rejects_wrong_environment(self):
         fake_target = {"id": TARGET, "port": 65002}
-        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        fake_scope = {"root": ROOT, "origin": "https://staging.allroyalegypt.com",
+                      "environment": "staging", "site_id": "allroyalegypt"}
         with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
              patch("remote_transport.ssh", new=AsyncMock(side_effect=[
-                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "production"])):
+                 ROOT + "/wp-content/uploads", fake_scope["origin"], "production"])):
             result = await remote_exec(TARGET, SCOPE, "migration_preflight")
         self.assertEqual(result["state"], "DENIED")
         self.assertEqual(result["reason"], "site_scope_mismatch")
 
     async def test_migration_preflight_rejects_production_scope(self):
-        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": ROOT})), \
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": ROOT, "environment": "production"})), \
              patch("remote_transport.ssh", new=AsyncMock()) as ssh:
-            result = await remote_exec(TARGET, "hosting-2:production", "migration_preflight")
+            result = await remote_exec(TARGET, "hosting-2:production:allroyalegypt", "migration_preflight")
         self.assertEqual(result["reason"], "migration_staging_only")
         ssh.assert_not_awaited()
 
@@ -265,7 +385,8 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transfer_rejects_wrong_origin_before_creating_directory(self):
         fake_target = {"id": TARGET, "port": 65002}
-        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        fake_scope = {"root": ROOT, "origin": "https://staging.allroyalegypt.com",
+                      "environment": "staging"}
         payload = b"example-artifact"
         expected = hashlib.sha256(payload).hexdigest()
         with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
@@ -276,10 +397,11 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "DENIED")
         self.assertEqual(result["reason"], "site_scope_mismatch")
         self.assertFalse(result["mutation_performed"])
-        self.assertEqual(ssh.await_count, 3)
+        self.assertEqual(ssh.await_count, 2)
 
     async def test_database_backup_requires_operator_enrollment(self):
-        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {"root": ROOT})), \
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, {
+                 "root": ROOT, "environment": "staging", "origin": "https://staging.example.test"})), \
              patch("remote_transport.ssh", new=AsyncMock()) as ssh:
             result = await remote_exec(TARGET, SCOPE, "database_backup")
         self.assertEqual(result["reason"], "database_backup_not_enrolled")
@@ -287,11 +409,16 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_database_backup_returns_receipt_only(self):
         fake_target = {"id": TARGET, "port": 65002, "staging_backup_enabled": True}
-        fake_scope = {"root": ROOT, "staging_origin": "https://staging.allroyalegypt.com"}
+        fake_scope = {"root": ROOT, "origin": "https://staging.allroyalegypt.com",
+                      "environment": "staging", "site_id": "allroyalegypt"}
+        prod_scope = {"root": ROOT.removesuffix("/staging"),
+                      "origin": "https://www.allroyalegypt.com", "environment": "production",
+                      "site_id": "allroyalegypt"}
         receipt = {"backup_id": "test.sql", "sha256": "a" * 64, "bytes": 123}
         with patch("remote_transport.scope_for", return_value=(fake_target, fake_scope)), \
+             patch("remote_transport.paired_scope", return_value=(fake_target, prod_scope)), \
              patch("remote_transport.ssh", new=AsyncMock(side_effect=[
-                 ROOT + "/wp-content/uploads", fake_scope["staging_origin"], "staging", "",
+                 ROOT + "/wp-content/uploads", fake_scope["origin"], "staging", "",
                  ROOT.removesuffix("/staging") + "/wp-content/uploads",
                  "https://www.allroyalegypt.com", "production", "staging_db", "production_db",
                  "available"])), \

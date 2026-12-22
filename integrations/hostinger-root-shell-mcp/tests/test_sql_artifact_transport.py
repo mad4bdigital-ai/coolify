@@ -12,7 +12,9 @@ DB = "staging_db"
 JOB = {"site_uuid":"49c562d1-8f2f-456f-b454-26816c6ba4cb",
        "operation":"database_import","filename":"fixture.sql.gz",
        "sha256":"a"*64,"database_name_sha256":"b"*64}
-SITE = {"site_uuid":JOB["site_uuid"],"root":"/staging"}
+SITE = {"site_uuid":JOB["site_uuid"], "site_id":"allroyalegypt",
+        "environment":"staging", "root":"/staging"}
+SCOPE = "hosting-2:staging:allroyalegypt"
 STANDING = {"site_uuid":JOB["site_uuid"], "database_name_sha256":JOB["database_name_sha256"],
             "operations":["sql_execute"]}
 GRANT = "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP ON " + chr(96) + r"staging\_db" + chr(96) + ".* TO 'staging'@'localhost'"
@@ -84,6 +86,7 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
         identity = "c" * 64
         root = "/home/fixture/domains/example.test/public_html/staging"
         with patch("sql_artifact_transport.database_identity", new=AsyncMock(side_effect=[("wp", db_hash), ("wp", "d"*64)])), \
+             patch("sql_artifact_transport.paired_scope", return_value=({"id":"hosting-2"}, {"root":"/production"})), \
              patch("sql_artifact_transport.assert_scope", new=AsyncMock(return_value="/production")), \
              patch("sql_artifact_transport.ssh", new=AsyncMock(side_effect=[DB, identity, identity + "\n" + GRANT + "\nMAD4B_GRANTS_END"])) as remote:
             client = await dedicated_client({"id":"hosting-2"}, SITE, root, db_hash)
@@ -114,14 +117,14 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_deny(self):
         with patch("sql_artifact_transport.scope_for",return_value=({},SITE)), \
              patch("sql_artifact_transport.assert_scope",new=AsyncMock()) as remote:
-            r = await execute_sql_artifact("hosting-2","hosting-2:staging",JOB["operation"],JOB["filename"],JOB["sha256"])
+            r = await execute_sql_artifact("hosting-2",SCOPE,JOB["operation"],JOB["filename"],JOB["sha256"])
         self.assertEqual(r["reason"],"staging_sql_artifact_job_not_enrolled")
         remote.assert_not_awaited()
 
     async def test_exact_binding(self):
         with patch("sql_artifact_transport.scope_for",return_value=({"staging_sql_artifact_job":JOB},SITE)), \
              patch("sql_artifact_transport.assert_scope",new=AsyncMock()) as remote:
-            r = await execute_sql_artifact("hosting-2","hosting-2:staging","sql_execute",JOB["filename"],JOB["sha256"])
+            r = await execute_sql_artifact("hosting-2",SCOPE,"sql_execute",JOB["filename"],JOB["sha256"])
         self.assertEqual(r["reason"],"exact_sql_artifact_job_mismatch")
         remote.assert_not_awaited()
 
@@ -152,7 +155,7 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
                  patch("sql_artifact_transport.dedicated_client", new=AsyncMock(side_effect=[
                      ValueError("dedicated_database_acl_unverified"), "fixture-client"])), \
                  patch("sql_artifact_transport.stream_script", new=AsyncMock(return_value=(True,len(raw)))) as stream:
-                args = ("hosting-2","hosting-2:staging","sql_execute",artifact.name,sha)
+                args = ("hosting-2",SCOPE,"sql_execute",artifact.name,sha)
                 first = await execute_sql_artifact(*args)
                 self.assertEqual(first["reason"], "dedicated_database_acl_unverified")
                 self.assertFalse(first["registry_mutation_performed"])
@@ -185,7 +188,7 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
                  patch("sql_artifact_transport.assert_scope", new=AsyncMock(return_value="/staging")), \
                  patch("sql_artifact_transport.dedicated_client", new=AsyncMock(return_value="fixture-client")), \
                  patch("sql_artifact_transport.stream_script", new=AsyncMock(side_effect=OSError("fixture transport failure"))) as stream:
-                result = await execute_sql_artifact("hosting-2","hosting-2:staging","sql_execute",artifact.name,sha)
+                result = await execute_sql_artifact("hosting-2",SCOPE,"sql_execute",artifact.name,sha)
                 self.assertEqual(result["state"], "OUTCOME_UNKNOWN")
                 self.assertTrue(result["retry_requires_verification"])
                 self.assertFalse(result["registry_mutation_performed"])
@@ -194,6 +197,6 @@ class SqlArtifactTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(target["staging_sql_artifact_scope"], STANDING)
 
     async def test_production_denied(self):
-        r = await execute_sql_artifact("hosting-2","hosting-2:production",JOB["operation"],JOB["filename"],JOB["sha256"])
+        r = await execute_sql_artifact("hosting-2","hosting-2:production:allroyalegypt",JOB["operation"],JOB["filename"],JOB["sha256"])
         self.assertEqual(r["state"],"DENIED")
         self.assertFalse(r["mutation_performed"])
