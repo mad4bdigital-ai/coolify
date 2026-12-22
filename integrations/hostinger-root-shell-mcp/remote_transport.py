@@ -1370,29 +1370,24 @@ mu_dir = os.path.join(root, "wp-content", "mu-plugins")
 pinned = {
     "mad4b-eligible-tour-price-display-staging.php": "0e3489fa717cb10f58659e1e6ab8da0794d9707553676fc071791f0ac868ba0c",
 }
+rename_map = {
+    "etg-staging-init-compat.php": "mad4b-staging-init-compat.php",
+}
 risk_re = re.compile(r"(staging|outbound|lifecycle|p256|init-compat)", re.I)
 gate_re = re.compile(r"(WP_ENVIRONMENT_TYPE|wp_get_environment_type|staging\.|mad4b_is_staging_runtime)", re.I)
-guard = (
-    "
-// MAD4B parity self-gate: stand down automatically on Production.
-"
-    "if (!(
-"
-    "    (function_exists('wp_get_environment_type') && wp_get_environment_type() === 'staging')
-"
-    "    || (defined('WP_ENVIRONMENT_TYPE') && WP_ENVIRONMENT_TYPE === 'staging')
-"
-    "    || (isset($_SERVER['HTTP_HOST']) && preg_match('/^(?:staging|dev)\./i', (string) $_SERVER['HTTP_HOST']))
-"
-    "    || (function_exists('get_option') && preg_match('#^https?://(?:staging|dev)\.#i', (string) get_option('home', '')))
-"
-    ")) {
-"
-    "    return;
-"
-    "}
-"
-)
+guard = "\n".join([
+    "",
+    "// MAD4B parity self-gate: stand down automatically on Production.",
+    "if (!(",
+    "    (function_exists('wp_get_environment_type') && wp_get_environment_type() === 'staging')",
+    "    || (defined('WP_ENVIRONMENT_TYPE') && WP_ENVIRONMENT_TYPE === 'staging')",
+    "    || (isset($_SERVER['HTTP_HOST']) && preg_match('/^(?:staging|dev)\./i', (string) $_SERVER['HTTP_HOST']))",
+    "    || (function_exists('get_option') && preg_match('#^https?://(?:staging|dev)\.#i', (string) get_option('home', '')))",
+    ")) {",
+    "    return;",
+    "}",
+    "",
+])
 
 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 backup_dir = os.path.join(backup_base, stamp)
@@ -1415,9 +1410,8 @@ for path in sorted(glob.glob(os.path.join(mu_dir, "*.php"))):
         results.append({"name": name, "status": "already_self_gated", "sha256": old_sha})
         continue
 
-    # Choose a safe injection offset AFTER <?php, declare(strict_types=1), namespace, and ABSPATH guard.
     insert_at = None
-    abspath_m = re.search(r"defined\s*\(\s*['"]ABSPATH['"]\s*\)[^;\n]*;?", text)
+    abspath_m = re.search(r"defined\s*\(\s*['\"]ABSPATH['\"]\s*\)[^;\n]*;?", text)
     if abspath_m:
         nl = text.find("\n", abspath_m.end())
         insert_at = (nl + 1) if nl != -1 else abspath_m.end()
@@ -1456,24 +1450,20 @@ for path in sorted(glob.glob(os.path.join(mu_dir, "*.php"))):
         })
         continue
 
-    rename_map = {
-        "etg-staging-init-compat.php": "mad4b-staging-init-compat.php",
-    }
     target_name = rename_map.get(name, name)
     target_path = os.path.join(mu_dir, target_name)
     os.replace(tmp_path, target_path)
     if target_path != path and os.path.exists(path):
         os.unlink(path)
     new_sha = hashlib.sha256(open(target_path, "rb").read()).hexdigest()
-    entry = {
+    results.append({
         "name": name,
         "target_name": target_name,
         "status": "hardened_and_renamed" if target_name != name else "hardened",
         "old_sha256": old_sha,
         "new_sha256": new_sha,
         "backup_path": backup_path,
-    }
-    results.append(entry)
+    })
 
 print(json.dumps(results))
 """

@@ -27,5 +27,10 @@ class StagingHardenMuPluginsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["production_touched"])
 
 
+    def test_embedded_scripts_compile(self):
+        compile(transport._MU_AUDIT_SCRIPT, "_MU_AUDIT_SCRIPT", "exec")
+        compile(transport._MU_HARDEN_SCRIPT, "_MU_HARDEN_SCRIPT", "exec")
+
+
 if __name__ == "__main__":
     unittest.main()
