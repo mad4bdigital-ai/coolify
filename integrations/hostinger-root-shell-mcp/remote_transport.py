@@ -1360,3 +1360,166 @@ async def staging_audit_mu_plugins(target_id: str, scope_id: str) -> dict:
             "reason": str(exc)[:120],
             "production_touched": False,
         }
+
+
+_MU_HARDEN_SCRIPT = r"""
+import glob, hashlib, json, os, re, shutil, subprocess, sys, time
+root = sys.argv[1]
+backup_base = sys.argv[2]
+mu_dir = os.path.join(root, "wp-content", "mu-plugins")
+pinned = {
+    "mad4b-eligible-tour-price-display-staging.php": "0e3489fa717cb10f58659e1e6ab8da0794d9707553676fc071791f0ac868ba0c",
+}
+risk_re = re.compile(r"(staging|outbound|lifecycle|p256|init-compat)", re.I)
+gate_re = re.compile(r"(WP_ENVIRONMENT_TYPE|wp_get_environment_type|staging\.|mad4b_is_staging_runtime)", re.I)
+guard = (
+    "
+// MAD4B parity self-gate: stand down automatically on Production.
+"
+    "if (!(
+"
+    "    (function_exists('wp_get_environment_type') && wp_get_environment_type() === 'staging')
+"
+    "    || (defined('WP_ENVIRONMENT_TYPE') && WP_ENVIRONMENT_TYPE === 'staging')
+"
+    "    || (isset($_SERVER['HTTP_HOST']) && preg_match('/^(?:staging|dev)\./i', (string) $_SERVER['HTTP_HOST']))
+"
+    "    || (function_exists('get_option') && preg_match('#^https?://(?:staging|dev)\.#i', (string) get_option('home', '')))
+"
+    ")) {
+"
+    "    return;
+"
+    "}
+"
+)
+
+stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+backup_dir = os.path.join(backup_base, stamp)
+results = []
+
+for path in sorted(glob.glob(os.path.join(mu_dir, "*.php"))):
+    name = os.path.basename(path)
+    if not risk_re.search(name):
+        continue
+    if os.path.islink(path):
+        results.append({"name": name, "status": "skipped_symlink"})
+        continue
+    raw = open(path, "rb").read()
+    old_sha = hashlib.sha256(raw).hexdigest()
+    if name in pinned:
+        results.append({"name": name, "status": "skipped_pinned", "sha256": old_sha})
+        continue
+    text = raw.decode("utf-8", "ignore")
+    if gate_re.search(text):
+        results.append({"name": name, "status": "already_self_gated", "sha256": old_sha})
+        continue
+
+    # Choose a safe injection offset AFTER <?php, declare(strict_types=1), namespace, and ABSPATH guard.
+    insert_at = None
+    abspath_m = re.search(r"defined\s*\(\s*['"]ABSPATH['"]\s*\)[^;\n]*;?", text)
+    if abspath_m:
+        nl = text.find("\n", abspath_m.end())
+        insert_at = (nl + 1) if nl != -1 else abspath_m.end()
+    else:
+        ns_m = re.search(r"^\s*namespace\s+[^;]+;", text, re.M)
+        decl_m = re.search(r"^\s*declare\s*\([^)]+\)\s*;", text, re.M)
+        php_m = re.search(r"<\?php\b", text)
+        if not php_m:
+            results.append({"name": name, "status": "skipped_no_php_tag", "sha256": old_sha})
+            continue
+        pos = php_m.end()
+        if decl_m and decl_m.start() >= pos:
+            pos = max(pos, decl_m.end())
+        if ns_m and ns_m.start() >= pos:
+            pos = max(pos, ns_m.end())
+        insert_at = pos
+
+    new_text = text[:insert_at] + guard + text[insert_at:]
+    os.makedirs(backup_dir, exist_ok=True)
+    backup_path = os.path.join(backup_dir, name)
+    shutil.copy2(path, backup_path)
+
+    tmp_path = path + ".mad4b-tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(new_text)
+    os.chmod(tmp_path, 0o644)
+
+    lint = subprocess.run(["php", "-l", tmp_path], capture_output=True, text=True)
+    if lint.returncode != 0:
+        os.unlink(tmp_path)
+        results.append({
+            "name": name,
+            "status": "syntax_check_failed",
+            "old_sha256": old_sha,
+            "error": (lint.stderr or lint.stdout)[:200],
+        })
+        continue
+
+    rename_map = {
+        "etg-staging-init-compat.php": "mad4b-staging-init-compat.php",
+    }
+    target_name = rename_map.get(name, name)
+    target_path = os.path.join(mu_dir, target_name)
+    os.replace(tmp_path, target_path)
+    if target_path != path and os.path.exists(path):
+        os.unlink(path)
+    new_sha = hashlib.sha256(open(target_path, "rb").read()).hexdigest()
+    entry = {
+        "name": name,
+        "target_name": target_name,
+        "status": "hardened_and_renamed" if target_name != name else "hardened",
+        "old_sha256": old_sha,
+        "new_sha256": new_sha,
+        "backup_path": backup_path,
+    }
+    results.append(entry)
+
+print(json.dumps(results))
+"""
+
+
+async def staging_harden_mu_plugins(target_id: str, scope_id: str) -> dict:
+    """Inject a fail-closed Staging environment self-gate into unguarded staging mu-plugins.
+
+    Backs up originals under wp-content/uploads/mad4b-central-transport/.mu-backups/,
+    validates syntax via `php -l`, skips pinned SHA-256 files and already-gated files,
+    and refuses any non-Staging scope or root outside /public_html/staging.
+    """
+    contract = "mad4b.registry-staging-harden-mu-plugins.v1"
+    try:
+        if scope_id not in SCOPES or (not scope_id.endswith(":staging") and ":staging:" not in scope_id):
+            raise ValueError("staging_scope_required")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        root = await assert_scope(target, scope)
+        if not root.endswith("/public_html/staging"):
+            raise ValueError("staging_root_boundary_violation")
+        backup_base = upload_dir(scope) + "/.mu-backups"
+        cmd = (
+            "python3 -c "
+            + shlex.quote(_MU_HARDEN_SCRIPT)
+            + " "
+            + shlex.quote(root)
+            + " "
+            + shlex.quote(backup_base)
+        )
+        raw = await ssh(target, cmd, max_output=65536, timeout_seconds=60)
+        items = json.loads(raw) if raw else []
+        return {
+            "contract": contract,
+            "state": "HARDENED",
+            "target": target_id,
+            "scope": scope_id,
+            "staging_root": root,
+            "hardened_count": sum(1 for x in items if x.get("status") == "hardened"),
+            "failed_count": sum(1 for x in items if x.get("status") == "syntax_check_failed"),
+            "items": items,
+            "production_touched": False,
+        }
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "reason": str(exc)[:120],
+            "production_touched": False,
+        }

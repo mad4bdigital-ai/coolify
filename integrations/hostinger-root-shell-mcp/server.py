@@ -19,7 +19,7 @@ from transport_diagnostics import TransportDiagnostics, durable_transport_eviden
 from registry import inventory_response
 from shell_jobs import fence_direct_call
 from ssh_binding import probe_authenticated_ssh
-from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip, production_install_signed_zip as scoped_production_install_signed_zip, staging_audit_mu_plugins as scoped_staging_audit_mu_plugins
+from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip, production_install_signed_zip as scoped_production_install_signed_zip, staging_audit_mu_plugins as scoped_staging_audit_mu_plugins, staging_harden_mu_plugins as scoped_staging_harden_mu_plugins
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
 from chunk_transport import put_chunk, assemble
@@ -359,6 +359,13 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
 async def staging_audit_mu_plugins(target_id: str, scope_id: str) -> dict:
     """Read-only parity audit of staging-scoped mu-plugins in an enrolled Staging scope."""
     return await scoped_staging_audit_mu_plugins(target_id, scope_id)
+
+
+@server.tool()
+@fence_direct_call
+async def staging_harden_mu_plugins(target_id: str, scope_id: str) -> dict:
+    """Backup, lint, and inject a Staging self-gate into unguarded staging mu-plugins."""
+    return await scoped_staging_harden_mu_plugins(target_id, scope_id)
 
 @server.tool()
 @fence_direct_call
