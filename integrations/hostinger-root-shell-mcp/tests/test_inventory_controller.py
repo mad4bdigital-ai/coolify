@@ -73,6 +73,91 @@ class InventoryControllerTests(unittest.TestCase):
         self.assertEqual(plan["payload"]["registry_source_directory"], str(self.registry_source))
         self.assertRegex(plan["payload"]["expected_sha256"], r"^[a-f0-9]{64}$")
 
+    def test_batch_preview_uses_one_snapshot_and_shows_redacted_management_policy(self):
+        digest = "d" * 64
+        management = {"database_name_sha256": digest,
+                      "wordpress_url_options_write": True,
+                      "reconcile_database": True, "row_tables": ["wp_posts"],
+                      "source_tables": ["wp_posts"],
+                      "insert_missing_tables": {"wp_options": "option_name"},
+                      "reconcile_exclusions": {"wp_posts": {"post_content": ["fixture-secret"]}}}
+        managed = {"id": "managed", "environment": "production",
+                   "root": "/home/siteuser/domains/shared.example/public_html",
+                   "origin": "https://shared.example", "management": management}
+        existing = {"id": "already", "environment": "production",
+                    "root": "/home/siteuser/sites/already",
+                    "origin": "https://already.example"}
+        self.write_inventory(self.target(sites=[managed, existing]),
+                             self.target(target_id="hosting-3", username="otheruser"))
+        mappings = [
+            {"target_id": "hosting-2", "site_id": "newsite", "environment": "production",
+             "root": "/home/siteuser/sites/newsite", "origin": "https://newsite.example"},
+            {"target_id": "hosting-2", "site_id": "managed_alias", "environment": "production",
+             "root": managed["root"], "origin": managed["origin"],
+             "management_source_scope_id": "hosting-2:production:managed"},
+            {"target_id": "hosting-3", "site_id": "stage_site", "environment": "staging",
+             "root": "/home/otheruser/sites/stage", "origin": "https://stage.example"},
+            {"target_id": "hosting-2", "site_id": "already", "environment": "production",
+             "root": existing["root"], "origin": existing["origin"]},
+        ]
+        before = self.registry_file.read_bytes()
+        with patch.object(controller, "_load_registration_snapshot",
+                          wraps=controller._load_registration_snapshot) as snapshot_loader:
+            preview = controller.plan_site_scope_registration_batch(mappings)
+
+        self.assertEqual(snapshot_loader.call_count, 1)
+        self.assertEqual(self.registry_file.read_bytes(), before)
+        self.assertEqual(preview["contract"], "mad4b.inventory-site-registration-plan-batch.v1")
+        self.assertEqual(preview["state"], "PREVIEWED")
+        self.assertEqual(preview["summary_state"], "READY")
+        self.assertTrue(preview["read_only"])
+        self.assertEqual(preview["side_effects"], {
+            "ssh_authentication_attempted": False, "ssh_connection_attempted": False,
+            "inventory_write_attempted": False,
+            "site_mutation_performed": False})
+        self.assertEqual([item["state"] for item in preview["items"]],
+                         ["PLAN_READY", "PLAN_READY", "PLAN_READY", "ALREADY_PRESENT"])
+        copied = preview["items"][1]
+        self.assertTrue(copied["management_copied"])
+        self.assertEqual(copied["management_source_scope_id"], "hosting-2:production:managed")
+        policy = copied["management_policy_preview"]
+        self.assertTrue(policy["database_binding_digest_present"])
+        self.assertTrue(policy["database_binding_digest_redacted"])
+        self.assertTrue(policy["wordpress_url_options_write"])
+        self.assertTrue(policy["reconcile_database"])
+        self.assertEqual(policy["row_tables"], ["wp_posts"])
+        self.assertEqual(policy["insert_missing_tables"], {"wp_options": "option_name"})
+        self.assertEqual(policy["reconcile_exclusions"], {"wp_posts": ["post_content"]})
+        self.assertTrue(policy["reconcile_exclusion_values_redacted"])
+        encoded = json.dumps(preview)
+        self.assertNotIn(digest, encoded)
+        self.assertNotIn("fixture-secret", encoded)
+        self.assertNotIn("expected_sha256", encoded)
+        self.assertNotIn("registry_source_directory", encoded)
+
+    def test_batch_preview_rejects_duplicate_scopes_unknown_fields_and_oversized_values(self):
+        mapping = {"target_id": "hosting-2", "site_id": "duplicate", "environment": "production",
+                   "root": "/home/siteuser/sites/one", "origin": "https://one.example"}
+        before = self.registry_file.read_bytes()
+        with patch.object(controller, "_load_registration_snapshot") as snapshot_loader:
+            preview = controller.plan_site_scope_registration_batch([
+                mapping, {**mapping, "root": "/home/siteuser/sites/two"},
+                {**mapping, "unexpected": "value"},
+                {**mapping, "site_id": "large_root", "root": "x" * 1025}, "not-an-object"])
+            too_many = controller.plan_site_scope_registration_batch([mapping] * 101)
+
+        snapshot_loader.assert_not_called()
+        self.assertEqual(self.registry_file.read_bytes(), before)
+        self.assertEqual([item["error"] for item in preview["items"]], [
+            "duplicate_scope_in_batch", "duplicate_scope_in_batch", "invalid_mapping_fields",
+            "invalid_mapping_values", "invalid_mapping_fields"])
+        self.assertEqual(preview["summary_state"], "REJECTED")
+        self.assertFalse(preview["side_effects"]["ssh_authentication_attempted"])
+        self.assertFalse(preview["side_effects"]["ssh_connection_attempted"])
+        self.assertEqual(too_many["state"], "REJECTED")
+        self.assertEqual(too_many["error"], "batch_limit_exceeded")
+        self.assertEqual(too_many["maximum_items"], 100)
+
     def test_registration_generalizes_to_other_enrolled_ssh_targets_and_environments(self):
         self.write_inventory(self.target(), self.target(target_id="hosting-3", username="otheruser"))
         plan = self.register_plan(target_id="hosting-3", site_id="stage_site",

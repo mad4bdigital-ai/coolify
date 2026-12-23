@@ -22,6 +22,7 @@ import registry
 DEFAULT_REGISTRY_SOURCE = "/opt/hostinger-shell-mcp/registry-config"
 REGISTRY_FILENAME = "infrastructure-registry.json"
 MAX_REGISTRY_BYTES = 4 * 1024 * 1024
+MAX_REGISTRATION_BATCH_ITEMS = 100
 _USERNAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _PATH_PART = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
 
@@ -337,9 +338,33 @@ def _registry_source_path() -> str | None:
     return raw
 
 
+def _load_registration_snapshot() -> tuple[dict[str, Any] | None, str | None]:
+    source_directory = _registry_source_path()
+    if source_directory is None:
+        return None, "registry_source_not_configured"
+    try:
+        fd = os.open(registry.REGISTRY_FILE, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            source_stat = os.fstat(fd)
+            if not stat.S_ISREG(source_stat.st_mode):
+                return None, "registry_source_unavailable"
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(MAX_REGISTRY_BYTES + 1)
+        finally:
+            os.close(fd)
+        if not raw or len(raw) > MAX_REGISTRY_BYTES:
+            return None, "registry_source_unavailable"
+        inventory = registry.load_registry_data(json.loads(raw))
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None, "registry_inventory_unavailable"
+    return {"inventory": inventory, "expected_sha256": hashlib.sha256(raw).hexdigest(),
+            "source_directory": source_directory}, None
+
+
 def prepare_site_registration(target_id: str, site_id: str, environment: str,
                               root: str, origin: str,
-                              management_source_scope_id: str = "") -> dict[str, Any]:
+                              management_source_scope_id: str = "", *,
+                              _snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate explicit target/root/origin and produce a fixed update payload."""
     reject = lambda code: {"state": "REJECTED", "error": code, "mutation_performed": False}
     if not isinstance(target_id, str) or not registry.VALID_ID.fullmatch(target_id):
@@ -352,27 +377,13 @@ def prepare_site_registration(target_id: str, site_id: str, environment: str,
         return reject("invalid_environment")
     if not isinstance(management_source_scope_id, str) or len(management_source_scope_id) > 200:
         return reject("invalid_management_source_scope")
-    source_directory = _registry_source_path()
-    if source_directory is None:
-        return reject("registry_source_not_configured")
-
-    source_file = registry.REGISTRY_FILE
-    try:
-        fd = os.open(source_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            source_stat = os.fstat(fd)
-            if not stat.S_ISREG(source_stat.st_mode):
-                return reject("registry_source_unavailable")
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                raw = handle.read(MAX_REGISTRY_BYTES + 1)
-        finally:
-            os.close(fd)
-        if not raw or len(raw) > MAX_REGISTRY_BYTES:
-            return reject("registry_source_unavailable")
-        inventory = registry.load_registry_data(json.loads(raw))
-        expected_sha256 = hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError, TypeError, UnicodeError):
-        return reject("registry_inventory_unavailable")
+    if _snapshot is None:
+        _snapshot, snapshot_error = _load_registration_snapshot()
+        if _snapshot is None:
+            return reject(snapshot_error or "registry_inventory_unavailable")
+    inventory = _snapshot["inventory"]
+    expected_sha256 = _snapshot["expected_sha256"]
+    source_directory = _snapshot["source_directory"]
     targets = [target for target in inventory["targets"] if target["id"] == target_id]
     if len(targets) != 1:
         return reject("target_not_enrolled")
@@ -439,6 +450,130 @@ def prepare_site_registration(target_id: str, site_id: str, environment: str,
                         "management_source_scope_id": source_id,
                         "expected_sha256": expected_sha256,
                         "registry_source_directory": source_directory}}
+
+
+def _management_policy_preview(management: object) -> dict[str, Any] | None:
+    if not isinstance(management, dict):
+        return None
+    exclusions = management.get("reconcile_exclusions", {})
+    insert_missing = management.get("insert_missing_tables", {})
+    return {
+        "database_binding_digest_present": bool(management.get("database_name_sha256")),
+        "database_binding_digest_redacted": True,
+        "reconcile_exclusion_values_redacted": True,
+        "wordpress_url_options_write": management.get("wordpress_url_options_write") is True,
+        "reconcile_database": management.get("reconcile_database", False) is True,
+        "row_tables": sorted(management.get("row_tables", [])),
+        "source_tables": sorted(management.get("source_tables", [])),
+        "insert_missing_tables": dict(sorted(insert_missing.items())),
+        "reconcile_exclusions": {
+            table: sorted(columns) for table, columns in sorted(exclusions.items())
+        },
+    }
+
+
+def _preview_rejection(index: int, error: str, mapping: object = None) -> dict[str, Any]:
+    result: dict[str, Any] = {"index": index, "state": "REJECTED", "error": error,
+                              "readback_enabled": False, "write_scope_enabled": False,
+                              "management_copied": False, "mutation_performed": False}
+    limits = {"target_id": 64, "site_id": 64, "environment": 10,
+              "root": 1024, "origin": 261, "management_source_scope_id": 200}
+    if isinstance(mapping, dict):
+        for key, limit in limits.items():
+            value = mapping.get(key)
+            if isinstance(value, str) and len(value) <= limit:
+                result[key] = value
+    return result
+
+
+def plan_site_scope_registration_batch(mappings: object) -> dict[str, Any]:
+    """Preview explicit mappings against one inventory snapshot; never authenticates or publishes."""
+    contract = "mad4b.inventory-site-registration-plan-batch.v1"
+    effects = {"ssh_authentication_attempted": False, "ssh_connection_attempted": False,
+               "inventory_write_attempted": False, "site_mutation_performed": False}
+    if not isinstance(mappings, list) or not mappings:
+        return {"contract": contract, "state": "REJECTED", "error": "nonempty_mappings_required",
+                "read_only": True, "side_effects": effects, "items": []}
+    if len(mappings) > MAX_REGISTRATION_BATCH_ITEMS:
+        return {"contract": contract, "state": "REJECTED", "error": "batch_limit_exceeded",
+                "maximum_items": MAX_REGISTRATION_BATCH_ITEMS, "read_only": True,
+                "side_effects": effects, "items": []}
+
+    required = {"target_id", "site_id", "environment", "root", "origin"}
+    allowed = required | {"management_source_scope_id"}
+    field_limits = {"target_id": 64, "site_id": 64, "environment": 10,
+                    "root": 1024, "origin": 261, "management_source_scope_id": 200}
+    errors: dict[int, str] = {}
+    scope_indices: dict[tuple[str, str, str], list[int]] = {}
+    for index, mapping in enumerate(mappings):
+        if (not isinstance(mapping, dict) or len(mapping) > len(allowed)
+                or any(not isinstance(key, str) or len(key) > 64 for key in mapping)
+                or not required <= set(mapping) or set(mapping) - allowed):
+            errors[index] = "invalid_mapping_fields"
+            continue
+        string_fields = required | ({"management_source_scope_id"} if
+                                    "management_source_scope_id" in mapping else set())
+        if any(not isinstance(mapping.get(key), str) for key in string_fields):
+            errors[index] = "invalid_mapping_values"
+            continue
+        if any(len(mapping[key]) > field_limits[key] for key in string_fields):
+            errors[index] = "invalid_mapping_values"
+            continue
+        target_id, environment, site_id = (mapping["target_id"], mapping["environment"],
+                                           mapping["site_id"])
+        if (registry.VALID_ID.fullmatch(target_id) and registry.VALID_ID.fullmatch(site_id)
+                and environment in ("staging", "production")):
+            scope_indices.setdefault((target_id, environment, site_id), []).append(index)
+
+    for indices in scope_indices.values():
+        if len(indices) > 1:
+            for index in indices:
+                errors[index] = "duplicate_scope_in_batch"
+
+    valid_indices = [index for index in range(len(mappings)) if index not in errors]
+    snapshot = None
+    snapshot_error = None
+    if valid_indices:
+        snapshot, snapshot_error = _load_registration_snapshot()
+
+    items = []
+    for index, mapping in enumerate(mappings):
+        if index in errors:
+            items.append(_preview_rejection(index, errors[index], mapping))
+            continue
+        if snapshot is None:
+            items.append(_preview_rejection(
+                index, snapshot_error or "registry_inventory_unavailable", mapping))
+            continue
+        plan = prepare_site_registration(
+            mapping["target_id"], mapping["site_id"], mapping["environment"],
+            mapping["root"], mapping["origin"],
+            mapping.get("management_source_scope_id", ""), _snapshot=snapshot)
+        item = {"index": index, "state": plan["state"], "mutation_performed": False,
+                "target_id": mapping["target_id"], "site_id": mapping["site_id"],
+                "environment": mapping["environment"], "root": mapping["root"],
+                "origin": mapping["origin"], "scope_id": plan.get("scope_id"),
+                "readback_enabled": plan.get("readback_enabled", False),
+                "write_scope_enabled": plan.get("write_scope_enabled", False),
+                "management_copied": plan.get("management_copied", False),
+                "management_source_scope_id": mapping.get("management_source_scope_id") or None}
+        if plan["state"] == "REJECTED":
+            item["error"] = plan["error"]
+        else:
+            item["management_policy_preview"] = _management_policy_preview(
+                plan.get("expected_management"))
+        items.append(item)
+
+    ready_count = sum(item["state"] == "PLAN_READY" for item in items)
+    existing_count = sum(item["state"] == "ALREADY_PRESENT" for item in items)
+    rejected_count = sum(item["state"] == "REJECTED" for item in items)
+    summary_state = ("READY" if rejected_count == 0 else
+                     "PARTIAL" if ready_count + existing_count else "REJECTED")
+    return {"contract": contract, "state": "PREVIEWED", "summary_state": summary_state,
+            "read_only": True, "side_effects": effects,
+            "summary": {"total": len(items), "plan_ready": ready_count,
+                        "already_present": existing_count, "rejected": rejected_count},
+            "items": items}
 
 
 def _remote_command(payload: dict[str, Any]) -> str:

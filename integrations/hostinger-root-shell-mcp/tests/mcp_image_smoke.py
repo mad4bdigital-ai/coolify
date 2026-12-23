@@ -33,7 +33,7 @@ async def smoke():
                 tools = {tool.name: tool for tool in listed.tools}
                 required = {"start_readback_batch", "get_job_batch", "cancel_job_batch",
                             "get_bulk_resource_capacity", "get_registry_deployment_status", "list_unresolved_execution_evidence", "get_readback_operation_catalog",
-                            "register_site_scope",
+                            "register_site_scope", "plan_site_scope_registration_batch",
                             "get_shell_job", "start_shell_batch", "create_adaptive_workflow",
                             "get_adaptive_workflow", "get_adaptive_workflow_telemetry", "maintain_adaptive_workflow_retention", "advance_adaptive_workflow", "set_adaptive_workflow_autorun",
                             "extend_adaptive_workflow",
@@ -47,6 +47,17 @@ async def smoke():
                 assert unregistered["state"] == "REJECTED"
                 assert unregistered["error"] == "target_not_enrolled"
                 assert unregistered["mutation_performed"] is False
+                preview = response(await session.call_tool("plan_site_scope_registration_batch", {
+                    "mappings": [{"target_id": "fixture_not_enrolled", "site_id": "fixture_site",
+                                  "environment": "production", "root": "/home/fixture/sites/site",
+                                  "origin": "https://fixture.example"}]}))
+                assert preview["contract"] == "mad4b.inventory-site-registration-plan-batch.v1"
+                assert preview["state"] == "PREVIEWED" and preview["summary_state"] == "REJECTED"
+                assert preview["read_only"] is True
+                assert preview["side_effects"] == {"ssh_authentication_attempted": False,
+                    "ssh_connection_attempted": False, "inventory_write_attempted": False,
+                    "site_mutation_performed": False}
+                assert preview["items"][0]["error"] == "target_not_enrolled"
                 # Test uninitialized storage before calls that can publish admission markers.
                 capacity = response(await session.call_tool("get_bulk_resource_capacity", {}))
                 assert capacity["storage_state"] == "not_initialized"

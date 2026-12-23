@@ -104,6 +104,17 @@ def list_infrastructure_targets(environment: str = "", kind: str = "") -> dict:
 
 
 @server.tool()
+def plan_site_scope_registration_batch(mappings: list[dict[str, str]]) -> dict:
+    """Preview up to 100 explicit site mappings against one inventory snapshot.
+
+    Each mapping requires target_id, site_id, environment, root and origin;
+    management_source_scope_id is optional. This tool does not authenticate
+    SSH, make network calls, publish inventory or mutate a site.
+    """
+    return inventory_controller.plan_site_scope_registration_batch(mappings)
+
+
+@server.tool()
 @fence_direct_call
 async def register_site_scope(target_id: str, site_id: str, environment: str,
                               root: str, origin: str,

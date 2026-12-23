@@ -127,6 +127,7 @@ class DeploymentAdmissionFenceTests(unittest.TestCase):
                          "remote_database_import", "remote_sql_execute", "remote_file_transfer",
                          "migration_deliver_artifact", "remote_reconcile_batch",
                          "get_coolify_provider_capabilities", "register_site_scope"} <= guarded)
+        self.assertNotIn("plan_site_scope_registration_batch", guarded)
         self.assertFalse({"get_shell_remote_receipt", "observe_shell_remote_state",
                           "get_registry_deployment_status", "get_job_batch",
                           "exec_root_shell"} & guarded)
