@@ -184,6 +184,16 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["argv"][-1], "realpath /fixture/site")
         self.assertIn("StrictHostKeyChecking=yes", job["argv"])
 
+    async def test_direct_only_plugin_inventory_is_rejected_before_remote_preflight(self):
+        import remote_transport
+        with patch.object(remote_transport, "scope_for") as scope, patch.object(
+                remote_transport, "ssh_args") as args:
+            with self.assertRaisesRegex(ValueError, "operation_not_allowed"):
+                await remote_transport.prepare_durable_readback(
+                    "fixture", "fixture:site", "plugin_inventory")
+        scope.assert_not_called()
+        args.assert_not_called()
+
     async def test_batch_page_boundary_is_validated_before_dispatch(self):
         with patch.object(shell_jobs, "batch_status") as status, patch.object(shell_jobs, "cancel_batch") as cancel:
             self.assertEqual(handler("get_job_batch")("a" * 32, -1, 10), {"error": "invalid_batch_page"})
@@ -192,13 +202,14 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         status.assert_not_called()
         cancel.assert_not_called()
 
-    async def test_wpcli_batch_uses_original_managed_scope_and_shared_commands(self):
+    async def test_wpcli_batch_uses_minimum_scope_and_shared_commands(self):
         from unittest.mock import AsyncMock
         import remote_transport
         target = {"port": 22}
         scope = {"root": "/fixture/site"}
-        for operation, post_id, answer in (("core_version", 0, "7.0.1"),
-                                           ("template_meta_sha256", 42, "a" * 64)):
+        for operation, post_id, answer, scope_options in (
+                ("core_version", 0, "7.0.1", {"readback": True}),
+                ("template_meta_sha256", 42, "a" * 64, {"managed": True})):
             with self.subTest(operation=operation), patch.object(
                     remote_transport, "scope_for", return_value=(target, scope)) as scoped, patch.object(
                     remote_transport, "assert_scope", new=AsyncMock(return_value=scope["root"])), patch.object(
@@ -208,7 +219,7 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
                 result = await remote_transport.remote_wpcli("fixture", "fixture:site", operation, post_id)
             self.assertEqual(result["state"], "VERIFIED")
             self.assertEqual(job["argv"][-1], ssh.await_args.args[1])
-            self.assertTrue(all(call.kwargs == {"managed": True} for call in scoped.call_args_list))
+            self.assertTrue(all(call.kwargs == scope_options for call in scoped.call_args_list))
 
     async def test_invalid_template_id_rejected_before_remote_preflight(self):
         import remote_transport
@@ -236,9 +247,10 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_managed_scope_rejection_never_builds_ssh_command(self):
         import remote_transport
         with patch.object(remote_transport, "scope_for", side_effect=ValueError("scope_not_enrolled")) as scope, patch.object(
-                remote_transport, "ssh_args") as args:
+            remote_transport, "ssh_args") as args:
             with self.assertRaisesRegex(ValueError, "scope_not_enrolled"):
-                await remote_transport.prepare_durable_readback("fixture", "other:site", "core_version")
+                await remote_transport.prepare_durable_readback(
+                    "fixture", "other:site", "template_meta_sha256", post_id=7)
         scope.assert_called_once_with("fixture", "other:site", managed=True)
         args.assert_not_called()
 
@@ -262,7 +274,9 @@ class BatchMCPTests(unittest.IsolatedAsyncioTestCase):
         with patch("registry.load_registry", return_value={"bulk_readback_timeouts": policy}):
             catalog = handler("get_readback_operation_catalog")()
         values = {op["operation"]: op["default_timeout_seconds"] for op in catalog["operations"]}
-        self.assertEqual(set(values), set(remote_transport.READBACK_OPERATION_REGISTRY))
+        self.assertEqual(set(values), set(remote_transport.DURABLE_READBACK_OPERATIONS)
+                         | set(remote_transport.INVENTORY_OPERATIONS))
+        self.assertNotIn("plugin_inventory", values)
         self.assertEqual(values["site_root"], 60)
         self.assertEqual(values["listing_inventory"], 900)
         self.assertEqual(values["query_inventory"], 1200)

@@ -53,6 +53,9 @@ def validate_assessment_request(operation, default_timeout_seconds=None):
             or any(not isinstance(operation[k], str) or not operation[k] for k in required)):
         raise ValueError("invalid_readback_item")
     spec = readback_operation_spec(operation["operation"])
+    if (spec["family"] == "wpcli"
+            and operation["operation"] not in DURABLE_READBACK_OPERATIONS):
+        raise ValueError("operation_not_allowed")
     allowed = required | set(spec["parameters"]) | {"timeout_seconds"}
     if spec["family"] == "inventory":
         allowed.add("expected_payload_bytes")

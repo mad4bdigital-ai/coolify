@@ -29,7 +29,7 @@ Tool: `exec_root_shell(command: str, timeout_seconds: int = 60)`.
 Each invocation runs `bash -lc` as root on the configured host, using SSH without a pseudo-terminal. Output includes exit code, truncated stdout/stderr, and timeout result. **Calls do not preserve shell state between executions**; persistent interactive PTY support is a separate future capability. Timeout 1–300 seconds, maximum 256 KiB stdout and stderr.
 
 Tool: `remote_ssh_command(target_id: str, command: str, timeout_seconds: int = 60)`.
-This route is enabled by default for registered external SSH targets with a valid non-root account and usable pinned identity; it passes the command as supplied, with no command filter. The command is limited to 4 KiB, timeout to 1–300 seconds, and combined stdout/stderr is bounded to 16 KiB in memory; stdout is returned. Effects are unclassified, and an unconfirmed result is not automatically retried. It never uses the primary root-shell identity.
+This route is enabled by default for registered external SSH targets with a valid non-root account and usable pinned identity, except that it is denied in inventory and at dispatch for any target with an enrolled production readback scope. Production readback therefore does not enable or coexist with this general command route on that target. Elsewhere it passes the command as supplied, with no command filter. The command is limited to 4 KiB, timeout to 1–300 seconds, and combined stdout/stderr is bounded to 16 KiB in memory; stdout is returned. Effects are unclassified, and an unconfirmed result is not automatically retried. It never uses the primary root-shell identity.
 
 ## Risks and non-goals
 

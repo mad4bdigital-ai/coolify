@@ -244,6 +244,11 @@ def _core_version_command(wp, post_id):
     return wp + " core version"
 
 
+@register_readback("plugin_inventory", "wpcli")
+def _plugin_inventory_command(wp, post_id):
+    return wp + " plugin list --fields=name,status,version --format=json"
+
+
 @register_readback("template_meta_sha256", "wpcli", ("post_id",))
 def _template_meta_command(wp, post_id):
     return "MAD4B_TEMPLATE_ID=" + str(post_id) + " " + wp + " eval " + shlex.quote(TEMPLATE_READ_PHP)
@@ -329,7 +334,9 @@ SIMPLE_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION
                                       if spec["family"] == "simple")
 WPCLI_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
                                      if spec["family"] == "wpcli")
-DURABLE_READBACK_OPERATIONS = SIMPLE_READBACK_OPERATIONS | WPCLI_READBACK_OPERATIONS
+READBACK_ONLY_WPCLI_OPERATIONS = frozenset({"core_version", "plugin_inventory"})
+DIRECT_ONLY_WPCLI_OPERATIONS = frozenset({"plugin_inventory"})
+DURABLE_READBACK_OPERATIONS = SIMPLE_READBACK_OPERATIONS | (WPCLI_READBACK_OPERATIONS - DIRECT_ONLY_WPCLI_OPERATIONS)
 INVENTORY_OPERATIONS = {name: spec["kind"] for name, spec in READBACK_OPERATION_REGISTRY.items()
                         if spec["family"] == "inventory"}
 
@@ -426,9 +433,10 @@ def list_readback_operations():
     return {"contract": "registry.bulk-readback-operation-catalog.v1",
             "operations": [{"operation": name, "family": spec["family"],
                             "parameters": list(spec["parameters"]),
-                            "scope": "readback" if spec["family"] == "simple" else "managed",
+                            "scope": "readback" if spec["family"] == "simple" or name in READBACK_ONLY_WPCLI_OPERATIONS else "managed",
                             "default_timeout_seconds": resolve_readback_timeout(name, policy)}
-                           for name, spec in sorted(READBACK_OPERATION_REGISTRY.items())],
+                           for name, spec in sorted(READBACK_OPERATION_REGISTRY.items())
+                           if spec["family"] == "inventory" or name in DURABLE_READBACK_OPERATIONS],
             "timeout_range_seconds": {"min": 1, "max": 86400},
             "adaptive_defaults_enabled": policy.get("adaptive", True),
             "catalog_timeouts_without_scope_history": True,
@@ -439,6 +447,8 @@ def _validate_wpcli_readback(operation, post_id):
     if operation not in WPCLI_READBACK_OPERATIONS:
         raise ValueError("operation_not_allowed")
     if operation == "template_meta_sha256" and (type(post_id) is not int or not 1 <= post_id <= 2147483647):
+        raise ValueError("invalid_post_id")
+    if operation != "template_meta_sha256" and (type(post_id) is not int or post_id != 0):
         raise ValueError("invalid_post_id")
 
 
@@ -463,9 +473,13 @@ def readback_semantic_identity(args):
     family = spec["family"]
     if family not in ("simple", "wpcli", "inventory"):
         return None
-    target, scope = scope_for(args["target_id"], args["scope_id"],
-                              managed=family in ("wpcli", "inventory"),
-                              readback=family == "simple")
+    if args["operation"] in DIRECT_ONLY_WPCLI_OPERATIONS:
+        return None
+    readback_only = family == "simple" or args["operation"] in READBACK_ONLY_WPCLI_OPERATIONS
+    if readback_only:
+        target, scope = scope_for(args["target_id"], args["scope_id"], readback=True)
+    else:
+        target, scope = scope_for(args["target_id"], args["scope_id"], managed=True)
     opts, destination = ssh_args(target)
     directory = ssh_binding.BINDING_DIRECTORY / target["id"]
     generations = []
@@ -490,17 +504,23 @@ async def prepare_durable_readback(target_id, scope_id, operation, filename="", 
         if filename:
             raise ValueError("unexpected_filename")
         _validate_wpcli_readback(operation, post_id)
-        if operation == "core_version" and (type(post_id) is not int or post_id != 0):
-            raise ValueError("unexpected_post_id")
-        target, scope = scope_for(target_id, scope_id, managed=True)
-        root = await assert_scope(target, scope)
+        readback_only = operation in READBACK_ONLY_WPCLI_OPERATIONS
+        if readback_only:
+            target, scope = scope_for(target_id, scope_id, readback=True)
+            root = await assert_scope(target, scope, verify_home=False)
+        else:
+            target, scope = scope_for(target_id, scope_id, managed=True)
+            root = await assert_scope(target, scope)
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         command = _wpcli_readback_command(wp, operation, post_id)
     else:
         if type(post_id) is not int or post_id != 0:
             raise ValueError("unexpected_post_id")
         target, scope = scope_for(target_id, scope_id, readback=True)
-        root = await assert_scope(target, scope)
+        if operation == "site_url_options":
+            root = await assert_scope(target, scope, verify_home=False)
+        else:
+            root = await assert_scope(target, scope)
         command = _simple_readback_command(scope, root, operation, filename)
     opts, destination = ssh_args(target)
     return {"argv": ["ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
@@ -656,6 +676,9 @@ async def remote_ssh_command(target_id: str, command: str,
                 or not target.get("enabled") or not target.get("username")
                 or target.get("username") == "root"):
             raise ValueError("external_ssh_account_required")
+        if any(scope.get("environment") == "production"
+               for scope in target.get("readback_sites", {}).values()):
+            raise ValueError("free_form_ssh_disabled_for_production_readback")
         if summarize_ssh_binding(target).get("status") != "identity_prepared_host_key_file_present":
             raise ValueError("ssh_identity_unavailable")
         command_digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
@@ -964,30 +987,51 @@ def validate_inventory_operation(operation, post_id):
 
 
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0, *, stop_check=None, deadline=None, measurement=None) -> dict:
-    """Read-only, site-scoped WordPress content inventory with cursor pagination."""
+    """Read bounded site metadata or managed content inventories; no arbitrary CLI arguments."""
     contract = "mad4b.registry-remote-wpcli.v1"
     kinds = INVENTORY_OPERATIONS
     try:
-        if operation not in ("core_version", "template_meta_sha256", *kinds):
+        if operation not in ("core_version", "plugin_inventory", "template_meta_sha256", *kinds):
             raise ValueError("operation_not_allowed")
         if operation in kinds:
             validate_inventory_operation(operation, post_id)
         if operation in WPCLI_READBACK_OPERATIONS:
             _validate_wpcli_readback(operation, post_id)
-        target, scope = scope_for(target_id, scope_id, managed=True)
+        readback_only = operation in READBACK_ONLY_WPCLI_OPERATIONS
+        if readback_only:
+            target, scope = scope_for(target_id, scope_id, readback=True)
+        else:
+            target, scope = scope_for(target_id, scope_id, managed=True)
         scope_options = {}
         if deadline is not None:
             scope_options["deadline"] = deadline
         if stop_check is not None:
             scope_options["stop_check"] = stop_check
         scope_started = time.monotonic()
-        root = await assert_scope(target, scope, **scope_options)
+        if readback_only:
+            root = await assert_scope(target, scope, verify_home=False, **scope_options)
+        else:
+            root = await assert_scope(target, scope, **scope_options)
         scope_seconds = time.monotonic() - scope_started
         wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
         if operation == "core_version":
             result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
                 raise ValueError("unexpected_version")
+        elif operation == "plugin_inventory":
+            output = await ssh(target, _wpcli_readback_command(wp, operation, post_id), max_output=32768)
+            try:
+                result = json.loads(output)
+            except (TypeError, json.JSONDecodeError):
+                raise ValueError("invalid_plugin_inventory") from None
+            fields = {"name", "status", "version"}
+            if (not isinstance(result, list) or len(result) > 256
+                    or any(not isinstance(item, dict) or set(item) != fields
+                           or any(type(item[field]) is not str or len(item[field]) > 200
+                                  or any(ord(char) < 32 or ord(char) == 127 for char in item[field])
+                                  for field in fields)
+                           for item in result)):
+                raise ValueError("invalid_plugin_inventory")
         elif operation in kinds:
             prefix = ("MAD4B_INVENTORY_KIND=" + shlex.quote(kinds[operation])
                       + " MAD4B_INVENTORY_CURSOR=" + str(post_id))

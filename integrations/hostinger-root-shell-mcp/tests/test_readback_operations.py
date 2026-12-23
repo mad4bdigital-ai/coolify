@@ -152,5 +152,41 @@ class ReadbackAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     def test_legacy_classification_uses_registered_catalog(self):
         self.assertTrue(adapter.is_registered_durable_readback("core_version"))
+        self.assertFalse(adapter.is_registered_durable_readback("plugin_inventory"))
         self.assertFalse(adapter.is_registered_durable_readback("unknown"))
         self.assertFalse(adapter.is_registered_durable_readback(None))
+
+    def test_catalog_marks_metadata_reads_readback_only_and_content_reads_managed(self):
+        from remote_transport import list_readback_operations
+        with patch("remote_transport.readback_timeout_policy", return_value={"adaptive": False}):
+            catalog = list_readback_operations()
+        scopes = {item["operation"]: item["scope"] for item in catalog["operations"]}
+
+        self.assertEqual(scopes["core_version"], "readback")
+        self.assertEqual(scopes["site_url_options"], "readback")
+        self.assertEqual(scopes["template_meta_sha256"], "managed")
+        self.assertEqual(scopes["query_inventory"], "managed")
+        self.assertNotIn("plugin_inventory", scopes)
+        self.assertFalse(catalog["mutation_performed"])
+
+    def test_inspector_validates_core_version_and_rejects_direct_only_plugin_batch(self):
+        request = {"target_id": "fixture", "scope_id": "fixture:site",
+                   "operation": "core_version"}
+        result = adapter.inspect_readback_request_contract(request)
+        self.assertEqual(result["state"], "CONTRACT_SHAPE_VALIDATED")
+        self.assertTrue(result["wpcli_local_parameters_validated"])
+        self.assertEqual(result["registered_contract"]["parameters"], [])
+        invalid = adapter.inspect_readback_request_contract({**request, "post_id": 1})
+        self.assertEqual(invalid["state"], "INVALID")
+        self.assertEqual(invalid["reason"], "invalid_readback_item")
+
+        plugin_request = {**request, "operation": "plugin_inventory"}
+        plugin = adapter.inspect_readback_request_contract(plugin_request)
+        self.assertEqual(plugin["state"], "INVALID")
+        self.assertEqual(plugin["reason"], "operation_not_allowed")
+        from remote_transport import _validate_wpcli_readback
+        _validate_wpcli_readback("plugin_inventory", 0)
+        with self.assertRaisesRegex(ValueError, "invalid_post_id"):
+            _validate_wpcli_readback("core_version", 1)
+        with self.assertRaisesRegex(ValueError, "invalid_post_id"):
+            _validate_wpcli_readback("plugin_inventory", 1)

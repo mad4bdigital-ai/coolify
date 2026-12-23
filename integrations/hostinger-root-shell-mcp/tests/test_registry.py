@@ -87,6 +87,18 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(target["wordpress_url_options_write_scope_ids"], [
             "hosting-2:production:shop"])
 
+    def test_production_readback_scope_does_not_enroll_writes_or_free_form_ssh(self):
+        site = {"id": "allroyalegypt", "environment": "production",
+                "root": "/srv/allroyalegypt", "origin": "https://www.allroyalegypt.com"}
+        self.write([self.entry(id="hosting-2", username="hostuser", readback_sites=[site])])
+        with patch.object(registry, "summarize_ssh_binding", return_value={
+                "status": "identity_prepared_host_key_file_present"}):
+            target = registry.list_targets()["targets"][0]
+
+        self.assertEqual(target["readback_scope_ids"], ["hosting-2:production:allroyalegypt"])
+        self.assertEqual(target["write_scope_ids"], [])
+        self.assertFalse(target["ssh_command_enabled"])
+
     def test_external_ssh_command_enabled_by_default_for_registered_nonroot_account(self):
         self.write([self.entry(id="hosting-2", username="hostuser"),
                     self.entry(id="hosting-3", username="root"),

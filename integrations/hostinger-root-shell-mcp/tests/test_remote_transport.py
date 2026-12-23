@@ -103,7 +103,7 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
             pin.write_text("[fixture.invalid]:22 ssh-ed25519 AAAATEST\\n".replace("\\n", "\n"))
             pin.chmod(0o600)
             with patch.object(ssh_binding, "BINDING_DIRECTORY", Path(tmp)), patch(
-                    "remote_transport.scope_for", return_value=(target, scope)):
+                    "remote_transport.scope_for", return_value=(target, scope)) as resolve:
                 initial = readback_semantic_identity(args)
                 self.assertEqual(len(initial), 64)
                 self.assertEqual(initial, readback_semantic_identity(dict(args)))
@@ -113,6 +113,17 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
                 scope["origin"] = "https://fixture.invalid"
                 key.write_text("new fixture generation")
                 self.assertNotEqual(initial, readback_semantic_identity(args))
+                resolve.assert_called_with(TARGET, SCOPE, readback=True)
+
+    def test_direct_only_plugin_inventory_has_no_batch_semantic_identity(self):
+        from remote_transport import readback_semantic_identity
+        args = {"target_id": TARGET, "scope_id": TARGET + ":production:allroyalegypt",
+                "operation": "plugin_inventory"}
+        with patch("remote_transport.scope_for") as scope, patch("remote_transport.ssh_args") as ssh_args:
+            self.assertIsNone(readback_semantic_identity(args))
+
+        scope.assert_not_called()
+        ssh_args.assert_not_called()
 
     async def test_other_target_cannot_use_staging_scope(self):
         result = await remote_exec("hosting-1", SCOPE, "site_root")
@@ -140,6 +151,103 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(result["result"]), values)
         check.assert_awaited_once_with(target, scope, verify_home=False)
         self.assertIn("get_option", ssh.await_args.args[1])
+
+    async def test_production_core_version_uses_readback_scope_without_home_equality(self):
+        import remote_transport as transport
+        production_root = ROOT.removesuffix("/staging")
+        scope_id = TARGET + ":production:allroyalegypt"
+        target = {"id": TARGET}
+        scope = {"root": production_root, "origin": "https://www.allroyalegypt.com",
+                 "environment": "production"}
+        with patch("remote_transport.scope_for", return_value=(target, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=production_root)) as check, \
+             patch("remote_transport.ssh", new=AsyncMock(return_value="6.9.1")) as ssh:
+            result = await transport.remote_wpcli(TARGET, scope_id, "core_version")
+
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(result["result"], "6.9.1")
+        self.assertFalse(result["mutation_performed"])
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        self.assertEqual(ssh.await_args.args[1],
+                         "wp --skip-plugins --skip-themes --path=" + production_root + " core version")
+
+    async def test_plugin_inventory_returns_only_bounded_metadata(self):
+        import json
+        import remote_transport as transport
+        production_root = ROOT.removesuffix("/staging")
+        scope_id = TARGET + ":production:allroyalegypt"
+        target = {"id": TARGET}
+        scope = {"root": production_root, "origin": "https://www.allroyalegypt.com",
+                 "environment": "production"}
+        plugins = [{"name": "jet-engine/jet-engine.php", "status": "active", "version": "3.6.4"}]
+        with patch("remote_transport.scope_for", return_value=(target, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=production_root)) as check, \
+             patch("remote_transport.ssh", new=AsyncMock(return_value=json.dumps(plugins))) as ssh:
+            result = await transport.remote_wpcli(TARGET, scope_id, "plugin_inventory")
+
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(result["result"], plugins)
+        self.assertFalse(result["mutation_performed"])
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        ssh.assert_awaited_once_with(
+            target,
+            "wp --skip-plugins --skip-themes --path=" + production_root
+            + " plugin list --fields=name,status,version --format=json",
+            max_output=32768)
+
+    async def test_plugin_inventory_rejects_unregistered_output_fields(self):
+        import json
+        import remote_transport as transport
+        production_root = ROOT.removesuffix("/staging")
+        scope_id = TARGET + ":production:allroyalegypt"
+        target = {"id": TARGET}
+        scope = {"root": production_root, "origin": "https://www.allroyalegypt.com",
+                 "environment": "production"}
+        output = json.dumps([{"name": "plugin/plugin.php", "status": "active",
+                              "version": "1.0", "author_email": "private@example.test"}])
+        with patch("remote_transport.scope_for", return_value=(target, scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=production_root)), \
+             patch("remote_transport.ssh", new=AsyncMock(return_value=output)):
+            result = await transport.remote_wpcli(TARGET, scope_id, "plugin_inventory")
+
+        self.assertEqual(result["state"], "DENIED")
+        self.assertEqual(result["reason"], "invalid_plugin_inventory")
+        self.assertFalse(result["mutation_performed"])
+
+    async def test_durable_core_version_preparation_uses_readback_scope(self):
+        import remote_transport as transport
+        production_root = ROOT.removesuffix("/staging")
+        scope_id = TARGET + ":production:allroyalegypt"
+        target = {"id": TARGET, "port": 65002}
+        scope = {"root": production_root, "origin": "https://www.allroyalegypt.com",
+                 "environment": "production"}
+        with patch("remote_transport.scope_for", return_value=(target, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=production_root)) as check, \
+             patch("remote_transport.ssh_args", return_value=([], "hostuser@example.test")):
+            prepared = await transport.prepare_durable_readback(TARGET, scope_id, "core_version")
+
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        self.assertIn("core version", prepared["argv"][-1])
+        self.assertEqual(prepared["key_name"], TARGET)
+
+    async def test_durable_site_url_options_preparation_allows_home_mismatch(self):
+        import remote_transport as transport
+        scope_id = TARGET + ":production:allroyalegypt"
+        target = {"id": TARGET, "port": 65002}
+        scope = {"root": ROOT.removesuffix("/staging"),
+                 "origin": "https://www.allroyalegypt.com", "environment": "production"}
+        with patch("remote_transport.scope_for", return_value=(target, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=scope["root"])) as check, \
+             patch("remote_transport.ssh_args", return_value=([], "hostuser@example.test")):
+            prepared = await transport.prepare_durable_readback(
+                TARGET, scope_id, "site_url_options")
+
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        self.assertIn("get_option", prepared["argv"][-1])
 
     async def test_url_options_write_requires_opt_in_and_exact_values(self):
         import remote_transport as transport
@@ -215,6 +323,21 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
              patch("remote_transport.ssh", new=AsyncMock()) as denied_ssh:
             denied = await transport.remote_ssh_command(TARGET, "id")
         self.assertEqual(denied["reason"], "external_ssh_account_required")
+        binding.assert_not_called()
+        denied_ssh.assert_not_awaited()
+
+    async def test_free_command_is_denied_for_target_with_production_readback(self):
+        import remote_transport as transport
+        target = {"id": TARGET, "kind": "ssh", "enabled": True, "username": "hostuser",
+                  "readback_sites": {TARGET + ":production:allroyalegypt": {
+                      "environment": "production"}}}
+        with patch("remote_transport.registered_target", return_value=target), \
+             patch("remote_transport.summarize_ssh_binding") as binding, \
+             patch("remote_transport.ssh", new=AsyncMock()) as denied_ssh:
+            result = await transport.remote_ssh_command(TARGET, "id")
+
+        self.assertEqual(result["state"], "DENIED")
+        self.assertEqual(result["reason"], "free_form_ssh_disabled_for_production_readback")
         binding.assert_not_called()
         denied_ssh.assert_not_awaited()
 

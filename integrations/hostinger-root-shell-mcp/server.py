@@ -130,11 +130,12 @@ async def remote_ssh_command(target_id: str, command: str,
                              timeout_seconds: int = 60) -> dict:
     """Run a caller-supplied command as the enrolled external SSH user.
 
-    This is not read-only and does not classify side effects. It is enabled for
-    registered external SSH accounts with a prepared identity, never uses the
-    primary root shell or a root account, caps output at 16 KiB and timeout at
-    300 seconds, and never retries automatically. Verify state before retrying
-    an unknown outcome.
+    This is not read-only and does not classify side effects. It is disabled for
+    any target with an enrolled production readback scope. Otherwise it is
+    enabled for registered external SSH accounts with a prepared identity,
+    never uses the primary root shell or a root account, caps output at 16 KiB
+    and timeout at 300 seconds, and never retries automatically. Verify state
+    before retrying an unknown outcome.
     """
     return await external_ssh_command(target_id, command, timeout_seconds)
 
@@ -154,7 +155,7 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
 @server.tool()
 @fence_direct_call
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
-    """Read Staging core version or exact Elementor template meta SHA-256. No arbitrary CLI arguments."""
+    """Read core_version or direct-only plugin_inventory on readback scopes, or managed content data; no arbitrary CLI arguments."""
     return await scoped_wpcli(target_id, scope_id, operation, post_id)
 
 
