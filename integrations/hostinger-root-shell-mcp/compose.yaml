@@ -12,6 +12,7 @@ services:
       SHELL_SSH_HOST: "${SHELL_SSH_HOST:?VPS address required}"
       SHELL_SSH_PORT: "${SHELL_SSH_PORT:-22}"
       INFRA_REGISTRY_FILE: "/run/mad4b/registry/infrastructure-registry.json"
+      INFRA_REGISTRY_CONFIG_SOURCE: "${INFRA_REGISTRY_CONFIG_SOURCE:-/opt/hostinger-shell-mcp/registry-config}"
       # Optional HTTPS MCP provider; credentials remain in a private file.
       COOLIFY_PROVIDER_MCP_URL: "${COOLIFY_PROVIDER_MCP_URL:-}"
       # Optional existing Coolify team API token: runtime only, never a build arg.

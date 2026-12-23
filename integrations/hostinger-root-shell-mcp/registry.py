@@ -167,7 +167,11 @@ def readback_sites(target_id, entries):
 def load_registry() -> dict:
     if not REGISTRY_FILE.is_file():
         return {"targets": [], "configured": False}
-    data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
+    return load_registry_data(json.loads(REGISTRY_FILE.read_text(encoding="utf-8")))
+
+
+def load_registry_data(data: object) -> dict:
+    """Validate and project one already-read registry snapshot."""
     if not isinstance(data, dict) or not isinstance(data.get("targets"), list):
         raise ValueError("registry must contain a targets array")
     targets = []

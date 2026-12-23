@@ -34,6 +34,7 @@ from hostinger_gateway import list_hostinger_accounts, plan_import
 from hostinger_api import binding_status, list_websites, diagnose_read_only_endpoints
 from browser_bridge import query_hpanel_worker
 from browser_extension_bridge import extension_inventory
+import inventory_controller
 
 HOST = os.environ["SHELL_SSH_HOST"]
 PORT = os.environ.get("SHELL_SSH_PORT", "22")
@@ -100,6 +101,26 @@ async def transport_health(request):
 def list_infrastructure_targets(environment: str = "", kind: str = "") -> dict:
     """Discover approved inventory entries; no scanning or network access."""
     return inventory_response(environment=environment, kind=kind)
+
+
+@server.tool()
+@fence_direct_call
+async def register_site_scope(target_id: str, site_id: str, environment: str,
+                              root: str, origin: str,
+                              management_source_scope_id: str = "") -> dict:
+    """Register one explicit site for readback; copy management only from an exact matching scope.
+
+    The site root and HTTPS origin are required. By default the new scope is
+    readback-only. An optional source scope copies its existing management
+    object verbatim and is accepted only on the same target/environment with
+    identical root and origin. The site itself is never changed.
+    """
+    return await inventory_controller.register_site_scope(
+        target_id, site_id, environment, root, origin, management_source_scope_id,
+        ssh_authenticator=probe_authenticated_ssh,
+        root_shell_runner=exec_root_shell,
+        readback_runner=scoped_remote_exec)
+
 
 @server.tool()
 @fence_direct_call

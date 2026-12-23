@@ -28,17 +28,21 @@ Separate MCP server with two distinct SSH routes. The primary `exec_root_shell` 
 Tool: `exec_root_shell(command: str, timeout_seconds: int = 60)`.
 Each invocation runs `bash -lc` as root on the configured host, using SSH without a pseudo-terminal. Output includes exit code, truncated stdout/stderr, and timeout result. **Calls do not preserve shell state between executions**; persistent interactive PTY support is a separate future capability. Timeout 1–300 seconds, maximum 256 KiB stdout and stderr.
 
+Tool: `register_site_scope(target_id, site_id, environment, root, origin, management_source_scope_id="")`.
+This publishes one explicit scope for an enrolled, non-root external SSH account after pinned-key authentication. `root` must be under `/home/<username>/...`; `origin` is an explicit HTTPS host. The default is readback-only. An optional management source is copied verbatim only from the same target and environment with exactly the same root and origin; no unrelated privileges or inferred site mappings are accepted. Publication updates the owner-managed inventory through a fixed root-shell program, using a shared stable lock, preflight hash check and atomic replacement. Manual publishers must also lock `.infrastructure-registry.lock` and never unlink it. This tool does not mutate WordPress or the site files. It verifies the registered root and reads `home`/`siteurl`; a mismatch is reported, not repaired. Unknown publication outcomes are not retried automatically and include a `request_id` for `get_job_batch` recovery.
+
 Tool: `remote_ssh_command(target_id: str, command: str, timeout_seconds: int = 60)`.
 This route is enabled by default for registered external SSH targets with a valid non-root account and usable pinned identity, except that it is denied in inventory and at dispatch for any target with an enrolled production readback scope. Production readback therefore does not enable or coexist with this general command route on that target. Elsewhere it passes the command as supplied, with no command filter. The command is limited to 4 KiB, timeout to 1–300 seconds, and combined stdout/stderr is bounded to 16 KiB in memory; stdout is returned. Effects are unclassified, and an unconfirmed result is not automatically retried. It never uses the primary root-shell identity.
 
 ## Risks and non-goals
 
 - Root commands may irreversibly modify the VPS, secrets and running workloads. Authentication is required even though the **command set is unrestricted**.
+- `register_site_scope` changes the privileged inventory and may grant pre-existing management capabilities when an exact source scope is explicitly supplied. It is behind the same OAuth boundary as root-shell; restrict OAuth identities to approved infrastructure operators.
 - The server has no command filter, no extra per-command confirmation layer, and does not provide a full interactive PTY in this initial implementation.
 - The dedicated root key enables passwordless high-privilege SSH. Protect it, monitor audit logs, revoke it immediately if compromised, and avoid deploying an unrestricted tool without a strict identity allowlist and explicit owner acceptance.
 - The host-key and credential mount mechanism must be tested on this Coolify version. Compose interpolates runtime secrets and may expose them in rendered configuration; no raw secret is committed here.
 - Python MCP SDK version is range-constrained to v2 but not digest-locked; pin a tested exact version and image digests before production.
-- No live-site write was performed while preparing this PR. The new code paths do not themselves authorize adding root credentials or granting production write scope.
+- Site registration does not write to WordPress or site files. Omitting `management_source_scope_id` keeps the new scope readback-only; supplying it intentionally copies the source site's already-enrolled management policy verbatim.
 
 ## Initial acceptance checks
 
