@@ -86,10 +86,14 @@ def origin_ok(value):
             and host_ok(host))
 
 
-def valid_root(value, username):
+def valid_root(value, username, target_id=None):
     if not isinstance(value, str) or len(value) > 1024 or "\x00" in value:
         return False
     parts = value.split("/")
+    if target_id == "hostinger-primary":
+        if len(parts) < 3 or parts[0] != "" or parts[1] != "opt":
+            return False
+        return all(PART.fullmatch(part) and part not in (".", "..") for part in parts[2:])
     if len(parts) < 4 or parts[0] != "" or parts[1:3] != ["home", username]:
         return False
     return all(PART.fullmatch(part) and part not in (".", "..") for part in parts[3:])
@@ -122,11 +126,15 @@ def main():
     source_scope_id = p.get("management_source_scope_id", "")
     expected_sha = p.get("expected_sha256")
     source_dir = p.get("registry_source_directory")
+    is_local_primary = target_id == "hostinger-primary"
+    username_ok = (username is None) if is_local_primary else (
+        isinstance(username, str) and bool(USER.fullmatch(username)) and username != "root"
+    )
     if (not isinstance(target_id, str) or not ID.fullmatch(target_id)
-            or not isinstance(username, str) or not USER.fullmatch(username) or username == "root"
+            or not username_ok
             or not isinstance(site_id, str) or not ID.fullmatch(site_id)
             or environment not in ("staging", "production")
-            or not valid_root(root, username)
+            or not valid_root(root, username, target_id=target_id)
             or not origin_ok(origin)
             or not isinstance(source_scope_id, str)
             or (source_scope_id and len(source_scope_id) > 200)
@@ -134,6 +142,8 @@ def main():
             or not isinstance(source_dir, str) or not os.path.isabs(source_dir)
             or os.path.normpath(source_dir) != source_dir or source_dir == "/"):
         reject("invalid_registration_request")
+    if is_local_primary and source_scope_id:
+        reject("local_target_readback_only")
 
     parent = os.lstat(source_dir)
     if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
@@ -179,7 +189,7 @@ def main():
             reject("target_missing_or_ambiguous")
         target = targets[0]
         if (target.get("kind") != "ssh" or target.get("enabled", True) is not True
-                or target.get("username") != username):
+                or (not is_local_primary and target.get("username") != username)):
             reject("target_not_enrolled_for_ssh")
         sites = target.get("readback_sites")
         if not isinstance(sites, list):
@@ -310,11 +320,16 @@ def _origin_is_valid(origin: object) -> bool:
         return False
 
 
-def _root_is_valid(root: object, username: str) -> bool:
+def _root_is_valid(root: object, username: str | None, *,
+                   local_primary: bool = False) -> bool:
     if not isinstance(root, str) or len(root) > 1024 or "\x00" in root:
         return False
     parts = root.split("/")
-    if len(parts) < 4 or parts[0] != "" or parts[1:3] != ["home", username]:
+    if local_primary:
+        if len(parts) < 3 or parts[0] != "" or parts[1] != "opt":
+            return False
+        return all(_PATH_PART.fullmatch(part) and part not in (".", "..") for part in parts[2:])
+    if not isinstance(username, str) or len(parts) < 4 or parts[0] != "" or parts[1:3] != ["home", username]:
         return False
     return all(_PATH_PART.fullmatch(part) and part not in (".", "..") for part in parts[3:])
 
@@ -369,8 +384,7 @@ def prepare_site_registration(target_id: str, site_id: str, environment: str,
     reject = lambda code: {"state": "REJECTED", "error": code, "mutation_performed": False}
     if not isinstance(target_id, str) or not registry.VALID_ID.fullmatch(target_id):
         return reject("invalid_target_id")
-    if target_id == "hostinger-primary":
-        return reject("external_ssh_target_required")
+    is_local_primary = target_id == "hostinger-primary"
     if not isinstance(site_id, str) or not registry.VALID_ID.fullmatch(site_id):
         return reject("invalid_site_id")
     if environment not in ("staging", "production"):
@@ -390,10 +404,13 @@ def prepare_site_registration(target_id: str, site_id: str, environment: str,
     target = targets[0]
     if target["kind"] != "ssh" or target["enabled"] is not True:
         return reject("target_not_enabled_ssh")
-    username = target.get("username")
-    if not isinstance(username, str) or not _USERNAME.fullmatch(username) or username == "root":
+    if is_local_primary and management_source_scope_id:
+        return reject("local_target_readback_only")
+    username = None if is_local_primary else target.get("username")
+    if not is_local_primary and (
+            not isinstance(username, str) or not _USERNAME.fullmatch(username) or username == "root"):
         return reject("target_nonroot_account_required")
-    if not _root_is_valid(root, username):
+    if not _root_is_valid(root, username, local_primary=is_local_primary):
         return reject("root_outside_target_webspace")
     if not _origin_is_valid(origin):
         return reject("invalid_https_origin")
@@ -402,7 +419,10 @@ def prepare_site_registration(target_id: str, site_id: str, environment: str,
         binding = registry.summarize_ssh_binding(target)
     except (OSError, ValueError, TypeError):
         return reject("target_binding_unavailable")
-    if (binding.get("status") != "identity_prepared_host_key_file_present"
+    if is_local_primary:
+        if binding.get("status") != "managed_by_existing_root_shell":
+            return reject("target_ssh_binding_not_ready")
+    elif (binding.get("status") != "identity_prepared_host_key_file_present"
             or binding.get("ssh_identity_present_mode_safe") is not True
             or binding.get("verified_host_key_pin_valid") is not True):
         return reject("target_ssh_binding_not_ready")
@@ -610,17 +630,18 @@ async def register_site_scope(target_id: str, site_id: str, environment: str,
     if plan["state"] == "REJECTED":
         return {"contract": "mad4b.inventory-site-registration.v1", **plan}
 
-    try:
-        authentication = await ssh_authenticator(target_id)
-    except Exception:
-        authentication = {}
-    if (not isinstance(authentication, dict)
-            or authentication.get("authenticated") is not True
-            or authentication.get("data_access_verified") is not True):
-        return {"contract": "mad4b.inventory-site-registration.v1",
-                "state": "REJECTED", "error": "target_ssh_authentication_failed",
-                "target_id": target_id, "scope_id": plan["scope_id"],
-                "mutation_performed": False}
+    if target_id != "hostinger-primary":
+        try:
+            authentication = await ssh_authenticator(target_id)
+        except Exception:
+            authentication = {}
+        if (not isinstance(authentication, dict)
+                or authentication.get("authenticated") is not True
+                or authentication.get("data_access_verified") is not True):
+            return {"contract": "mad4b.inventory-site-registration.v1",
+                    "state": "REJECTED", "error": "target_ssh_authentication_failed",
+                    "target_id": target_id, "scope_id": plan["scope_id"],
+                    "mutation_performed": False}
 
     mutation_performed = False
     request_id = ""

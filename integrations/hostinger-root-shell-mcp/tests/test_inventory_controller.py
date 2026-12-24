@@ -188,10 +188,68 @@ class InventoryControllerTests(unittest.TestCase):
                 self.assertEqual(result["state"], "REJECTED")
                 self.assertEqual(result["error"], "invalid_https_origin")
 
+    def test_local_primary_allows_readback_only_opt_sites_and_rejects_management_copy(self):
+        local_target = {
+            "id": "hostinger-primary",
+            "label": "Primary VPS",
+            "kind": "ssh",
+            "host": "187.7.76.129",
+            "port": 22,
+            "enabled": True,
+            "readback_sites": [],
+        }
+        self.write_inventory(local_target)
+        with patch.object(registry, "summarize_ssh_binding", return_value={
+                "status": "managed_by_existing_root_shell",
+                "authenticated": False,
+                "data_access_verified": False}):
+            plan = self.register_plan(
+                target_id="hostinger-primary",
+                site_id="wayfatours",
+                environment="production",
+                root="/opt/wayfa-rebuild-20261102/site-copy",
+                origin="https://wayfatours.com",
+            )
+            self.assertEqual(plan["state"], "PLAN_READY")
+            self.assertEqual(plan["scope_id"], "hostinger-primary:production:wayfatours")
+            self.assertTrue(plan["readback_enabled"])
+            self.assertFalse(plan["write_scope_enabled"])
+            self.assertFalse(plan["management_copied"])
+            self.assertIsNone(plan["payload"]["username"])
+
+            bad_root = self.register_plan(
+                target_id="hostinger-primary",
+                site_id="wayfatours",
+                environment="production",
+                root="/home/other/site",
+                origin="https://wayfatours.com",
+            )
+            self.assertEqual(bad_root["state"], "REJECTED")
+            self.assertEqual(bad_root["error"], "root_outside_target_webspace")
+
+            traversal = self.register_plan(
+                target_id="hostinger-primary",
+                site_id="wayfatours",
+                environment="production",
+                root="/opt/../etc",
+                origin="https://wayfatours.com",
+            )
+            self.assertEqual(traversal["state"], "REJECTED")
+            self.assertEqual(traversal["error"], "root_outside_target_webspace")
+
+            copy_attempt = self.register_plan(
+                target_id="hostinger-primary",
+                site_id="wayfatours",
+                environment="production",
+                root="/opt/wayfa-rebuild-20261102/site-copy",
+                origin="https://wayfatours.com",
+                source="hostinger-primary:production:existing",
+            )
+            self.assertEqual(copy_attempt["state"], "REJECTED")
+            self.assertEqual(copy_attempt["error"], "local_target_readback_only")
+
     def test_unknown_disabled_nonssh_and_root_targets_are_rejected(self):
         self.assertEqual(self.register_plan(target_id="missing")["error"], "target_not_enrolled")
-        self.assertEqual(self.register_plan(target_id="hostinger-primary")["error"],
-                         "external_ssh_target_required")
         self.write_inventory(self.target(enabled=False))
         self.assertEqual(self.register_plan()["error"], "target_not_enabled_ssh")
         self.write_inventory(self.target(kind="wordpress"))
