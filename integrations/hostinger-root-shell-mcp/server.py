@@ -27,6 +27,7 @@ from remote_transport import transfer_verified_local_artifact, remote_wordpress_
 from remote_transport import remote_ssh_command as external_ssh_command
 from remote_transport import remote_url_options_write as scoped_url_options_write
 from media_reconciliation import gallery_plan
+from artifact_maintenance import plan_artifact_maintenance, apply_artifact_maintenance
 from remote_transport import remote_wpcli as scoped_wpcli, remote_database_write as scoped_database_write
 from providers import check_reachability, check_https_api
 from sql_artifact_transport import execute_sql_artifact
@@ -192,6 +193,38 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
     template_meta_sha256, and registered inventories. Doctor/Profile are
     availability-gated; no free-form arguments or automatic package installs."""
     return await scoped_wpcli(target_id, scope_id, operation, post_id)
+
+
+@server.tool()
+@fence_direct_call
+async def remote_artifact_maintenance_plan(target_id: str, scope_id: str, policy: dict) -> dict:
+    """Discover dynamic maintenance candidates over an enrolled target's ssh_binding
+    and return a deterministic plan_sha256 without mutating the site."""
+    return await plan_artifact_maintenance(target_id, scope_id, policy)
+
+
+@server.tool()
+@fence_direct_call
+async def remote_artifact_maintenance_apply(
+    target_id: str,
+    scope_id: str,
+    policy: dict,
+    expected_plan_sha256: str,
+    selected_names: list[str],
+    action: str,
+    quarantine_dir: str = "",
+) -> dict:
+    """Apply CAS-verified dynamic artifact maintenance (remove/quarantine) using the
+    enrolled target's ssh_binding with automatic post-action readback."""
+    return await apply_artifact_maintenance(
+        target_id,
+        scope_id,
+        policy,
+        expected_plan_sha256=expected_plan_sha256,
+        selected_names=selected_names,
+        action=action,
+        quarantine_dir=quarantine_dir,
+    )
 
 
 @server.tool()

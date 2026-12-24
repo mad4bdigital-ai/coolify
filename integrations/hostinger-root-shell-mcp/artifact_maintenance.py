@@ -249,3 +249,96 @@ def build_execute_command(
         "print(json.dumps({'action':spec['action'],'applied':done},separators=(',',':')))"
     )
     return f"python3 -c {shlex.quote(helper)} {shlex.quote(spec_json)}"
+
+
+def mark_active_conflicts(candidates: list[dict[str, Any]], active_names: set[str]) -> list[dict[str, Any]]:
+    marked = []
+    for item in candidates:
+        name = str(item["name"])
+        conflict = name in active_names
+        marked.append({**item, "active_conflict": conflict})
+    return marked
+
+
+async def plan_artifact_maintenance(target_id: str, scope_id: str, policy: dict[str, Any]) -> dict[str, Any]:
+    """Read-only dynamic discovery + plan_sha256 using the target's enrolled ssh_binding."""
+    from remote_transport import assert_scope, remote_wpcli, ssh
+
+    validated = validate_policy(policy)
+    target, scope = resolve_enrolled_scope(target_id, scope_id)
+    root = await assert_scope(target, scope, verify_home=False)
+    discover_cmd = build_discover_command(root, validated)
+    code, stdout, stderr = await ssh(target, discover_cmd)
+    if code != 0:
+        raise RuntimeError(f"artifact_discover_failed:{code}:{(stderr or stdout)[:200]}")
+    payload = json.loads(stdout)
+    candidates = list(payload.get("candidates", []))
+    active_names: set[str] = set()
+    if validated["exclude_active_counterpart"] and validated["relative_dir"] == "wp-content/plugins":
+        inv = await remote_wpcli(target_id, scope_id, "plugin_inventory")
+        for row in inv.get("result", []):
+            if isinstance(row, dict) and row.get("status") == "active" and isinstance(row.get("name"), str):
+                active_names.add(row["name"])
+    candidates = mark_active_conflicts(candidates, active_names)
+    plan_sha = compute_plan_sha256(
+        target_id=target_id, scope_id=scope_id, policy=validated, candidates=candidates
+    )
+    return {
+        "contract": "mad4b.artifact-maintenance-plan.v1",
+        "target_id": target_id,
+        "scope_id": scope_id,
+        "policy": validated,
+        "candidates": candidates,
+        "plan_sha256": plan_sha,
+        "mutation_performed": False,
+    }
+
+
+async def apply_artifact_maintenance(
+    target_id: str,
+    scope_id: str,
+    policy: dict[str, Any],
+    *,
+    expected_plan_sha256: str,
+    selected_names: list[str],
+    action: str,
+    quarantine_dir: str = "",
+) -> dict[str, Any]:
+    """CAS-verified dynamic artifact maintenance with automatic post-action readback."""
+    from remote_transport import assert_scope, ssh
+
+    plan = await plan_artifact_maintenance(target_id, scope_id, policy)
+    selected = verify_plan_selection(
+        target_id=target_id,
+        scope_id=scope_id,
+        policy=plan["policy"],
+        candidates=plan["candidates"],
+        expected_plan_sha256=expected_plan_sha256,
+        selected_names=selected_names,
+        action=action,
+    )
+    target, scope = resolve_enrolled_scope(target_id, scope_id)
+    root = await assert_scope(target, scope, verify_home=False)
+    exec_cmd = build_execute_command(
+        root,
+        plan["policy"],
+        selected,
+        action=action,
+        quarantine_dir=quarantine_dir or None,
+    )
+    code, stdout, stderr = await ssh(target, exec_cmd)
+    if code != 0:
+        raise RuntimeError(f"artifact_execute_failed:{code}:{(stderr or stdout)[:200]}")
+    result = json.loads(stdout)
+    readback = await plan_artifact_maintenance(target_id, scope_id, plan["policy"])
+    return {
+        "contract": "mad4b.artifact-maintenance-receipt.v1",
+        "target_id": target_id,
+        "scope_id": scope_id,
+        "action": action,
+        "verified_plan_sha256": expected_plan_sha256,
+        "applied": result.get("applied", []),
+        "remaining_candidates": readback["candidates"],
+        "remaining_plan_sha256": readback["plan_sha256"],
+        "mutation_performed": bool(result.get("applied")),
+    }
