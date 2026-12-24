@@ -199,12 +199,42 @@ async def save_database_backup(target, wp, scope_id):
 READBACK_OPERATION_REGISTRY = {}
 
 
-def register_readback(name, family, parameters=(), *, kind=None):
+def register_readback(name, family, parameters=(), *, kind=None, scope=None,
+                      direct_only=False, timeout_seconds=None, max_output_bytes=8192,
+                      full_bootstrap=False, include_scope_origin=False,
+                      diagnostic_kind=None, command_name=None):
+    if family not in ("simple", "wpcli", "inventory"):
+        raise ValueError("invalid_readback_family")
+    if scope is None:
+        scope = "readback" if family == "simple" else "managed"
+    if scope not in ("readback", "managed"):
+        raise ValueError("invalid_readback_scope")
+    if (type(direct_only) is not bool or type(full_bootstrap) is not bool
+            or type(include_scope_origin) is not bool):
+        raise ValueError("invalid_readback_metadata")
+    if timeout_seconds is not None and (type(timeout_seconds) is not int
+                                        or not 1 <= timeout_seconds <= 86400):
+        raise ValueError("invalid_readback_timeout")
+    if type(max_output_bytes) is not int or not 1 <= max_output_bytes <= 1024 * 1024:
+        raise ValueError("invalid_readback_output_limit")
+    if diagnostic_kind is None:
+        if command_name is not None:
+            raise ValueError("invalid_readback_diagnostic")
+    elif (family != "wpcli" or diagnostic_kind not in
+          ("doctor_check", "doctor_list", "profile")
+          or command_name not in ("doctor", "profile")):
+        raise ValueError("invalid_readback_diagnostic")
+
     def register(handler):
         if name in READBACK_OPERATION_REGISTRY:
             raise ValueError("duplicate_readback_operation")
         READBACK_OPERATION_REGISTRY[name] = {
             "family": family, "parameters": parameters, "handler": handler, "kind": kind,
+            "scope": scope, "direct_only": direct_only,
+            "timeout_seconds": timeout_seconds, "max_output_bytes": max_output_bytes,
+            "full_bootstrap": full_bootstrap,
+            "include_scope_origin": include_scope_origin,
+            "diagnostic_kind": diagnostic_kind, "command_name": command_name,
         }
         return handler
     return register
@@ -239,14 +269,69 @@ def _file_sha256_command(scope, root, filename):
     return "sha256sum " + shlex.quote(upload_dir(scope) + "/" + filename)
 
 
-@register_readback("core_version", "wpcli")
+@register_readback("core_version", "wpcli", scope="readback")
 def _core_version_command(wp, post_id):
     return wp + " core version"
 
 
-@register_readback("plugin_inventory", "wpcli")
+@register_readback("plugin_inventory", "wpcli", scope="readback", direct_only=True,
+                   max_output_bytes=32768)
 def _plugin_inventory_command(wp, post_id):
     return wp + " plugin list --fields=name,status,version --format=json"
+
+
+def _wpcli_diagnostic_command(wp, command_name, command):
+    # The status envelope preserves doctor findings even when its exit status
+    # is 1, without accepting caller-provided shell or WP-CLI arguments.
+    return ("if " + wp + " cli has-command " + shlex.quote(command_name)
+            + " >/dev/null 2>&1; then if " + command
+            + "; then _mad4b_wpcli_status=0; else _mad4b_wpcli_status=$?; fi; "
+            + "printf '\\nMAD4B_DIAG_EXIT_CODE:%s:END\\n' \"$_mad4b_wpcli_status\"; "
+            + "else printf 'MAD4B_DIAG_UNAVAILABLE:" + command_name + ":END\\n'; fi")
+
+
+@register_readback("doctor_check", "wpcli", scope="readback", timeout_seconds=120,
+                   max_output_bytes=65536, include_scope_origin=True,
+                   diagnostic_kind="doctor_check",
+                   command_name="doctor")
+def _doctor_check_command(wp, post_id):
+    return _wpcli_diagnostic_command(
+        wp, "doctor", wp + " doctor check --all --format=json")
+
+
+@register_readback("doctor_list", "wpcli", scope="readback", timeout_seconds=60,
+                   max_output_bytes=32768, include_scope_origin=True,
+                   diagnostic_kind="doctor_list", command_name="doctor")
+def _doctor_list_command(wp, post_id):
+    return _wpcli_diagnostic_command(wp, "doctor", wp + " doctor list --format=json")
+
+
+@register_readback("profile_stage", "wpcli", scope="readback", timeout_seconds=180,
+                   max_output_bytes=65536, full_bootstrap=True,
+                   include_scope_origin=True, diagnostic_kind="profile",
+                   command_name="profile")
+def _profile_stage_command(wp, post_id):
+    return _wpcli_diagnostic_command(
+        wp, "profile", wp + " profile stage --fields=stage,time,cache_ratio --format=json")
+
+
+@register_readback("profile_bootstrap", "wpcli", scope="readback", timeout_seconds=180,
+                   max_output_bytes=65536, full_bootstrap=True,
+                   include_scope_origin=True, diagnostic_kind="profile",
+                   command_name="profile")
+def _profile_bootstrap_command(wp, post_id):
+    return _wpcli_diagnostic_command(
+        wp, "profile", wp + " profile stage bootstrap --spotlight "
+        "--fields=hook,time,cache_ratio --format=json")
+
+
+@register_readback("profile_hooks", "wpcli", scope="readback", timeout_seconds=240,
+                   max_output_bytes=65536, full_bootstrap=True,
+                   include_scope_origin=True, diagnostic_kind="profile",
+                   command_name="profile")
+def _profile_hooks_command(wp, post_id):
+    return _wpcli_diagnostic_command(
+        wp, "profile", wp + " profile hook --all --spotlight --format=json")
 
 
 @register_readback("template_meta_sha256", "wpcli", ("post_id",))
@@ -334,8 +419,12 @@ SIMPLE_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION
                                       if spec["family"] == "simple")
 WPCLI_READBACK_OPERATIONS = frozenset(name for name, spec in READBACK_OPERATION_REGISTRY.items()
                                      if spec["family"] == "wpcli")
-READBACK_ONLY_WPCLI_OPERATIONS = frozenset({"core_version", "plugin_inventory"})
-DIRECT_ONLY_WPCLI_OPERATIONS = frozenset({"plugin_inventory"})
+READBACK_ONLY_WPCLI_OPERATIONS = frozenset(
+    name for name, spec in READBACK_OPERATION_REGISTRY.items()
+    if spec["family"] == "wpcli" and spec["scope"] == "readback")
+DIRECT_ONLY_WPCLI_OPERATIONS = frozenset(
+    name for name, spec in READBACK_OPERATION_REGISTRY.items()
+    if spec["family"] == "wpcli" and spec["direct_only"])
 DURABLE_READBACK_OPERATIONS = SIMPLE_READBACK_OPERATIONS | (WPCLI_READBACK_OPERATIONS - DIRECT_ONLY_WPCLI_OPERATIONS)
 INVENTORY_OPERATIONS = {name: spec["kind"] for name, spec in READBACK_OPERATION_REGISTRY.items()
                         if spec["family"] == "inventory"}
@@ -346,6 +435,101 @@ def readback_operation_spec(operation):
     if spec is None:
         raise ValueError("operation_not_allowed")
     return spec
+
+
+def _wpcli_readback_base(root, scope, operation):
+    spec = readback_operation_spec(operation)
+    parts = ["wp"]
+    if not spec["full_bootstrap"]:
+        parts.extend(("--skip-plugins", "--skip-themes"))
+    parts.append("--path=" + shlex.quote(root))
+    if spec["include_scope_origin"]:
+        origin = scope.get("origin")
+        if not isinstance(origin, str) or not origin:
+            raise ValueError("scope_origin_unavailable")
+        parts.append("--url=" + shlex.quote(origin))
+    return " ".join(parts)
+
+
+def _diagnostic_text(value, maximum):
+    return (type(value) is str and len(value) <= maximum
+            and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+
+def _validate_profile_report(value):
+    if type(value) not in (list, dict):
+        raise ValueError("invalid_profile_response")
+
+    def visit(node, depth=0):
+        if depth > 8:
+            raise ValueError("invalid_profile_response")
+        if type(node) is dict:
+            if len(node) > 128:
+                raise ValueError("invalid_profile_response")
+            for key, child in node.items():
+                if not _diagnostic_text(key, 128):
+                    raise ValueError("invalid_profile_response")
+                visit(child, depth + 1)
+        elif type(node) is list:
+            if len(node) > 1024:
+                raise ValueError("invalid_profile_response")
+            for child in node:
+                visit(child, depth + 1)
+        elif type(node) is str:
+            if not _diagnostic_text(node, 4096):
+                raise ValueError("invalid_profile_response")
+        elif type(node) is float:
+            if not math.isfinite(node):
+                raise ValueError("invalid_profile_response")
+        elif type(node) not in (int, bool, type(None)):
+            raise ValueError("invalid_profile_response")
+    visit(value)
+
+
+def _diagnostic_json(payload):
+    def reject_constant(_value):
+        raise ValueError("invalid_diagnostic_json")
+    try:
+        return json.loads(payload, parse_constant=reject_constant)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("invalid_diagnostic_json") from None
+
+
+def _diagnostic_result(spec, output):
+    if type(output) is not str:
+        raise ValueError("invalid_wpcli_diagnostic_envelope")
+    command_name = spec["command_name"]
+    unavailable = "MAD4B_DIAG_UNAVAILABLE:" + command_name + ":END"
+    if output == unavailable:
+        return {"available": False, "command": command_name}
+    payload, marker, exit_text = output.rpartition("\nMAD4B_DIAG_EXIT_CODE:")
+    match = re.fullmatch(r"([0-9]{1,3}):END", exit_text) if marker else None
+    if not match:
+        raise ValueError("invalid_wpcli_diagnostic_envelope")
+    exit_code = int(match.group(1))
+    if exit_code > 255:
+        raise ValueError("invalid_wpcli_diagnostic_envelope")
+    report = _diagnostic_json(payload.strip())
+    kind = spec["diagnostic_kind"]
+    if kind == "doctor_check":
+        if (type(report) is not list or len(report) > 128
+                or any(type(row) is not dict or set(row) != {"name", "status", "message"}
+                       or not _diagnostic_text(row["name"], 128)
+                       or row["status"] not in ("success", "warning", "error")
+                       or not _diagnostic_text(row["message"], 4096)
+                       for row in report)):
+            raise ValueError("invalid_doctor_check_response")
+        return {"available": True, "exit_code": exit_code, "checks": report}
+    if kind == "doctor_list":
+        if (type(report) is not list or len(report) > 256
+                or any(type(row) is not dict or set(row) != {"name", "description"}
+                       or not _diagnostic_text(row["name"], 128)
+                       or not _diagnostic_text(row["description"], 2048)
+                       for row in report)):
+            raise ValueError("invalid_doctor_list_response")
+        return {"available": True, "exit_code": exit_code, "checks": report}
+    _validate_profile_report(report)
+    return {"available": True, "exit_code": exit_code, "report": report}
 
 
 def validate_readback_timeout(value):
@@ -375,8 +559,9 @@ def readback_timeout_policy():
 
 
 def resolve_readback_timeout(operation, policy, *, requested=None, batch_default=None, observations=(), expected_payload_bytes=None):
-    family = readback_operation_spec(operation)["family"]
-    fallback = 3600 if family == "inventory" else REMOTE_SECONDS
+    spec = readback_operation_spec(operation)
+    family = spec["family"]
+    fallback = 3600 if family == "inventory" else (spec["timeout_seconds"] or REMOTE_SECONDS)
     for value in (requested, batch_default, policy.get("operations", {}).get(operation),
                   policy.get("families", {}).get(family), policy.get("default")):
         if value is not None:
@@ -385,7 +570,8 @@ def resolve_readback_timeout(operation, policy, *, requested=None, batch_default
     # compatibility defaults remain the cold-start fallback. A conservative
     # margin covers ordinary variation; this is not a workload guarantee.
     if policy.get("adaptive", True) and len(observations) >= 3:
-        floor = 120 if family == "inventory" else REMOTE_SECONDS
+        floor = 120 if family == "inventory" else max(
+            REMOTE_SECONDS, spec["timeout_seconds"] or REMOTE_SECONDS)
         durations = [sample["elapsed_seconds"] if isinstance(sample, dict) else sample
                      for sample in observations]
         estimate = max(durations)
@@ -511,7 +697,7 @@ async def prepare_durable_readback(target_id, scope_id, operation, filename="", 
         else:
             target, scope = scope_for(target_id, scope_id, managed=True)
             root = await assert_scope(target, scope)
-        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        wp = _wpcli_readback_base(root, scope, operation)
         command = _wpcli_readback_command(wp, operation, post_id)
     else:
         if type(post_id) is not int or post_id != 0:
@@ -523,9 +709,10 @@ async def prepare_durable_readback(target_id, scope_id, operation, filename="", 
             root = await assert_scope(target, scope)
         command = _simple_readback_command(scope, root, operation, filename)
     opts, destination = ssh_args(target)
+    timeout_seconds = resolve_readback_timeout(operation, readback_timeout_policy())
     return {"argv": ["ssh", "-F", "/dev/null", "-T", "-p", str(target["port"] or 22),
                      *opts, destination, command],
-            "timeout_seconds": REMOTE_SECONDS, "key_name": target_id, "private_home": True}
+            "timeout_seconds": timeout_seconds, "key_name": target_id, "private_home": True}
 
 
 async def remote_exec(target_id: str, scope_id: str, operation: str, filename: str = "") -> dict:
@@ -986,18 +1173,36 @@ def validate_inventory_operation(operation, post_id):
         raise ValueError("invalid_cursor")
 
 
+async def _run_registered_diagnostic(target, scope, root, operation, *, stop_check=None, deadline=None):
+    spec = readback_operation_spec(operation)
+    wp = _wpcli_readback_base(root, scope, operation)
+    command = _wpcli_readback_command(wp, operation, 0)
+    timeout_seconds = resolve_readback_timeout(operation, readback_timeout_policy())
+    if deadline is not None:
+        timeout_seconds = min(timeout_seconds, remaining_readback_budget(deadline))
+    if stop_check is not None:
+        stop_check()
+    output = await ssh(target, command, max_output=spec["max_output_bytes"],
+                       timeout_seconds=timeout_seconds)
+    if stop_check is not None:
+        stop_check()
+    return _diagnostic_result(spec, output)
+
+
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0, *, stop_check=None, deadline=None, measurement=None) -> dict:
-    """Read bounded site metadata or managed content inventories; no arbitrary CLI arguments."""
+    """Run one registered site-scoped WP-CLI readback; no arbitrary CLI arguments."""
     contract = "mad4b.registry-remote-wpcli.v1"
     kinds = INVENTORY_OPERATIONS
     try:
-        if operation not in ("core_version", "plugin_inventory", "template_meta_sha256", *kinds):
+        if (not isinstance(operation, str)
+                or operation not in WPCLI_READBACK_OPERATIONS and operation not in kinds):
             raise ValueError("operation_not_allowed")
-        if operation in kinds:
+        spec = readback_operation_spec(operation)
+        if spec["family"] == "inventory":
             validate_inventory_operation(operation, post_id)
-        if operation in WPCLI_READBACK_OPERATIONS:
+        else:
             _validate_wpcli_readback(operation, post_id)
-        readback_only = operation in READBACK_ONLY_WPCLI_OPERATIONS
+        readback_only = spec["scope"] == "readback"
         if readback_only:
             target, scope = scope_for(target_id, scope_id, readback=True)
         else:
@@ -1013,8 +1218,14 @@ async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: i
         else:
             root = await assert_scope(target, scope, **scope_options)
         scope_seconds = time.monotonic() - scope_started
-        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-        if operation == "core_version":
+        if spec["family"] == "wpcli":
+            wp = _wpcli_readback_base(root, scope, operation)
+        else:
+            wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+        if spec["diagnostic_kind"] is not None:
+            result = await _run_registered_diagnostic(
+                target, scope, root, operation, stop_check=stop_check, deadline=deadline)
+        elif operation == "core_version":
             result = await ssh(target, _wpcli_readback_command(wp, operation, post_id))
             if not re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", result):
                 raise ValueError("unexpected_version")

@@ -187,7 +187,10 @@ async def remote_exec(target_id: str, scope_id: str, operation: str, filename: s
 @server.tool()
 @fence_direct_call
 async def remote_wpcli(target_id: str, scope_id: str, operation: str, post_id: int = 0) -> dict:
-    """Read core_version or direct-only plugin_inventory on readback scopes, or managed content data; no arbitrary CLI arguments."""
+    """Read only registered WP-CLI operations: core_version, plugin_inventory,
+    doctor_check, doctor_list, profile_stage, profile_bootstrap, profile_hooks,
+    template_meta_sha256, and registered inventories. Doctor/Profile are
+    availability-gated; no free-form arguments or automatic package installs."""
     return await scoped_wpcli(target_id, scope_id, operation, post_id)
 
 

@@ -216,6 +216,128 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason"], "invalid_plugin_inventory")
         self.assertFalse(result["mutation_performed"])
 
+    async def test_doctor_check_is_fixed_readback_and_preserves_check_exit_status(self):
+        import json
+        import remote_transport as transport
+        scope_id = TARGET + ":production:allroyalegypt"
+        origin = "https://www.allroyalegypt.com"
+        target = {"id": TARGET}
+        scope = {"root": ROOT.removesuffix("/staging"), "origin": origin,
+                 "environment": "production"}
+        checks = [{"name": "autoload-options-size", "status": "warning",
+                   "message": "Autoloaded options exceed the configured threshold."}]
+        output = json.dumps(checks) + "\nMAD4B_DIAG_EXIT_CODE:1:END"
+        with patch("remote_transport.scope_for", return_value=(target, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=scope["root"])) as check, \
+             patch("remote_transport.ssh", new=AsyncMock(return_value=output)) as ssh:
+            result = await transport.remote_wpcli(TARGET, scope_id, "doctor_check")
+
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(result["result"], {"available": True, "exit_code": 1, "checks": checks})
+        self.assertFalse(result["mutation_performed"])
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        command = ssh.await_args.args[1]
+        self.assertIn("cli has-command doctor", command)
+        self.assertIn("doctor check --all --format=json", command)
+        self.assertIn("--url=" + origin, command)
+        self.assertIn("--skip-plugins --skip-themes", command)
+        self.assertNotIn("package install", command)
+        self.assertEqual(ssh.await_args.kwargs["timeout_seconds"], 120)
+        self.assertEqual(ssh.await_args.kwargs["max_output"], 65536)
+
+    async def test_doctor_check_reports_missing_package_without_installing_it(self):
+        import remote_transport as transport
+        scope_id = TARGET + ":production:allroyalegypt"
+        scope = {"root": ROOT.removesuffix("/staging"),
+                 "origin": "https://www.allroyalegypt.com", "environment": "production"}
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=scope["root"])), \
+             patch("remote_transport.ssh", new=AsyncMock(
+                 return_value="MAD4B_DIAG_UNAVAILABLE:doctor:END")) as ssh:
+            result = await transport.remote_wpcli(TARGET, scope_id, "doctor_check")
+
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(result["result"], {"available": False, "command": "doctor"})
+        self.assertNotIn("package install", ssh.await_args.args[1])
+
+    async def test_remote_wpcli_rejects_shell_like_operation_before_scope_or_ssh(self):
+        import remote_transport as transport
+        with patch("remote_transport.scope_for") as resolve, \
+             patch("remote_transport.ssh", new=AsyncMock()) as ssh:
+            result = await transport.remote_wpcli(
+                TARGET, SCOPE, "profile eval touch /tmp/should-not-run")
+
+        self.assertEqual(result["state"], "DENIED")
+        self.assertEqual(result["reason"], "operation_not_allowed")
+        resolve.assert_not_called()
+        ssh.assert_not_awaited()
+
+    async def test_profile_stage_uses_registered_origin_full_bootstrap_and_bounded_output(self):
+        import json
+        import remote_transport as transport
+        scope_id = TARGET + ":production:allroyalegypt"
+        origin = "https://www.allroyalegypt.com"
+        root = ROOT.removesuffix("/staging")
+        scope = {"root": root, "origin": origin, "environment": "production"}
+        report = [{"stage": "bootstrap", "time": "0.8s", "cache_ratio": "93.21%"}]
+        output = json.dumps(report) + "\nMAD4B_DIAG_EXIT_CODE:0:END"
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=root)) as check, \
+             patch("remote_transport.ssh", new=AsyncMock(return_value=output)) as ssh:
+            result = await transport.remote_wpcli(TARGET, scope_id, "profile_stage")
+
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(result["result"], {"available": True, "exit_code": 0, "report": report})
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with({"id": TARGET}, scope, verify_home=False)
+        command = ssh.await_args.args[1]
+        self.assertIn("cli has-command profile", command)
+        self.assertIn("profile stage --fields=stage,time,cache_ratio --format=json", command)
+        self.assertIn("--url=" + origin, command)
+        self.assertNotIn("--skip-plugins", command)
+        self.assertNotIn("--skip-themes", command)
+        self.assertEqual(ssh.await_args.kwargs["timeout_seconds"], 180)
+        self.assertEqual(ssh.await_args.kwargs["max_output"], 65536)
+
+    async def test_profile_hooks_uses_fixed_all_hooks_operation_and_duration_cap(self):
+        import json
+        import remote_transport as transport
+        scope_id = TARGET + ":production:allroyalegypt"
+        origin = "https://www.allroyalegypt.com"
+        root = ROOT.removesuffix("/staging")
+        scope = {"root": root, "origin": origin, "environment": "production"}
+        output = json.dumps([]) + "\nMAD4B_DIAG_EXIT_CODE:0:END"
+        with patch("remote_transport.scope_for", return_value=({"id": TARGET}, scope)), \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=root)), \
+             patch("remote_transport.ssh", new=AsyncMock(return_value=output)) as ssh:
+            result = await transport.remote_wpcli(TARGET, scope_id, "profile_hooks")
+
+        self.assertEqual(result["state"], "VERIFIED")
+        self.assertEqual(result["result"], {"available": True, "exit_code": 0, "report": []})
+        command = ssh.await_args.args[1]
+        self.assertIn("profile hook --all --spotlight --format=json", command)
+        self.assertIn("--url=" + origin, command)
+        self.assertEqual(ssh.await_args.kwargs["timeout_seconds"], 240)
+
+    async def test_durable_profile_stage_uses_registered_readback_scope_and_timeout(self):
+        import remote_transport as transport
+        scope_id = TARGET + ":production:allroyalegypt"
+        root = ROOT.removesuffix("/staging")
+        scope = {"root": root, "origin": "https://www.allroyalegypt.com",
+                 "environment": "production"}
+        target = {"id": TARGET, "port": 65002}
+        with patch("remote_transport.scope_for", return_value=(target, scope)) as resolve, \
+             patch("remote_transport.assert_scope", new=AsyncMock(return_value=root)) as check, \
+             patch("remote_transport.ssh_args", return_value=([], "hostuser@example.test")):
+            prepared = await transport.prepare_durable_readback(TARGET, scope_id, "profile_stage")
+
+        resolve.assert_called_once_with(TARGET, scope_id, readback=True)
+        check.assert_awaited_once_with(target, scope, verify_home=False)
+        self.assertEqual(prepared["timeout_seconds"], 180)
+        self.assertIn("--url=https://www.allroyalegypt.com", prepared["argv"][-1])
+        self.assertNotIn("--skip-plugins", prepared["argv"][-1])
+
     async def test_durable_core_version_preparation_uses_readback_scope(self):
         import remote_transport as transport
         production_root = ROOT.removesuffix("/staging")

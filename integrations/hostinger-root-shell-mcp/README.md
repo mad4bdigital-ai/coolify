@@ -25,6 +25,11 @@ Separate MCP server with two distinct SSH routes. The primary `exec_root_shell` 
 
 ## Commands
 
+Tool: `remote_wpcli(target_id, scope_id, operation, post_id=0)`.
+This tool accepts only operations registered in the local readback catalog; it never accepts a shell command, arbitrary WP-CLI arguments, target path, or package-install request. Current diagnostics are `doctor_check` (all default Doctor checks), `doctor_list`, `profile_stage` (all request stages), `profile_bootstrap` (bootstrap hook timings), and `profile_hooks` (all hook callbacks). Doctor/Profile are checked with `wp cli has-command` and reported as unavailable when their package is absent; the tool never installs packages. The enrolled scope supplies the WordPress root and origin. Direct-call output is capped at 32–64 KiB; durable jobs use the existing bounded job-output policy. Operation timeout defaults are 60–240 seconds and are listed by `get_readback_operation_catalog`. New fixed operations belong in `remote_transport.py`'s `READBACK_OPERATION_REGISTRY`, with scope, timeout, output, and command construction reviewed together, then described and tested here and in the MCP tool contract.
+
+`profile_*` operations intentionally load active plugins and the theme so their timings are meaningful. Although the tool itself performs no explicit write, site-specific plugin/theme hooks may have side effects during WordPress bootstrap; use only for an authorized scope and account for that risk, especially on production.
+
 Tool: `exec_root_shell(command: str, timeout_seconds: int = 60)`.
 Each invocation runs `bash -lc` as root on the configured host, using SSH without a pseudo-terminal. Output includes exit code, truncated stdout/stderr, and timeout result. **Calls do not preserve shell state between executions**; persistent interactive PTY support is a separate future capability. Timeout 1–300 seconds, maximum 256 KiB stdout and stderr.
 

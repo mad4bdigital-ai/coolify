@@ -163,11 +163,35 @@ class ReadbackAdapterTests(unittest.IsolatedAsyncioTestCase):
         scopes = {item["operation"]: item["scope"] for item in catalog["operations"]}
 
         self.assertEqual(scopes["core_version"], "readback")
+        self.assertEqual(scopes["doctor_check"], "readback")
+        self.assertEqual(scopes["profile_stage"], "readback")
         self.assertEqual(scopes["site_url_options"], "readback")
         self.assertEqual(scopes["template_meta_sha256"], "managed")
         self.assertEqual(scopes["query_inventory"], "managed")
         self.assertNotIn("plugin_inventory", scopes)
         self.assertFalse(catalog["mutation_performed"])
+
+    def test_diagnostic_wpcli_operations_are_durable_without_extra_input(self):
+        from remote_transport import list_readback_operations
+        with patch("remote_transport.readback_timeout_policy", return_value={"adaptive": False}):
+            catalog = list_readback_operations()
+        entries = {item["operation"]: item for item in catalog["operations"]}
+        for operation, timeout in (("doctor_check", 120), ("doctor_list", 60),
+                                   ("profile_stage", 180), ("profile_bootstrap", 180),
+                                   ("profile_hooks", 240)):
+            with self.subTest(operation=operation):
+                self.assertTrue(adapter.is_registered_durable_readback(operation))
+                self.assertIn(operation, entries)
+                self.assertEqual(entries[operation]["parameters"], [])
+                self.assertEqual(entries[operation]["scope"], "readback")
+                self.assertEqual(entries[operation]["default_timeout_seconds"], timeout)
+                request = {"target_id": "fixture", "scope_id": "fixture:site",
+                           "operation": operation}
+                inspected = adapter.inspect_readback_request_contract(request)
+                self.assertEqual(inspected["state"], "CONTRACT_SHAPE_VALIDATED")
+                self.assertEqual(inspected["registered_contract"]["parameters"], [])
+                self.assertEqual(adapter.inspect_readback_request_contract(
+                    {**request, "command": "arbitrary"})["reason"], "invalid_readback_item")
 
     def test_inspector_validates_core_version_and_rejects_direct_only_plugin_batch(self):
         request = {"target_id": "fixture", "scope_id": "fixture:site",
