@@ -110,6 +110,24 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(targets["hosting-3"]["ssh_command_enabled"])
         self.assertFalse(targets["hostinger-primary"]["ssh_command_enabled"])
 
+    def test_production_plugin_deploy_enabled_forwarded_without_unlocking_ssh(self):
+        site = {"id": "allroyalegypt", "environment": "production",
+                "root": "/srv/allroyalegypt", "origin": "https://www.allroyalegypt.com"}
+        self.write([
+            self.entry(id="hosting-2", username="hostuser", readback_sites=[site],
+                       production_plugin_deploy_enabled=True),
+            self.entry(id="hosting-4", username="hostuser", readback_sites=[site],
+                       production_plugin_deploy_enabled="true"),
+        ])
+        loaded = {t["id"]: t for t in registry.load_registry()["targets"]}
+        self.assertTrue(loaded["hosting-2"]["production_plugin_deploy_enabled"])
+        self.assertFalse(loaded["hosting-4"]["production_plugin_deploy_enabled"])
+        with patch.object(registry, "summarize_ssh_binding", return_value={
+                "status": "identity_prepared_host_key_file_present"}):
+            targets = {t["id"]: t for t in registry.list_targets()["targets"]}
+        self.assertFalse(targets["hosting-2"]["ssh_command_enabled"])
+        self.assertFalse(targets["hosting-4"]["ssh_command_enabled"])
+
     def test_url_option_write_permission_must_be_boolean(self):
         site = {"id": "shop", "environment": "production", "root": "/srv/shop",
                 "origin": "https://shop.example", "management": {

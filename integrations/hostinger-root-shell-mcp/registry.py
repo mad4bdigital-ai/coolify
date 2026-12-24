@@ -196,6 +196,7 @@ def load_registry_data(data: object) -> dict:
             "username": validate_username(item.get("username")),
             "enabled": item.get("enabled", True) is True,
             "staging_backup_enabled": kind == "ssh" and item.get("staging_backup_enabled") is True,
+            "production_plugin_deploy_enabled": kind == "ssh" and item.get("production_plugin_deploy_enabled") is True,
             # Owner-provisioned, exact single-resource SQL enrollment; default deny.
             "staging_sql_job": validate_sql_job(item.get("staging_sql_job")) if kind == "ssh" else None,
             "staging_sql_artifact_job": validate_sql_artifact_job(item.get("staging_sql_artifact_job")) if kind == "ssh" else None,
