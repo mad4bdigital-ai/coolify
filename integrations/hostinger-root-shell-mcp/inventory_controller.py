@@ -142,8 +142,6 @@ def main():
             or not isinstance(source_dir, str) or not os.path.isabs(source_dir)
             or os.path.normpath(source_dir) != source_dir or source_dir == "/"):
         reject("invalid_registration_request")
-    if is_local_primary and source_scope_id:
-        reject("local_target_readback_only")
 
     parent = os.lstat(source_dir)
     if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
@@ -404,8 +402,6 @@ def prepare_site_registration(target_id: str, site_id: str, environment: str,
     target = targets[0]
     if target["kind"] != "ssh" or target["enabled"] is not True:
         return reject("target_not_enabled_ssh")
-    if is_local_primary and management_source_scope_id:
-        return reject("local_target_readback_only")
     username = None if is_local_primary else target.get("username")
     if not is_local_primary and (
             not isinstance(username, str) or not _USERNAME.fullmatch(username) or username == "root"):

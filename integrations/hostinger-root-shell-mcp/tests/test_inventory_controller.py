@@ -188,7 +188,7 @@ class InventoryControllerTests(unittest.TestCase):
                 self.assertEqual(result["state"], "REJECTED")
                 self.assertEqual(result["error"], "invalid_https_origin")
 
-    def test_local_primary_allows_readback_only_opt_sites_and_rejects_management_copy(self):
+    def test_local_primary_allows_read_and_write_opt_sites_with_exact_same_management_source(self):
         local_target = {
             "id": "hostinger-primary",
             "label": "Primary VPS",
@@ -237,7 +237,18 @@ class InventoryControllerTests(unittest.TestCase):
             self.assertEqual(traversal["state"], "REJECTED")
             self.assertEqual(traversal["error"], "root_outside_target_webspace")
 
-            copy_attempt = self.register_plan(
+            management = {"database_name_sha256": "b" * 64,
+                          "wordpress_url_options_write": True,
+                          "reconcile_database": False}
+            local_target_with_source = dict(local_target, readback_sites=[{
+                "id": "existing",
+                "environment": "production",
+                "root": "/opt/wayfa-rebuild-20261102/site-copy",
+                "origin": "https://wayfatours.com",
+                "management": management,
+            }])
+            self.write_inventory(local_target_with_source)
+            rw_plan = self.register_plan(
                 target_id="hostinger-primary",
                 site_id="wayfatours",
                 environment="production",
@@ -245,8 +256,25 @@ class InventoryControllerTests(unittest.TestCase):
                 origin="https://wayfatours.com",
                 source="hostinger-primary:production:existing",
             )
-            self.assertEqual(copy_attempt["state"], "REJECTED")
-            self.assertEqual(copy_attempt["error"], "local_target_readback_only")
+            self.assertEqual(rw_plan["state"], "PLAN_READY")
+            self.assertTrue(rw_plan["readback_enabled"])
+            self.assertTrue(rw_plan["write_scope_enabled"])
+            self.assertTrue(rw_plan["management_copied"])
+            self.assertEqual(rw_plan["expected_management"], management)
+            self.assertEqual(rw_plan["payload"]["management_source_scope_id"],
+                             "hostinger-primary:production:existing")
+            self.assertIsNone(rw_plan["payload"]["username"])
+
+            cross_target = self.register_plan(
+                target_id="hostinger-primary",
+                site_id="wayfatours",
+                environment="production",
+                root="/opt/wayfa-rebuild-20261102/site-copy",
+                origin="https://wayfatours.com",
+                source="hosting-2:production:existing",
+            )
+            self.assertEqual(cross_target["state"], "REJECTED")
+            self.assertEqual(cross_target["error"], "management_source_scope_invalid")
 
     def test_unknown_disabled_nonssh_and_root_targets_are_rejected(self):
         self.assertEqual(self.register_plan(target_id="missing")["error"], "target_not_enrolled")
