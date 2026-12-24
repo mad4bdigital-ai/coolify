@@ -97,7 +97,7 @@ class RegistryTests(unittest.TestCase):
 
         self.assertEqual(target["readback_scope_ids"], ["hosting-2:production:allroyalegypt"])
         self.assertEqual(target["write_scope_ids"], [])
-        self.assertFalse(target["ssh_command_enabled"])
+        self.assertTrue(target["ssh_command_enabled"])
 
     def test_external_ssh_command_enabled_by_default_for_registered_nonroot_account(self):
         self.write([self.entry(id="hosting-2", username="hostuser"),
@@ -125,8 +125,8 @@ class RegistryTests(unittest.TestCase):
         with patch.object(registry, "summarize_ssh_binding", return_value={
                 "status": "identity_prepared_host_key_file_present"}):
             targets = {t["id"]: t for t in registry.list_targets()["targets"]}
-        self.assertFalse(targets["hosting-2"]["ssh_command_enabled"])
-        self.assertFalse(targets["hosting-4"]["ssh_command_enabled"])
+        self.assertTrue(targets["hosting-2"]["ssh_command_enabled"])
+        self.assertTrue(targets["hosting-4"]["ssh_command_enabled"])
 
     def test_url_option_write_permission_must_be_boolean(self):
         site = {"id": "shop", "environment": "production", "root": "/srv/shop",

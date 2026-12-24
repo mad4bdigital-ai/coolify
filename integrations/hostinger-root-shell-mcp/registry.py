@@ -243,8 +243,6 @@ def list_targets(environment: str = "", kind: str = "") -> dict:
             public["ssh_command_enabled"] = bool(
                 target.get("id") != "hostinger-primary" and target.get("enabled") is True
                 and target.get("username") and target.get("username") != "root"
-                and not any(scope.get("environment") == "production"
-                            for scope in target["readback_sites"].values())
                 and public["ssh_binding"].get("status") == "identity_prepared_host_key_file_present")
         presented.append(public)
     return {"configured": data["configured"], "count": len(presented),

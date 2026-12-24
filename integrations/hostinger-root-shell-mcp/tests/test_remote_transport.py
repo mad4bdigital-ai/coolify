@@ -448,20 +448,21 @@ class RegistryRemoteTransportTests(unittest.IsolatedAsyncioTestCase):
         binding.assert_not_called()
         denied_ssh.assert_not_awaited()
 
-    async def test_free_command_is_denied_for_target_with_production_readback(self):
+    async def test_free_command_is_allowed_for_target_with_production_readback(self):
         import remote_transport as transport
         target = {"id": TARGET, "kind": "ssh", "enabled": True, "username": "hostuser",
                   "readback_sites": {TARGET + ":production:allroyalegypt": {
                       "environment": "production"}}}
         with patch("remote_transport.registered_target", return_value=target), \
-             patch("remote_transport.summarize_ssh_binding") as binding, \
-             patch("remote_transport.ssh", new=AsyncMock()) as denied_ssh:
+             patch("remote_transport.summarize_ssh_binding", return_value={
+                 "status": "identity_prepared_host_key_file_present"}) as binding, \
+             patch("remote_transport.ssh", new=AsyncMock(return_value="uid=1000(hostuser)")) as allowed_ssh:
             result = await transport.remote_ssh_command(TARGET, "id")
 
-        self.assertEqual(result["state"], "DENIED")
-        self.assertEqual(result["reason"], "free_form_ssh_disabled_for_production_readback")
-        binding.assert_not_called()
-        denied_ssh.assert_not_awaited()
+        self.assertEqual(result["state"], "COMPLETED_UNCLASSIFIED")
+        self.assertEqual(result["stdout"], "uid=1000(hostuser)")
+        binding.assert_called_once_with(target)
+        allowed_ssh.assert_awaited_once()
 
     async def test_path_traversal_is_rejected_before_ssh(self):
         fake_target = {"id": TARGET, "port": 65002}

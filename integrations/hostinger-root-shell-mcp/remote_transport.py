@@ -863,9 +863,6 @@ async def remote_ssh_command(target_id: str, command: str,
                 or not target.get("enabled") or not target.get("username")
                 or target.get("username") == "root"):
             raise ValueError("external_ssh_account_required")
-        if any(scope.get("environment") == "production"
-               for scope in target.get("readback_sites", {}).values()):
-            raise ValueError("free_form_ssh_disabled_for_production_readback")
         if summarize_ssh_binding(target).get("status") != "identity_prepared_host_key_file_present":
             raise ValueError("ssh_identity_unavailable")
         command_digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
