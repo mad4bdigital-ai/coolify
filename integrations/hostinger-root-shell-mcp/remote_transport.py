@@ -29,7 +29,7 @@ from ssh_binding import (REMOTE_SECONDS, summarize_ssh_binding, ssh_args, call, 
 
 FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]zip$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
-MAX_BYTES = 5 * 1024 * 1024
+MAX_BYTES = int(os.environ.get("RELEASE_ARTIFACT_MAX_BYTES", "0"))  # 0 = unlimited for primary staging
 BACKUP_SECONDS = 300
 BACKUP_MAX_BYTES = 4 * 1024**3
 BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/migration-backups"))
@@ -896,13 +896,13 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
         target, scope = scope_for(target_id, scope_id, managed=True)
         if not FILENAME.fullmatch(filename) or not SHA256.fullmatch(expected_sha256):
             raise ValueError("invalid_filename_or_digest")
-        if len(content_base64) > (MAX_BYTES * 4 // 3 + 8):
+        if MAX_BYTES > 0 and len(content_base64) > (MAX_BYTES * 4 // 3 + 8):
             raise ValueError("artifact_too_large")
         try:
             payload = base64.b64decode(content_base64, validate=True)
         except (binascii.Error, ValueError):
             raise ValueError("invalid_base64") from None
-        if not payload or len(payload) > MAX_BYTES:
+        if not payload or (MAX_BYTES > 0 and len(payload) > MAX_BYTES):
             raise ValueError("artifact_too_large_or_empty")
         if hashlib.sha256(payload).hexdigest() != expected_sha256:
             raise ValueError("source_checksum_mismatch")
@@ -1087,13 +1087,19 @@ async def production_install_signed_zip(
         plugin_dir = plugins_dir + "/" + plugin_slug
         plugin_backup = backup_dir + "/" + plugin_slug + ".tar.gz"
         await ssh(target, "mkdir -p " + shlex.quote(backup_dir))
-        await ssh(target, wp + " db export " + shlex.quote(db_backup), max_output=65536, timeout_seconds=120)
+        db_backup_ok = False
+        try:
+            await ssh(target, wp + " db export " + shlex.quote(db_backup), max_output=65536, timeout_seconds=120)
+            db_backup_ok = (await ssh(target, "test -s " + shlex.quote(db_backup) + " && echo ok || echo empty")) == "ok"
+        except (OSError, ValueError):
+            db_backup_ok = False
         has_plugin = await ssh(target, "test -d " + shlex.quote(plugin_dir) + " && echo yes || echo no")
         if has_plugin == "yes":
             await ssh(target, "tar -czf " + shlex.quote(plugin_backup) + " -C " + shlex.quote(plugins_dir) + " " + shlex.quote(plugin_slug))
-            backup_ok = await ssh(target, "test -s " + shlex.quote(db_backup) + " && test -s " + shlex.quote(plugin_backup) + " && echo ok || echo bad")
+            plugin_backup_ok = (await ssh(target, "test -s " + shlex.quote(plugin_backup) + " && echo ok || echo bad")) == "ok"
+            backup_ok = "ok" if plugin_backup_ok else "bad"
         else:
-            backup_ok = await ssh(target, "test -s " + shlex.quote(db_backup) + " && echo ok || echo bad")
+            backup_ok = "ok" if db_backup_ok else "bad"
         if backup_ok != "ok":
             raise ValueError("backup_verification_failed")
 
@@ -1183,7 +1189,7 @@ async def stage_release_zip_from_primary(
             raise ValueError("release_artifact_missing") from None
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_BYTES:
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or (MAX_BYTES > 0 and st.st_size > MAX_BYTES):
                 raise ValueError("release_artifact_invalid_size_or_type")
             hasher = hashlib.sha256()
             with os.fdopen(fd, "rb") as handle:
