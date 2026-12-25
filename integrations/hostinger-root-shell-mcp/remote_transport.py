@@ -2022,3 +2022,68 @@ async def staging_harden_mu_plugins(target_id: str, scope_id: str) -> dict:
             "reason": str(exc)[:120],
             "production_touched": False,
         }
+
+
+async def production_deploy_release_zip(
+    target_id: str,
+    scope_id: str,
+    plugin_slug: str,
+    filename: str,
+    expected_sha256: str,
+    approved_commit_sha: str,
+) -> dict:
+    """Stage, verify, approve, and install a signed release ZIP on Production in one call.
+
+    Fail-closed orchestration over stage_release_zip_from_primary,
+    issue_production_plugin_deploy_approval, and production_install_signed_zip.
+    Preserves all production guards: explicit target opt-in, /public_html root
+    boundary, SHA-256 verification before and after transfer, DB + plugin backups,
+    and HTTP 200 post-install health check with automatic rollback on failure.
+    """
+    contract = "mad4b.registry-production-deploy-release.v1"
+    staged = await stage_release_zip_from_primary(target_id, scope_id, filename, expected_sha256)
+    if staged.get("state") != "READBACK_VERIFIED":
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "failed_step": "stage",
+            "reason": staged.get("reason", "stage_failed"),
+            "stage": staged,
+            "mutation_performed": False,
+        }
+    approval = await issue_production_plugin_deploy_approval(
+        target_id, scope_id, plugin_slug, filename, expected_sha256, approved_commit_sha,
+    )
+    if approval.get("state") != "APPROVED" or not approval.get("approval_token"):
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "failed_step": "approval",
+            "reason": approval.get("reason", "approval_denied"),
+            "stage": staged,
+            "approval": approval,
+            "mutation_performed": False,
+        }
+    installed = await production_install_signed_zip(
+        target_id,
+        scope_id,
+        plugin_slug,
+        filename,
+        expected_sha256,
+        approved_commit_sha,
+        approval["approval_token"],
+    )
+    return {
+        "contract": contract,
+        "state": installed.get("state", "FAILED"),
+        "target": target_id,
+        "scope": scope_id,
+        "plugin_slug": plugin_slug,
+        "filename": filename,
+        "sha256": expected_sha256,
+        "approved_commit_sha": approved_commit_sha,
+        "stage": staged,
+        "approval": {k: v for k, v in approval.items() if k != "approval_token"},
+        "install": installed,
+        "mutation_performed": installed.get("mutation_performed", False),
+    }

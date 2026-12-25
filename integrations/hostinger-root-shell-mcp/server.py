@@ -19,7 +19,7 @@ from transport_diagnostics import TransportDiagnostics, durable_transport_eviden
 from registry import inventory_response
 from shell_jobs import fence_direct_call
 from ssh_binding import probe_authenticated_ssh
-from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip, production_install_signed_zip as scoped_production_install_signed_zip, stage_release_zip_from_primary as scoped_stage_release_zip_from_primary, issue_production_plugin_deploy_approval as scoped_issue_production_plugin_deploy_approval, staging_audit_mu_plugins as scoped_staging_audit_mu_plugins, staging_harden_mu_plugins as scoped_staging_harden_mu_plugins
+from remote_transport import remote_exec as scoped_remote_exec, remote_file_transfer as scoped_remote_file_transfer, staging_install_signed_zip as scoped_staging_install_signed_zip, production_install_signed_zip as scoped_production_install_signed_zip, stage_release_zip_from_primary as scoped_stage_release_zip_from_primary, issue_production_plugin_deploy_approval as scoped_issue_production_plugin_deploy_approval, production_deploy_release_zip as scoped_production_deploy_release_zip, staging_audit_mu_plugins as scoped_staging_audit_mu_plugins, staging_harden_mu_plugins as scoped_staging_harden_mu_plugins
 from remote_transport import reconcile_row, read_row_page, discover_row_tables
 from batch_reconciliation import reconcile_batch
 from chunk_transport import put_chunk, assemble
@@ -502,6 +502,23 @@ async def stage_release_zip_from_primary(
     """Stage a checksum-pinned release ZIP from the mounted release directory to an enrolled site scope."""
     return await scoped_stage_release_zip_from_primary(
         target_id, scope_id, filename, expected_sha256,
+    )
+
+
+@server.tool()
+@fence_direct_call
+async def production_deploy_release_zip(
+    target_id: str,
+    scope_id: str,
+    plugin_slug: str,
+    filename: str,
+    expected_sha256: str,
+    approved_commit_sha: str,
+) -> dict:
+    """Stage, approve, and install a SHA-256 verified release ZIP on an opted-in Production scope in one call."""
+    return await scoped_production_deploy_release_zip(
+        target_id, scope_id, plugin_slug, filename,
+        expected_sha256, approved_commit_sha,
     )
 
 

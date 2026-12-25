@@ -73,6 +73,13 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Private release ZIP artifacts for stage_release_zip_from_primary; read-only bind.
+      - type: bind
+        source: "${RELEASE_ARTIFACTS_SOURCE:-/opt/hostinger-shell-mcp/release-artifacts}"
+        target: /run/mad4b/release-artifacts
+        read_only: true
+        bind:
+          create_host_path: false
     expose:
       - "8000"
     healthcheck:
