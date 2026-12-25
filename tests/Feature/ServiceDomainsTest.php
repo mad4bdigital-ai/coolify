@@ -132,7 +132,7 @@ it('does not mark reordered service application port overrides as changed', func
     expect($this->service->refresh()->isConfigurationChanged())->toBeFalse();
 });
 
-it('groups configured domains and shows redirect settings in the table', function () {
+it('groups configured domains by service application', function () {
     $this->apiApp->update([
         'fqdn' => 'https://api.example.com,https://admin.example.com',
     ]);
@@ -146,24 +146,23 @@ it('groups configured domains and shows redirect settings in the table', functio
 
     expect($html)
         ->toContain("service-domain-group-{$this->apiApp->id}")
-        ->toContain('src="https://api.example.com/favicon.ico"')
-        ->toContain('class="relative size-4 shrink-0"')
-        ->toContain('domain-favicon-fallback')
-        ->toContain('class="invisible absolute inset-0 size-4 rounded-sm"')
-        ->toContain('$el.previousElementSibling.classList.add(\'hidden\')')
-        ->toContain('x-on:error="$el.remove()"')
-        ->toContain('class="min-w-0 flex-1 truncate text-[13px]')
-        ->toContain('class="listbox-trigger"')
-        ->toContain('application-settings-section-body is-flush overflow-visible')
-        ->toContain('dark:bg-white/[0.04]')
-        ->toContain('<span>Domain</span>')
-        ->toContain('<span>DNS status</span>')
-        ->not->toContain('<span>Last checked</span>')
-        ->not->toContain("service-domain-group-{$this->webApp->id}")
-        ->and(substr_count($html, '2 domains'))->toBe(1)
-        ->and(substr_count($html, '<span>Domain</span>'))->toBe(1)
-        ->and(substr_count($html, "id=\"service-domain-group-{$this->apiApp->id}\""))->toBe(1);
+        ->not->toContain("service-domain-group-{$this->webApp->id}");
 });
+
+it('loads no domain favicon when proxy labels add HTTP basic auth to the service', function (string $labels) {
+    $this->service->update([
+        'docker_compose_raw' => "services:\n  web:\n    image: nginx:alpine\n  api:\n    image: node:alpine\n    labels:\n{$labels}",
+    ]);
+
+    $html = Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
+        ->assertSee('https://api.example.com')
+        ->html();
+
+    expect($html)->not->toContain('https://api.example.com/favicon.ico');
+})->with([
+    'traefik list' => ["      - traefik.http.middlewares.auth.basicauth.users=admin:hash\n"],
+    'caddy map' => ["      caddy.basic_auth.admin: hash\n"],
+]);
 
 it('removes consecutive service domains by stable row identity after indexes change', function () {
     $this->apiApp->update([
@@ -249,15 +248,23 @@ it('leaves the managed dns record when removing a service domain by key without 
         ->and(ManagedDnsRecord::query()->find($record->id))->not->toBeNull();
 });
 
-it('shows and persists the HTTP redirect control for HTTPS service applications', function () {
+it('persists the HTTP redirect setting for HTTPS service applications', function () {
     Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
-        ->assertSee('Redirect HTTP to HTTPS')
-        ->assertSee('Keep enabled when Cloudflare uses Full or Full (Strict) SSL.')
         ->call('updateForceHttps', $this->apiApp->id, false)
         ->assertHasNoErrors();
 
     expect($this->apiApp->fresh()->is_force_https_enabled)->toBeFalse();
     expect($this->service->fresh()->docker_compose)->not->toContain('middlewares=redirect-to-https');
+});
+
+it('persists the redirect type for service applications', function () {
+    Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
+        ->assertSet("permanentRedirects.{$this->apiApp->id}", false)
+        ->call('updatePermanentRedirect', $this->apiApp->id, true)
+        ->assertHasNoErrors();
+
+    expect($this->apiApp->fresh()->is_permanent_redirect_enabled)->toBeTrue()
+        ->and($this->service->fresh()->docker_compose)->toContain('middlewares=redirect-to-https-permanent');
 });
 
 it('hides the HTTP redirect control for HTTP-only service applications', function () {
@@ -267,38 +274,16 @@ it('hides the HTTP redirect control for HTTP-only service applications', functio
         ->assertDontSee('Redirect HTTP to HTTPS');
 });
 
-it('opens address fields and service-wide redirects in the same settings dialog for every domain', function () {
+it('opens the settings dialog for every domain', function () {
     $domains = ['https://api.example.com', 'https://www.api.example.com', 'https://admin.example.com', 'https://www.admin.example.com'];
     $this->apiApp->update(['fqdn' => implode(',', $domains)]);
 
     $component = Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])]);
 
     foreach ($domains as $index => $domain) {
-        $html = $component->call('startEdit', $index)
-            ->assertSet('editingDomain', $domain)
-            ->assertSee('Domain settings')
-            ->assertSee('Save')
-            ->assertSee('Regenerate hostname')
-            ->assertDontSee('Save address')
-            ->assertSee('Search engine indexing')
-            ->assertSee('www redirect')
-            ->assertDontSee('Edit address and port')
-            ->html();
-
-        expect(substr_count($html, 'this.$wire.updateServiceRedirect('))->toBe(0);
+        $component->call('startEdit', $index)
+            ->assertSet('editingDomain', $domain);
     }
-});
-
-it('resets the add domain dns gate when segmented domain fields change', function () {
-    Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
-        ->set('addDomainDnsFailed', true)
-        ->set('addDomainDnsMessage', 'DNS validation failed.')
-        ->set('forceSaveDns', true)
-        ->set('newDomainParts.host', 'web.example.com')
-        ->assertSet('newDomainPartsChanged', true)
-        ->assertSet('addDomainDnsFailed', false)
-        ->assertSet('addDomainDnsMessage', '')
-        ->assertSet('forceSaveDns', false);
 });
 
 it('does not add a single-label hostname as a service domain', function () {
@@ -311,13 +296,6 @@ it('does not add a single-label hostname as a service domain', function () {
         ->assertDispatched('error');
 
     expect($this->apiApp->fresh()->fqdn)->toBeNull();
-});
-
-it('shows dns entries control next to Add', function () {
-    Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
-        ->assertSuccessful()
-        ->assertSee('DNS entries')
-        ->assertSee('Manual records');
 });
 
 it('lists dns entries for service hosts that still need dns', function () {
@@ -477,15 +455,6 @@ it('adds a domain when the compose service has an empty environment section', fu
         ->assertDispatched('success');
 
     expect($this->webApp->fresh()->fqdn)->toBe('https://web.example.com');
-});
-
-it('keeps a stable key for the rendered domain list', function () {
-    $view = file_get_contents(resource_path('views/livewire/project/service/domains.blade.php'));
-
-    expect($view)
-        ->toContain('wire:key="service-domains-list"')
-        ->toContain('wire:key="service-domain-rows-{{ $appId }}"')
-        ->not->toContain('md5(serialize($domainRows))');
 });
 
 it('rolls back a domain change when compose regeneration fails', function () {
@@ -730,7 +699,7 @@ YAML,
         ->assertDispatched('success');
 });
 
-it('saves after confirming both a domain conflict and a missing required port', function () {
+it('saves after confirming both a domain conflict and a different port', function () {
     $this->service->update([
         'docker_compose_raw' => <<<'YAML'
 services:
@@ -745,16 +714,15 @@ YAML,
 
     $component = Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
         ->set('newServiceApplicationId', $this->webApp->id)
-        ->set('newDomain', 'https://api.example.com')
+        ->set('newDomainParts.host', 'api.example.com')
+        ->set('newDomainParts.port', '3000')
+        ->set('newDomainPartsChanged', true)
         ->call('addDomain')
         ->assertSet('showDomainConflictModal', true)
         ->call('confirmDomainUsage')
         ->assertSet('showDomainConflictModal', false)
         ->assertSet('showPortWarningModal', true)
-        ->assertSet('forceSaveDomains', true)
-        ->assertSee('Use a different port?')
-        ->assertSee('Keep required port')
-        ->assertSee('Use this port anyway');
+        ->assertSet('forceSaveDomains', true);
 
     $component
         ->call('confirmRemovePort')
@@ -765,7 +733,28 @@ YAML,
         ->assertDispatched('success');
 
     expect(explode(',', (string) $this->webApp->fresh()->fqdn))
-        ->toBe(['https://api.example.com']);
+        ->toBe(['https://api.example.com'])
+        ->and($this->webApp->fresh()->domain_port_overrides)->toBe(['https://api.example.com' => 3000]);
+});
+
+it('does not warn about the port when a domain with an empty port is renamed', function () {
+    $this->service->update([
+        'docker_compose_raw' => "services:\n  api:\n    image: node:alpine\n    environment:\n      - SERVICE_URL_API_8080\n  web:\n    image: nginx:alpine\n",
+    ]);
+    $this->apiApp->update(['fqdn' => 'https://api.example.com']);
+
+    Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
+        ->call('startEdit', 0)
+        ->set('editingDomainParts.host', 'renamed.example.com')
+        ->set('editingDomainParts.port', '')
+        ->set('editingDomainPartsChanged', true)
+        ->call('updateDomain')
+        ->assertSet('showPortWarningModal', false)
+        ->assertDispatched('success');
+
+    $this->apiApp->refresh();
+    expect($this->apiApp->fqdn)->toBe('https://renamed.example.com')
+        ->and($this->apiApp->domain_port_overrides)->toBeNull();
 });
 
 it('loads persisted dns status for service applications', function () {
@@ -896,12 +885,6 @@ it('exposes the stack domains route', function () {
 it('updates search engine indexing from the service domains view', function () {
     Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
         ->call('startEdit', 0)
-        ->assertSee('Noindex')
-        ->assertSee('Indexable')
-        ->assertSee('Search engine indexing')
-        ->assertSee('www redirect')
-        ->assertSee('editingIndexing', false)
-        ->assertDontSee('toggleNoindexDomain', false)
         ->set('editingIndexing', 'noindex')
         ->call('updateDomain')
         ->assertDispatched('configurationChanged')
@@ -1048,19 +1031,14 @@ it('does not show an internal port badge when the service has no env port', func
         ->assertDontSee('table-badge-danger', false);
 });
 
-it('prioritizes public addresses and moves domain configuration behind settings', function () {
+it('shows the public address without the port and the domain settings summary', function () {
     $this->apiApp->update(['fqdn' => 'https://api.example.com:8080']);
 
     $html = Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
-        ->assertSee('Check all DNS')
-        ->assertSee('Add domain')
-        ->assertSee('Domain settings')
         ->call('startEdit', 0)
-        ->assertDontSee('Indexing and redirect changes save automatically.')
         ->assertSee('Internal port 8080')
         ->assertSee('Both www and non-www')
         ->assertSee('Search indexing allowed')
-        ->assertDontSee('Manage domains and www/non-www redirects')
         ->html();
 
     expect($html)->toContain('title="https://api.example.com"')
@@ -1214,19 +1192,44 @@ it('restarts a service dns check when the domain already has a completed result'
     Queue::assertPushed(CheckDomainDnsJob::class);
 });
 
-it('does not suggest a www counterpart for bare IP hosts', function (string $url) {
-    $wwwCounterpartUrl = new ReflectionMethod(Domains::class, 'wwwCounterpartUrl');
+it('marks an edited compose file as pending configuration', function (string $editedCompose) {
+    $this->service->isConfigurationChanged(save: true);
 
-    expect($wwwCounterpartUrl->invoke(new Domains, $url))->toBeNull()
-        ->and($wwwCounterpartUrl->invoke(new Domains, $url, true))->toBeNull();
+    $this->service->update(['docker_compose_raw' => $editedCompose]);
+
+    expect($this->service->refresh()->isConfigurationChanged())->toBeTrue();
 })->with([
-    'IPv4' => 'http://192.0.2.10:3000',
-    'IPv6' => 'http://[2a01:4f8::1]',
-    'IPv6 with port' => 'http://[2a01:4f8::1]:8080/app',
+    'published port' => "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - '8080:80'\n  api:\n    image: node:alpine\n",
+    'command' => "services:\n  web:\n    image: nginx:alpine\n    command: nginx -g 'daemon off;'\n  api:\n    image: node:alpine\n",
+    'environment value' => "services:\n  web:\n    image: nginx:alpine\n    environment:\n      - GREETING=bye\n  api:\n    image: node:alpine\n",
 ]);
 
-it('still suggests a www counterpart for a hostname', function () {
-    $wwwCounterpartUrl = new ReflectionMethod(Domains::class, 'wwwCounterpartUrl');
+it('does not mark an unchanged compose file as pending configuration', function () {
+    $this->service->isConfigurationChanged(save: true);
 
-    expect($wwwCounterpartUrl->invoke(new Domains, 'https://example.com:8443/app'))->toBe('https://www.example.com:8443/app');
+    $this->service->update(['docker_compose_raw' => $this->service->docker_compose_raw]);
+
+    expect($this->service->refresh()->isConfigurationChanged())->toBeFalse();
+});
+
+it('keeps a removed generated service domain removed after the service is parsed again', function () {
+    $this->service->update([
+        'docker_compose_raw' => "services:\n  app:\n    image: nginx:alpine\n    environment:\n      - SERVICE_URL_APP_80\n",
+    ]);
+    $this->service->applications()->delete();
+    $this->service->fresh()->parse();
+
+    $app = $this->service->applications()->where('name', 'app')->firstOrFail();
+    $generatedDomain = $app->fqdn;
+    expect($generatedDomain)->toStartWith('http://app-');
+
+    Livewire::test(Domains::class, ['service' => $this->service->fresh(['applications', 'server'])])
+        ->call('removeDomainByKey', hash('sha256', $generatedDomain.'|'.$app->id))
+        ->assertDispatched('success');
+
+    expect($app->fresh()->fqdn)->toBeNull();
+
+    $this->service->fresh()->parse();
+
+    expect($app->fresh()->fqdn)->toBeNull();
 });

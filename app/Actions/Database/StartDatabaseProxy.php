@@ -13,6 +13,8 @@ use App\Models\StandaloneMysql;
 use App\Models\StandalonePostgresql;
 use App\Models\StandaloneRedis;
 use App\Notifications\Container\ContainerRestarted;
+use App\Support\ValidationPatterns;
+use Illuminate\Support\Facades\Cache;
 use Lorisleiva\Actions\Concerns\AsAction;
 use Lorisleiva\Actions\Decorators\JobDecorator;
 use Symfony\Component\Yaml\Yaml;
@@ -21,6 +23,27 @@ class StartDatabaseProxy
 {
     use AsAction;
 
+    /**
+     * Version of the generated proxy configuration. Raise it when the configuration changes, so the
+     * status checks recreate proxies that an older Coolify version started with the old configuration.
+     */
+    public const CONFIG_VERSION = '3';
+
+    public const CONFIG_VERSION_LABEL = 'coolify.databaseProxyConfigVersion';
+
+    /**
+     * True when a running proxy has an older configuration and no recreation was claimed in the last
+     * ten minutes. The claim stops a busy queue from recreating the proxy again before the first run.
+     */
+    public static function claimOutdatedRefresh(string $databaseUuid, mixed $labels): bool
+    {
+        if ((string) collect($labels)->get(self::CONFIG_VERSION_LABEL) === self::CONFIG_VERSION) {
+            return false;
+        }
+
+        return Cache::add("database-proxy-refresh:{$databaseUuid}", true, now()->addMinutes(10));
+    }
+
     public function configureJob(JobDecorator $job): void
     {
         $job->onQueue(deployment_queue());
@@ -28,6 +51,12 @@ class StartDatabaseProxy
 
     public function handle(StandaloneRedis|StandalonePostgresql|StandaloneMongodb|StandaloneMysql|StandaloneMariadb|StandaloneKeydb|StandaloneDragonfly|StandaloneClickhouse|ServiceDatabase $database)
     {
+        // Without a public port there is nothing to publish. The server status checks run this for
+        // every database marked public, so a row without a port must not fail them.
+        if (blank($database->public_port)) {
+            return;
+        }
+
         $databaseType = $database->database_type;
         $network = data_get($database, 'destination.network');
         $server = data_get($database, 'destination.server');
@@ -40,6 +69,10 @@ class StartDatabaseProxy
             $network = $database->service->uuid;
             $server = data_get($database, 'service.destination.server');
             $containerName = "{$database->name}-{$database->service->uuid}";
+            // The name goes into nginx.conf. A server import stored names without a check before.
+            if (! ValidationPatterns::isValidContainerName($containerName)) {
+                throw new \Exception('The database name is not a valid container name.');
+            }
         }
         $internalPort = match ($databaseType) {
             'standalone-mariadb', 'standalone-mysql' => 3306,
@@ -61,9 +94,11 @@ class StartDatabaseProxy
         $timeoutConfig = $this->buildProxyTimeoutConfig($database->public_port_timeout);
         $listenConfig = $this->buildListenConfig($database->public_port, $this->isNetworkIpv6Enabled($network, $server));
         $upstreamConfig = $this->buildUpstreamConfig($containerName, $internalPort);
+        // A fixed worker count: `auto` starts one worker per host CPU, and each worker reserves Linux
+        // AIO events, so many proxies on a large host use up fs.aio-max-nr (shared with MySQL/InnoDB).
         $nginxconf = <<<EOF
     user  nginx;
-    worker_processes  auto;
+    worker_processes  2;
 
     error_log  /var/log/nginx/error.log;
 
@@ -85,6 +120,9 @@ class StartDatabaseProxy
                     'image' => 'nginx:stable-alpine',
                     'container_name' => $proxyContainerName,
                     'restart' => RESTART_MODE,
+                    'labels' => [
+                        self::CONFIG_VERSION_LABEL => self::CONFIG_VERSION,
+                    ],
                     'ports' => [
                         "$database->public_port:$database->public_port",
                     ],
@@ -99,10 +137,7 @@ class StartDatabaseProxy
                         ],
                     ],
                     'healthcheck' => [
-                        'test' => [
-                            'CMD-SHELL',
-                            'stat /etc/nginx/nginx.conf || exit 1',
-                        ],
+                        'test' => ['CMD', 'stat', '/etc/nginx/nginx.conf'],
                         'interval' => '5s',
                         'timeout' => '5s',
                         'retries' => 3,
@@ -120,15 +155,17 @@ class StartDatabaseProxy
         ];
         $dockercompose_base64 = base64_encode(Yaml::dump($docker_compose, 4, 2));
         $nginxconf_base64 = base64_encode($nginxconf);
-        instant_remote_process(["docker rm -f $proxyContainerName"], $server, false);
 
         try {
             instant_remote_process([
                 "mkdir -p $configuration_dir",
                 "echo '{$nginxconf_base64}' | base64 -d | tee $configuration_dir/nginx.conf > /dev/null",
                 "echo '{$dockercompose_base64}' | base64 -d | tee $configuration_dir/docker-compose.yaml > /dev/null",
-                "docker compose --project-directory {$configuration_dir} pull",
-                "docker compose --project-directory {$configuration_dir} up -d",
+                // Pass -f so Compose uses only the file that Coolify wrote.
+                "docker compose --project-directory {$configuration_dir} -f {$configuration_dir}/docker-compose.yaml pull",
+                // Remove the old proxy only after the pull, so a failed pull keeps it running.
+                dockerRemoveCommand($proxyContainerName),
+                "docker compose --project-directory {$configuration_dir} -f {$configuration_dir}/docker-compose.yaml up -d",
             ], $server);
         } catch (\RuntimeException $e) {
             if ($this->isNonTransientError($e->getMessage())) {

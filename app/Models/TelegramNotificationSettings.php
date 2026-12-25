@@ -34,6 +34,7 @@ class TelegramNotificationSettings extends Model
         'server_unreachable_telegram_notifications',
         'server_patch_telegram_notifications',
         'traefik_outdated_telegram_notifications',
+        'image_vulnerabilities_telegram_notifications',
 
         'telegram_notifications_deployment_success_thread_id',
         'telegram_notifications_deployment_failure_thread_id',
@@ -50,6 +51,7 @@ class TelegramNotificationSettings extends Model
         'telegram_notifications_server_unreachable_thread_id',
         'telegram_notifications_server_patch_thread_id',
         'telegram_notifications_traefik_outdated_thread_id',
+        'telegram_notifications_image_vulnerabilities_thread_id',
     ];
 
     protected $hidden = [
@@ -70,9 +72,12 @@ class TelegramNotificationSettings extends Model
         'telegram_notifications_server_unreachable_thread_id',
         'telegram_notifications_server_patch_thread_id',
         'telegram_notifications_traefik_outdated_thread_id',
+        'telegram_notifications_image_vulnerabilities_thread_id',
     ];
 
     protected $casts = [
+        'docker_cleanup_failure_telegram_notifications' => 'boolean',
+        'docker_cleanup_success_telegram_notifications' => 'boolean',
         'telegram_enabled' => 'boolean',
         'telegram_token' => 'encrypted',
         'telegram_chat_id' => 'encrypted',
@@ -91,6 +96,7 @@ class TelegramNotificationSettings extends Model
         'server_unreachable_telegram_notifications' => 'boolean',
         'server_patch_telegram_notifications' => 'boolean',
         'traefik_outdated_telegram_notifications' => 'boolean',
+        'image_vulnerabilities_telegram_notifications' => 'boolean',
 
         'telegram_notifications_deployment_success_thread_id' => 'encrypted',
         'telegram_notifications_deployment_failure_thread_id' => 'encrypted',
@@ -107,6 +113,7 @@ class TelegramNotificationSettings extends Model
         'telegram_notifications_server_unreachable_thread_id' => 'encrypted',
         'telegram_notifications_server_patch_thread_id' => 'encrypted',
         'telegram_notifications_traefik_outdated_thread_id' => 'encrypted',
+        'telegram_notifications_image_vulnerabilities_thread_id' => 'encrypted',
     ];
 
     public function team()

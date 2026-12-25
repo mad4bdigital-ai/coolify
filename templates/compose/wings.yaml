@@ -7,13 +7,14 @@
 
 services:
   wings:
-    image: "ghcr.io/pterodactyl/wings:v1.12.1"
+    image: "ghcr.io/pterodactyl/wings:v1.13.5"
     environment:
       - SERVICE_URL_WINGS_8443
       - "TZ=${TIMEZONE:-UTC}"
       - WINGS_USERNAME=$SERVICE_USER_WINGS
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock"
+      - "/run/wings:/run/wings"
       - "/var/lib/docker/containers/:/var/lib/docker/containers/"
       - "/var/lib/pterodactyl/volumes:/var/lib/pterodactyl/volumes"
       - "/tmp/pterodactyl:/tmp/pterodactyl"

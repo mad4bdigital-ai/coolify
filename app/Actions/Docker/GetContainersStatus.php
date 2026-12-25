@@ -9,6 +9,7 @@ use App\Actions\Database\StopDatabaseProxy;
 use App\Actions\Service\StopServiceApplication;
 use App\Actions\Shared\ComplexStatusCheck;
 use App\Events\ServiceChecked;
+use App\Jobs\NotifyResourceStoppedJob;
 use App\Models\Application;
 use App\Models\ApplicationPreview;
 use App\Models\Server;
@@ -125,6 +126,11 @@ class GetContainersStatus implements ShouldBeUnique
         $databases = $this->server->databases();
         $services = $this->server->services()->get();
         $previews = $this->server->previews();
+        $upResourceIds = NotifyResourceStoppedJob::upResourceIds(collect($this->applications)
+            ->concat($previews)
+            ->concat($databases)
+            ->concat($services->flatMap(fn ($service) => $service->applications))
+            ->concat($services->flatMap(fn ($service) => $service->databases)));
         $foundApplications = [];
         $foundApplicationPreviews = [];
         $foundDatabases = [];
@@ -132,6 +138,7 @@ class GetContainersStatus implements ShouldBeUnique
 
         // Owners of preview containers outside this server's applications, in one query.
         $foreignApplicationIdsByUuid = containerApplicationIdsByUuid(
+            $this->server,
             $this->applications,
             $this->containers
                 ->map(fn ($container) => format_docker_labels_to_json(data_get($container, $this->server->isSwarm() ? 'Spec.Labels' : 'Config.Labels') ?? []))
@@ -158,7 +165,7 @@ class GetContainersStatus implements ShouldBeUnique
             if ($isApplicationContainer) {
                 $pullRequestId = data_get($labels, 'coolify.pullRequestId');
                 if ($pullRequestId) {
-                    $applicationId = resolveContainerApplicationId($this->applications, $flatLabels, $foreignApplicationIdsByUuid);
+                    $applicationId = resolveContainerApplicationId($this->server, $this->applications, $flatLabels, $foreignApplicationIdsByUuid);
                     $preview = $applicationId
                         ? ApplicationPreview::where('application_id', $applicationId)->where('pull_request_id', $pullRequestId)->first()
                         : null;
@@ -241,6 +248,8 @@ class GetContainersStatus implements ShouldBeUnique
                                     })->first();
                                     if (! $foundTcpProxy) {
                                         StartDatabaseProxy::run($service_db);
+                                    } elseif (! $this->server->isSwarm() && StartDatabaseProxy::claimOutdatedRefresh($proxyUuid, data_get($foundTcpProxy, 'Config.Labels'))) {
+                                        StartDatabaseProxy::run($service_db);
                                     }
                                 } else {
                                     // Clean up orphaned proxy when is_public=false
@@ -292,6 +301,8 @@ class GetContainersStatus implements ShouldBeUnique
                                 })->first();
                                 if (! $foundTcpProxy) {
                                     StartDatabaseProxy::run($database);
+                                } elseif (! $this->server->isSwarm() && StartDatabaseProxy::claimOutdatedRefresh($uuid, data_get($foundTcpProxy, 'Config.Labels'))) {
+                                    StartDatabaseProxy::run($database);
                                 }
                             } else {
                                 // Clean up orphaned proxy when is_public=false
@@ -316,7 +327,7 @@ class GetContainersStatus implements ShouldBeUnique
                 }
             }
             if ($isServiceContainer) {
-                if (! $parentService) {
+                if (! $parentService || ! $serviceSubResource) {
                     continue;
                 }
                 $serviceLabelId = $parentService->id;
@@ -529,7 +540,9 @@ class GetContainersStatus implements ShouldBeUnique
                         ->where('restart_limit_reached', false)
                         ->update(['restart_limit_reached' => true]) === 1;
 
-                    if ($restartLimitClaimed) {
+                    // Stop again while a container still runs: an earlier stop can fail or come too late.
+                    $stillRunning = $containerStatuses->contains(fn (string $status): bool => ! str($status)->contains('exited'));
+                    if ($restartLimitClaimed || $stillRunning) {
                         $application->refresh();
                         StopApplication::dispatch(
                             application: $application,
@@ -538,6 +551,8 @@ class GetContainersStatus implements ShouldBeUnique
                             resetRestartCount: false,
                             removeContainers: false,
                         );
+                    }
+                    if ($restartLimitClaimed) {
                         $application->environment->project->team?->notify(new ApplicationRestartLimitReached($application));
                     }
                 }
@@ -546,6 +561,8 @@ class GetContainersStatus implements ShouldBeUnique
 
         // Aggregate multi-container service statuses
         $this->aggregateServiceContainerStatuses($services);
+
+        NotifyResourceStoppedJob::dispatchForStopped($upResourceIds);
 
         ServiceChecked::dispatch($this->server->team->id);
     }

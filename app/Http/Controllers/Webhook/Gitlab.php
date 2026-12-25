@@ -13,8 +13,10 @@ use App\Livewire\Source\Gitlab\Change as GitlabSource;
 use App\Models\Application;
 use App\Models\ApplicationPreview;
 use App\Models\GitlabApp;
+use App\Services\ServerTransfer\TransferFinishChecklist;
 use Exception;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
@@ -35,10 +37,13 @@ class Gitlab extends Controller
                 return redirect()->route('source.all')->with('error', 'Invalid GitLab OAuth callback. Missing code or state.');
             }
 
-            // Validate the one-time, team-bound state (not a guessable source UUID) to stop forged callbacks from overwriting a source's tokens.
+            // Validate the one-time state (not a guessable source UUID) to stop forged callbacks from overwriting a source's tokens.
+            // It is bound to the team and to the user who started the authorization, so another user's state is not accepted.
             $payload = Cache::pull(GitlabSource::oauthStateCacheKey($state));
             $team_id = $request->user()?->currentTeam()?->id;
-            if (! is_array($payload) || is_null($team_id) || (int) data_get($payload, 'team_id') !== (int) $team_id) {
+            $user_id = data_get($payload, 'user_id');
+            if (! is_array($payload) || is_null($team_id) || (int) data_get($payload, 'team_id') !== (int) $team_id
+                || is_null($user_id) || (int) $user_id !== (int) $request->user()->id) {
                 return redirect()->route('source.all')->with('error', 'Invalid or expired GitLab OAuth state. Please start the authorization again.');
             }
 
@@ -83,7 +88,10 @@ class Gitlab extends Controller
     {
         try {
             $return_payloads = collect([]);
-            $payload = $request->collect();
+            $payload = $this->webhookBodyPayload($request);
+            if ($request->header('X-Gitlab-Event') === 'System Hook') {
+                $payload = $this->normalizeSystemHookPayload($payload);
+            }
             $x_gitlab_token = $request->header('X-Gitlab-Token');
             $object_kind = $this->webhookString(data_get($payload, 'object_kind'));
 
@@ -118,6 +126,7 @@ class Gitlab extends Controller
                 ], 401);
             }
 
+            TransferFinishChecklist::recordWebhook('gitlab_app', $gitlab_app->uuid);
             $project_id = $this->webhookPayloadDatabaseId($payload, 'project.id', required: true);
             $applications = Application::where('source_id', $gitlab_app->id)
                 ->where('source_type', GitlabApp::class)
@@ -231,7 +240,10 @@ class Gitlab extends Controller
                     'skip_deploy' => $skip_deploy_pr,
                 ] = $this->readMergeRequestPayload($payload);
 
-                $applications = $applications->where('git_branch', $base_branch)->get();
+                if (! in_array($action, ['closed', 'close', 'merge'])) {
+                    $applications->where('git_branch', $base_branch);
+                }
+                $applications = $applications->get();
 
                 foreach ($applications as $application) {
                     if (! $application->destination->server->isFunctional()) {
@@ -286,7 +298,6 @@ class Gitlab extends Controller
                                     'application_id' => $application->id,
                                     'pull_request_id' => $pull_request_id,
                                     'pull_request_html_url' => $pull_request_html_url ?? '',
-                                    'docker_compose_domains' => $application->docker_compose_domains,
                                 ]);
                                 $pr_app->generate_preview_fqdn_compose();
                             } else {
@@ -299,6 +310,11 @@ class Gitlab extends Controller
                                 $pr_app->generate_preview_fqdn();
                             }
                         }
+
+                        ($found ?? $pr_app)->recordSameRepository($this->isPreviewFromSameRepository(
+                            data_get($payload, 'object_attributes.source_project_id'),
+                            data_get($payload, 'object_attributes.target_project_id'),
+                        ));
 
                         $result = queue_application_deployment(
                             application: $application,
@@ -351,7 +367,7 @@ class Gitlab extends Controller
     {
         try {
             $return_payloads = collect([]);
-            $payload = $request->collect();
+            $payload = $this->webhookBodyPayload($request);
             $headers = $request->headers->all();
             $x_gitlab_token = data_get($headers, 'x-gitlab-token.0');
             $x_gitlab_event = $this->webhookString(data_get($payload, 'object_kind'));
@@ -428,21 +444,22 @@ class Gitlab extends Controller
 
                 return response($return_payloads);
             }
-            $matched_branch = $x_gitlab_event === 'merge_request' ? $base_branch : $branch;
-            $failure_key = $this->manualWebhookFailureRateLimitKey($request, 'gitlab', $full_name, $matched_branch);
             // GitLab sends a static token. A repeated wrong token is one guess.
             $failure_attempt = $this->manualWebhookTokenAttempt($x_gitlab_token);
             $applications = Application::query();
             if ($x_gitlab_event === 'push') {
                 $applications = $this->manualWebhookApplications($applications->where('git_branch', $branch), $full_name);
                 if ($applications->isEmpty()) {
-                    return $this->unauthenticatedManualWebhookResponse($failure_key, $failure_attempt);
+                    return $this->unauthenticatedManualWebhookResponse();
                 }
             }
             if ($x_gitlab_event === 'merge_request') {
-                $applications = $this->manualWebhookApplications($applications->where('git_branch', $base_branch), $full_name);
+                if (! in_array($action, ['closed', 'close', 'merge'])) {
+                    $applications->where('git_branch', $base_branch);
+                }
+                $applications = $this->manualWebhookApplications($applications, $full_name);
                 if ($applications->isEmpty()) {
-                    return $this->unauthenticatedManualWebhookResponse($failure_key, $failure_attempt);
+                    return $this->unauthenticatedManualWebhookResponse();
                 }
             }
             foreach ($applications as $application) {
@@ -458,6 +475,14 @@ class Gitlab extends Controller
 
                     continue;
                 }
+                // A locked application is refused before its secret is compared, so
+                // the response does not tell a guesser whether the guess was right.
+                $failure_key = $this->manualWebhookFailureKey($request, 'gitlab', $application, $webhook_secret);
+                if ($this->hasTooManyManualWebhookFailures($failure_key)) {
+                    $return_payloads->push($this->lockedManualWebhookPayload($failure_key));
+
+                    continue;
+                }
                 if (! hash_equals($webhook_secret, $x_gitlab_token ?? '')) {
                     auditLogWebhookFailure('gitlab', 'invalid_signature', [
                         'application_uuid' => $application->uuid,
@@ -465,10 +490,11 @@ class Gitlab extends Controller
                         'repository' => $full_name ?? null,
                         'event' => $x_gitlab_event,
                     ]);
-                    $return_payloads->push($this->unauthenticatedManualWebhookFailurePayload());
+                    $return_payloads->push($this->failedManualWebhookPayload($failure_key));
 
                     continue;
                 }
+                TransferFinishChecklist::recordWebhook('application', $application->uuid);
                 $isFunctional = $application->destination->server->isFunctional();
                 if (! $isFunctional) {
                     $return_payloads->push([
@@ -579,7 +605,6 @@ class Gitlab extends Controller
                                         'application_id' => $application->id,
                                         'pull_request_id' => $pull_request_id,
                                         'pull_request_html_url' => $pull_request_html_url ?? '',
-                                        'docker_compose_domains' => $application->docker_compose_domains,
                                     ]);
                                     $pr_app->generate_preview_fqdn_compose();
                                 } else {
@@ -592,6 +617,11 @@ class Gitlab extends Controller
                                     $pr_app->generate_preview_fqdn();
                                 }
                             }
+                            ($found ?? $pr_app)->recordSameRepository($this->isPreviewFromSameRepository(
+                                data_get($payload, 'object_attributes.source_project_id'),
+                                data_get($payload, 'object_attributes.target_project_id'),
+                            ));
+
                             $result = queue_application_deployment(
                                 application: $application,
                                 pull_request_id: $pull_request_id,
@@ -650,7 +680,7 @@ class Gitlab extends Controller
                 }
             }
 
-            return $this->manualWebhookResponse($return_payloads, $failure_key, $failure_attempt);
+            return $this->manualWebhookResponse($return_payloads, $failure_attempt);
         } catch (InvalidWebhookPayloadException $e) {
             return response([[
                 'status' => 'failed',
@@ -659,6 +689,30 @@ class Gitlab extends Controller
         } catch (Exception $e) {
             return handleError($e);
         }
+    }
+
+    /**
+     * Give a system hook payload the project webhook shape. Current GitLab sends
+     * the project webhook data to system hooks, but the documented push payload
+     * has only `event_name` and a top-level `project_id`.
+     *
+     * @see https://docs.gitlab.com/administration/system_hooks/#push-events
+     *
+     * @param  Collection<string, mixed>  $payload
+     * @return Collection<string, mixed>
+     */
+    private function normalizeSystemHookPayload(Collection $payload): Collection
+    {
+        if (! $payload->has('object_kind') && $payload->has('event_name')) {
+            $payload->put('object_kind', $payload->get('event_name'));
+        }
+
+        $project = $payload->get('project');
+        if (is_array($project) && ! array_key_exists('id', $project) && $payload->has('project_id')) {
+            $payload->put('project', ['id' => $payload->get('project_id')] + $project);
+        }
+
+        return $payload;
     }
 
     /**

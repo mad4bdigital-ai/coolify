@@ -1,14 +1,18 @@
 <?php
 
+use App\Jobs\SendVerificationEmailJob;
 use App\Models\InstanceSettings;
 use App\Models\OauthIdentity;
 use App\Models\OauthSetting;
 use App\Models\User;
+use App\Services\Auth\OauthIdentityIssuer;
 use App\Services\Auth\OauthLoginService;
+use Database\Seeders\OauthSettingSeeder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Once;
 use Laravel\Fortify\Features;
 use Laravel\Socialite\Facades\Socialite;
@@ -511,13 +515,12 @@ it('registers a new user from a verified provider identity', function () {
     ]);
 });
 
-it('does not register a new user through a non-OIDC provider when registration is disabled', function (string $provider, array $rawClaims) {
-    // Upgraded installs have allow_registration = true on every provider row (column default).
+it('does not register a new user through a non-OIDC provider when registration and its user creation are disabled', function (string $provider, array $rawClaims) {
     OauthSetting::updateOrCreate(['provider' => $provider], [
         'client_id' => 'client-id',
         'client_secret' => 'client-secret',
         'enabled' => true,
-        'allow_registration' => true,
+        'allow_registration' => false,
     ]);
 
     expect(fn () => app(OauthLoginService::class)->login($provider, (object) [
@@ -534,6 +537,31 @@ it('does not register a new user through a non-OIDC provider when registration i
     'github' => ['github', []],
     'google' => ['google', ['email_verified' => true, 'hd' => 'example.com']],
 ]);
+
+it('registers a new user through a non-OIDC provider that allows user creation when registration is disabled', function () {
+    // Issue #12990: an authentik login showed "Registration is disabled" with no setting to allow it.
+    $setting = OauthSetting::create([
+        'provider' => 'authentik',
+        'client_id' => 'client-id',
+        'client_secret' => 'client-secret',
+        'base_url' => 'https://auth.example.com',
+        'enabled' => true,
+        'allow_registration' => true,
+        'require_email_verified' => false,
+    ]);
+
+    $user = app(OauthLoginService::class)->login('authentik', (object) [
+        'email' => 'new-user@example.com',
+        'name' => 'New User',
+        'id' => 'authentik-new-user-id',
+        'user' => ['email_verified' => false],
+    ], $setting);
+
+    expect($user->email)->toBe('new-user@example.com')
+        ->and(instanceSettings()->fresh()->is_registration_enabled)->toBeFalse();
+    $this->assertAuthenticatedAs($user);
+    $this->assertDatabaseHas('oauth_identities', ['user_id' => $user->id, 'provider' => 'authentik']);
+});
 
 it('registers a new user through a non-OIDC provider when registration is enabled', function () {
     InstanceSettings::findOrFail(0)->update(['is_registration_enabled' => true]);
@@ -864,7 +892,7 @@ it('matches the Google hosted domain without case or spaces and accepts any Work
     'personal account' => ['example.com', null, false],
 ]);
 
-it('allows OAuth user creation through global registration or the OIDC user creation setting', function (string $provider, bool $isRegistrationEnabled, bool $allowRegistration, bool $expected) {
+it('allows OAuth user creation through global registration or the provider user creation setting', function (string $provider, bool $isRegistrationEnabled, bool $allowRegistration, bool $expected) {
     InstanceSettings::query()->whereKey(0)->update(['is_registration_enabled' => $isRegistrationEnabled]);
     Once::flush();
 
@@ -873,19 +901,133 @@ it('allows OAuth user creation through global registration or the OIDC user crea
     expect($setting->allowsUserCreation())->toBe($expected);
 })->with([
     'github, registration on' => ['github', true, false, true],
-    'github, registration off' => ['github', false, true, false],
-    'oidc, registration off, oidc user creation on' => ['oidc', false, true, true],
-    'oidc, registration off, oidc user creation off' => ['oidc', false, false, false],
-    'oidc, registration on, oidc user creation off' => ['oidc', true, false, true],
+    'github, registration off, user creation on' => ['github', false, true, true],
+    'github, registration off, user creation off' => ['github', false, false, false],
+    'authentik, registration off, user creation on' => ['authentik', false, true, true],
+    'oidc, registration off, user creation on' => ['oidc', false, true, true],
+    'oidc, registration off, user creation off' => ['oidc', false, false, false],
+    'oidc, registration on, user creation off' => ['oidc', true, false, true],
 ]);
 
-it('registers a new user from an unverified provider email when registration is enabled', function (string $provider, array $rawClaims) {
+it('does not register a new user from an unverified provider email when verified email is required', function (string $provider, array $rawClaims) {
     InstanceSettings::findOrFail(0)->update(['is_registration_enabled' => true]);
     $setting = OauthSetting::updateOrCreate(['provider' => $provider], [
         'client_id' => 'client-id',
         'client_secret' => 'client-secret',
         'base_url' => 'https://auth.example.com',
         'enabled' => true,
+        'require_email_verified' => true,
+    ]);
+
+    expect(fn () => app(OauthLoginService::class)->login($provider, (object) [
+        'email' => 'new-user@example.com',
+        'name' => 'New User',
+        'id' => 'new-provider-id',
+        'user' => $rawClaims,
+    ], $setting))->toThrow(HttpException::class, 'OAuth provider did not verify the email address');
+
+    expect(User::whereEmail('new-user@example.com')->exists())->toBeFalse()
+        ->and(OauthIdentity::count())->toBe(0);
+    $this->assertGuest();
+})->with([
+    'authentik default email scope' => ['authentik', ['email_verified' => false]],
+    'discord unverified' => ['discord', ['verified' => false]],
+    'gitlab unconfirmed' => ['gitlab', ['confirmed_at' => null]],
+    'zitadel without claim' => ['zitadel', []],
+]);
+
+it('requires a verified email for new accounts from every seeded provider except authentik', function () {
+    OauthSetting::query()->delete();
+
+    (new OauthSettingSeeder)->run();
+
+    expect(OauthSetting::where('require_email_verified', false)->pluck('provider')->all())->toBe(['authentik'])
+        ->and(OauthSetting::where('require_email_verified', true)->count())->toBe(OauthSetting::count() - 1);
+});
+
+it('allows user creation by default only for the generic OIDC provider', function () {
+    OauthSetting::query()->delete();
+
+    (new OauthSettingSeeder)->run();
+
+    expect(OauthSetting::where('allow_registration', true)->pluck('provider')->all())->toBe(['oidc']);
+});
+
+it('keeps user creation off for existing non-OIDC providers on upgrade', function () {
+    OauthSetting::query()->delete();
+    OauthSetting::create(['provider' => 'authentik', 'allow_registration' => true]);
+    OauthSetting::create(['provider' => 'github', 'allow_registration' => true]);
+    OauthSetting::create(['provider' => 'oidc', 'allow_registration' => true]);
+    $migration = require database_path('migrations/2026_12_20_120000_turn_off_user_creation_for_non_oidc_oauth_providers.php');
+
+    $migration->up();
+
+    expect(OauthSetting::where('allow_registration', true)->pluck('provider')->all())->toBe(['oidc']);
+});
+
+it('turns off verified email only for an existing authentik setting on upgrade', function () {
+    OauthSetting::create(['provider' => 'authentik']);
+    OauthSetting::create(['provider' => 'discord']);
+    $migration = require database_path('migrations/2026_12_01_202400_allow_unverified_email_sign_up_for_authentik.php');
+
+    $migration->up();
+
+    expect(OauthSetting::where('require_email_verified', false)->pluck('provider')->all())->toBe(['authentik']);
+});
+
+it('registers a new authentik user with the default authentik email scope', function () {
+    InstanceSettings::findOrFail(0)->update(['is_registration_enabled' => true]);
+    OauthSetting::query()->delete();
+    (new OauthSettingSeeder)->run();
+    $setting = OauthSetting::where('provider', 'authentik')->firstOrFail();
+    $setting->update(['client_id' => 'client-id', 'client_secret' => 'client-secret', 'base_url' => 'https://auth.example.com', 'enabled' => true]);
+
+    $user = app(OauthLoginService::class)->login('authentik', (object) [
+        'email' => 'new-user@example.com',
+        'name' => 'New User',
+        'id' => 'new-provider-id',
+        'user' => ['email_verified' => false],
+    ], $setting);
+
+    expect($user->email)->toBe('new-user@example.com');
+    $this->assertAuthenticatedAs($user);
+});
+
+it('keeps signing in an existing identity that has an unverified provider email', function () {
+    $setting = OauthSetting::updateOrCreate(['provider' => 'discord'], [
+        'client_id' => 'client-id',
+        'client_secret' => 'client-secret',
+        'enabled' => true,
+    ]);
+    $user = User::factory()->create(['email' => 'existing@example.com']);
+    OauthIdentity::create([
+        'user_id' => $user->id,
+        'provider' => 'discord',
+        'issuer' => OauthIdentityIssuer::forSetting($setting),
+        'provider_user_id' => 'existing-provider-id',
+        'email' => 'existing@example.com',
+        'raw_claims' => ['verified' => false],
+    ]);
+
+    $loggedIn = app(OauthLoginService::class)->login('discord', (object) [
+        'email' => 'existing@example.com',
+        'name' => 'Existing User',
+        'id' => 'existing-provider-id',
+        'user' => ['verified' => false],
+    ], $setting);
+
+    expect($loggedIn->is($user))->toBeTrue();
+    $this->assertAuthenticatedAs($user);
+});
+
+it('registers a new user from an unverified provider email when the provider allows it', function (string $provider, array $rawClaims) {
+    InstanceSettings::findOrFail(0)->update(['is_registration_enabled' => true]);
+    $setting = OauthSetting::updateOrCreate(['provider' => $provider], [
+        'client_id' => 'client-id',
+        'client_secret' => 'client-secret',
+        'base_url' => 'https://auth.example.com',
+        'enabled' => true,
+        'require_email_verified' => false,
     ]);
 
     $user = app(OauthLoginService::class)->login($provider, (object) [
@@ -910,6 +1052,7 @@ it('tells a new user with an unverified provider email that registration is disa
         'client_secret' => 'client-secret',
         'base_url' => 'https://auth.example.com',
         'enabled' => true,
+        'require_email_verified' => false,
     ]);
 
     expect(fn () => app(OauthLoginService::class)->login('authentik', (object) [
@@ -922,3 +1065,58 @@ it('tells a new user with an unverified provider email that registration is disa
     expect(User::count())->toBe(0);
     $this->assertGuest();
 });
+
+it('sends the verification email to a new user of a non-oidc provider on cloud', function () {
+    config()->set('constants.coolify.self_hosted', false);
+    config()->set('app.maintenance.driver', 'file');
+    Queue::fake();
+    User::factory()->create(['email' => 'existing@example.com']);
+    OauthSetting::where('provider', 'google')->update(['allow_registration' => true]);
+    mockGoogleCallbackUser([
+        'id' => 'new-google-id',
+        'email' => 'new@example.com',
+        'name' => 'New User',
+        'user' => ['email_verified' => true, 'hd' => 'example.com'],
+    ]);
+
+    $this->get(route('auth.callback', 'google'))->assertRedirect('/');
+
+    $user = User::whereEmail('new@example.com')->firstOrFail();
+    Queue::assertPushed(SendVerificationEmailJob::class, fn (SendVerificationEmailJob $job) => $job->user->is($user));
+});
+
+it('completes the newest oauth sign-in after an older tab returns first', function (array $olderTabQuery) {
+    $user = User::factory()->create(['email' => 'existing@example.com']);
+    OauthIdentity::create([
+        'user_id' => $user->id,
+        'provider' => 'google',
+        'issuer' => 'google',
+        'provider_user_id' => 'google-user-id',
+        'email' => 'existing@example.com',
+    ]);
+
+    $provider = Mockery::mock();
+    $provider->shouldReceive('setConfig')->andReturnSelf();
+    $provider->shouldReceive('with')->andReturnSelf();
+    $provider->shouldReceive('user')->once()->andReturn((object) [
+        'id' => 'google-user-id',
+        'email' => 'existing@example.com',
+        'name' => 'Existing User',
+        'user' => ['email_verified' => true, 'hd' => 'example.com'],
+    ]);
+    Socialite::shouldReceive('driver')->with('google')->andReturn($provider);
+
+    $this->withSession(['state' => 'newest-state'])
+        ->get(route('auth.callback', ['provider' => 'google', 'code' => 'older-code'] + $olderTabQuery))
+        ->assertRedirect(route('login'));
+    $this->assertGuest();
+    expect(session('state'))->toBe('newest-state');
+
+    $this->get(route('auth.callback', ['provider' => 'google', 'code' => 'newest-code', 'state' => 'newest-state']))
+        ->assertRedirect('/');
+    $this->assertAuthenticatedAs($user);
+})->with([
+    'older state' => [['state' => 'older-state']],
+    'no state' => [[]],
+    'array state' => [['state' => ['newest-state']]],
+]);

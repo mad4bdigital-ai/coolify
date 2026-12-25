@@ -83,10 +83,12 @@ it('creates Server with all fillable attributes', function () {
         'private_key_id' => $this->server->private_key_id,
         'cloud_provider_token_id' => $cloudToken->id,
         'team_id' => $this->team->id,
-        'hetzner_server_id' => 'htz-12345',
+        'hetzner_server_id' => 12345,
         'hetzner_server_status' => 'running',
         'digitalocean_droplet_id' => 987654,
         'digitalocean_droplet_status' => 'active',
+        'hostinger_virtual_machine_id' => 17923,
+        'hostinger_virtual_machine_status' => 'running',
         'is_validating' => false,
         'detected_traefik_version' => 'v2.10.0',
         'traefik_outdated_info' => 'Up to date',
@@ -102,10 +104,12 @@ it('creates Server with all fillable attributes', function () {
     expect((string) $server->description)->toBe('A test server with all fillable attrs');
     expect($server->private_key_id)->toBe($this->server->private_key_id);
     expect($server->cloud_provider_token_id)->toBe($cloudToken->id);
-    expect($server->hetzner_server_id)->toBe('htz-12345');
+    expect($server->hetzner_server_id)->toBe(12345);
     expect($server->hetzner_server_status)->toBe('running');
     expect($server->digitalocean_droplet_id)->toBe(987654);
     expect($server->digitalocean_droplet_status)->toBe('active');
+    expect($server->hostinger_virtual_machine_id)->toBe(17923);
+    expect($server->hostinger_virtual_machine_status)->toBe('running');
     expect($server->ip_previous)->toBe('10.0.0.1');
 });
 
@@ -334,8 +338,6 @@ it('creates ServerSetting with all fillable attributes', function () {
         'is_logdrain_newrelic_enabled' => true,
         'logdrain_newrelic_license_key' => 'nr-license-key-123',
         'logdrain_newrelic_base_uri' => 'https://log-api.newrelic.com',
-        'is_logdrain_highlight_enabled' => false,
-        'logdrain_highlight_project_id' => 'hl-proj-123',
         'is_logdrain_axiom_enabled' => true,
         'logdrain_axiom_dataset_name' => 'coolify-logs',
         'logdrain_axiom_api_key' => 'axiom-key-456',
@@ -847,7 +849,7 @@ it('creates StandaloneSqlite with all fillable attributes', function () {
         'is_log_drain_enabled' => false,
         'is_include_timestamps' => false,
         'status' => 'running',
-        'image' => 'peakimages/sqlite:3.53.4-v0.1.0',
+        'image' => 'peakimages/sqlite:3.54.1-v0.2.0',
         'limits_memory' => '1g',
         'limits_memory_swap' => '2g',
         'limits_memory_swappiness' => 30,

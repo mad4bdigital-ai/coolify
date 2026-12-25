@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Notifications;
 
+use App\Livewire\Notifications\Concerns\ThrottlesTestNotifications;
 use App\Livewire\Notifications\Concerns\TogglesNotificationEvents;
 use App\Models\Team;
 use App\Models\WebhookNotificationSettings;
@@ -13,7 +14,7 @@ use Livewire\Component;
 
 class Webhook extends Component
 {
-    use AuthorizesRequests, TogglesNotificationEvents;
+    use AuthorizesRequests, ThrottlesTestNotifications, TogglesNotificationEvents;
 
     public Team $team;
 
@@ -22,7 +23,7 @@ class Webhook extends Component
     #[Validate(['boolean'])]
     public bool $webhookEnabled = false;
 
-    #[Validate(['nullable', new SafeWebhookUrl])]
+    #[Validate(['required_if:webhookEnabled,true', 'nullable', new SafeWebhookUrl])]
     public ?string $webhookUrl = null;
 
     #[Validate(['boolean'])]
@@ -70,6 +71,9 @@ class Webhook extends Component
     #[Validate(['boolean'])]
     public bool $traefikOutdatedWebhookNotifications = true;
 
+    #[Validate(['boolean'])]
+    public bool $imageVulnerabilitiesWebhookNotifications = false;
+
     public function mount()
     {
         try {
@@ -104,6 +108,7 @@ class Webhook extends Component
             $this->settings->server_unreachable_webhook_notifications = $this->serverUnreachableWebhookNotifications;
             $this->settings->server_patch_webhook_notifications = $this->serverPatchWebhookNotifications;
             $this->settings->traefik_outdated_webhook_notifications = $this->traefikOutdatedWebhookNotifications;
+            $this->settings->image_vulnerabilities_webhook_notifications = $this->imageVulnerabilitiesWebhookNotifications;
 
             $changedFields = array_keys($this->settings->getDirty());
             $this->settings->save();
@@ -130,6 +135,7 @@ class Webhook extends Component
             $this->serverUnreachableWebhookNotifications = $this->settings->server_unreachable_webhook_notifications;
             $this->serverPatchWebhookNotifications = $this->settings->server_patch_webhook_notifications;
             $this->traefikOutdatedWebhookNotifications = $this->settings->traefik_outdated_webhook_notifications;
+            $this->imageVulnerabilitiesWebhookNotifications = $this->settings->image_vulnerabilities_webhook_notifications;
         }
     }
 
@@ -210,8 +216,10 @@ class Webhook extends Component
         try {
             $this->authorize('sendTest', $this->settings);
 
-            $this->team->notify(new Test(channel: 'webhook'));
-            $this->dispatch('success', 'Test notification sent.');
+            $this->throttleTestNotification('webhook', function () {
+                $this->team->notify(new Test(channel: 'webhook'));
+                $this->dispatch('success', 'Test notification sent.');
+            });
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }

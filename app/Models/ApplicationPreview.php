@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Support\DomainPortOverrides;
+use App\Support\DomainUrlParts;
 use App\Support\ValidationPatterns;
 use App\Traits\HasRestartLimit;
 use App\Traits\ReleasesManagedDnsRecords;
@@ -34,6 +35,7 @@ class ApplicationPreview extends BaseModel
         'last_online_at',
         'domain_dns_statuses',
         'domain_port_overrides',
+        'keeps_production_values',
     ];
 
     protected $hidden = [
@@ -44,7 +46,20 @@ class ApplicationPreview extends BaseModel
         'pull_request_id' => 'integer',
         'domain_dns_statuses' => 'array',
         'domain_port_overrides' => 'array',
+        'keeps_production_values' => 'boolean',
+        'is_same_repository' => 'boolean',
     ];
+
+    /**
+     * Records whether the branch of the pull request is in the repository of the application. Only then
+     * does the preview deploy the Compose file of its pull request (ApplicationDeploymentJob::usesPullRequestComposeFile()).
+     */
+    public function recordSameRepository(bool $isSameRepository): void
+    {
+        if ($this->is_same_repository !== $isSameRepository) {
+            $this->forceFill(['is_same_repository' => $isSameRepository])->save();
+        }
+    }
 
     protected static function booted(): void
     {
@@ -54,10 +69,13 @@ class ApplicationPreview extends BaseModel
 
             if (data_get($preview, 'application.build_pack') === 'dockercompose') {
                 $composeFile = $application->parse(pull_request_id: $preview->pull_request_id);
-                foreach ($preview->generatedComposeVolumeNames($application, collect(data_get($composeFile, 'volumes', []))) as $volumeName) {
+                $volumeNames = $preview->generatedComposeVolumeNames($application, collect(data_get($composeFile, 'volumes', [])));
+                foreach ($volumeNames as $volumeName) {
                     // Docker does not remove a volume that a container still uses, also with -f.
                     instant_remote_process(['docker volume rm -f '.escapeshellarg($volumeName)], $server, false);
                 }
+                // The compose parser stores preview volumes on the application, not on the preview
+                $application->persistentStorages()->whereIn('name', $volumeNames)->delete();
                 $preview->removeComposePreviewNetwork($application, $server);
             } else {
                 // Regular application volume cleanup
@@ -190,11 +208,27 @@ class ApplicationPreview extends BaseModel
 
     public function persistentStorages()
     {
-        return $this->morphMany(LocalPersistentVolume::class, 'resource');
+        return $this->morphMany(LocalPersistentVolume::class, 'resource')->orderBy('id');
     }
 
-    public function generate_preview_fqdn(bool $generateWithoutApplicationDomain = false)
+    /**
+     * Set the preview domains from the preview URL template.
+     *
+     * With $keepExistingDomains, domains already stored on the preview (for example custom
+     * domains set in the UI) are kept, and only an empty preview gets generated domains.
+     */
+    public function generate_preview_fqdn(bool $generateWithoutApplicationDomain = false, bool $keepExistingDomains = false)
     {
+        $existingFqdn = $keepExistingDomains ? $this->withoutApplicationDomains($this->fqdn) : null;
+        if (filled($existingFqdn)) {
+            $normalized = DomainPortOverrides::normalize($existingFqdn, $this->domain_port_overrides);
+            $this->fqdn = $normalized['fqdn'];
+            $this->domain_port_overrides = $normalized['overrides'];
+            $this->save();
+
+            return $this;
+        }
+
         $applicationFqdn = $this->application->fqdn;
         if (! $applicationFqdn && $generateWithoutApplicationDomain) {
             $applicationFqdn = generateUrl(
@@ -218,7 +252,13 @@ class ApplicationPreview extends BaseModel
         return $this;
     }
 
-    public function generate_preview_fqdn_compose(bool $generateWithoutApplicationDomain = false)
+    /**
+     * Set the preview domain of every compose service from the preview URL template.
+     *
+     * With $keepExistingDomains, a service that already has domains on the preview keeps them,
+     * and only services without a preview domain get generated domains.
+     */
+    public function generate_preview_fqdn_compose(bool $generateWithoutApplicationDomain = false, bool $keepExistingDomains = false)
     {
         $applicationDomains = json_decode($this->application->docker_compose_domains ?: '[]', true) ?: [];
         $previewDomains = json_decode(data_get($this, 'docker_compose_domains') ?: '[]', true) ?: [];
@@ -259,6 +299,21 @@ class ApplicationPreview extends BaseModel
         $docker_compose_domains = [];
         $previewPortOverrides = [];
         foreach ($serviceNames as $service_name) {
+            $existingPreviewDomains = $keepExistingDomains
+                ? DomainPortOverrides::normalize($this->withoutApplicationDomains(getComposeServiceDomainString($previewDomains, $service_name)), $this->domain_port_overrides)
+                : ['fqdn' => null, 'overrides' => null];
+            if (filled($existingPreviewDomains['fqdn'])) {
+                $docker_compose_domains = putComposeServiceDomain(
+                    $docker_compose_domains,
+                    $service_name,
+                    $existingPreviewDomains['fqdn'],
+                    $serviceNames,
+                );
+                $previewPortOverrides = array_merge($previewPortOverrides, $existingPreviewDomains['overrides'] ?? []);
+
+                continue;
+            }
+
             $domain_string = getComposeServiceDomainString($applicationDomains, $service_name);
 
             if (empty($domain_string)) {
@@ -323,6 +378,47 @@ class ApplicationPreview extends BaseModel
     }
 
     /**
+     * Remove the domains of the application from a comma-separated list of preview domains.
+     * A preview with a domain of its application gets a router with the same rule and takes its traffic.
+     */
+    private function withoutApplicationDomains(?string $fqdn): ?string
+    {
+        if (blank($fqdn)) {
+            return null;
+        }
+
+        $applicationDomains = collect(json_decode($this->application->docker_compose_domains ?: '[]', true) ?: [])
+            ->map(fn (mixed $entry): ?string => composeDomainEntryString($entry))
+            ->push($this->application->fqdn)
+            ->filter()
+            ->flatMap(fn (string $domains): array => explode(',', $domains))
+            ->map(fn (string $domain): string => self::routingKey($domain))
+            ->filter()
+            ->all();
+
+        $kept = collect(explode(',', $fqdn))
+            ->map(fn (string $domain): string => trim($domain))
+            ->filter()
+            ->reject(fn (string $domain): bool => in_array(self::routingKey($domain), $applicationDomains, true))
+            ->implode(',');
+
+        return $kept === '' ? null : $kept;
+    }
+
+    /**
+     * The host and path that the proxy routes on: scheme, port, case, and a trailing slash do not matter.
+     */
+    private static function routingKey(string $domain): string
+    {
+        $parts = DomainUrlParts::split(trim($domain));
+        if ($parts['host'] === '') {
+            return '';
+        }
+
+        return strtolower($parts['host']).rtrim($parts['path'], '/');
+    }
+
+    /**
      * @return array{url: string, port: ?int}
      */
     public function generatedPreviewDomain(string $sourceDomain): array
@@ -352,7 +448,7 @@ class ApplicationPreview extends BaseModel
     }
 
     /**
-     * Original compose service names for this preview (PR suffix stripped), excluding database images.
+     * Compose service names for this preview (the PR suffix of the legacy parser stripped), excluding database images.
      *
      * @return list<string>
      */
@@ -370,9 +466,9 @@ class ApplicationPreview extends BaseModel
                 continue;
             }
 
-            $names[] = str((string) $serviceName)
-                ->replaceLast('-pr-'.$this->pull_request_id, '')
-                ->toString();
+            $names[] = $this->application->renamesPreviewComposeServices()
+                ? str((string) $serviceName)->replaceLast('-pr-'.$this->pull_request_id, '')->toString()
+                : (string) $serviceName;
         }
 
         return array_values(array_unique($names));

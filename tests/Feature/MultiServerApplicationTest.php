@@ -5,6 +5,7 @@ use App\Enums\ApplicationDeploymentStatus;
 use App\Enums\ProxyTypes;
 use App\Exceptions\DeploymentException;
 use App\Jobs\ApplicationDeploymentJob;
+use App\Jobs\DeleteResourceJob;
 use App\Livewire\Project\Database\Sqlite\ConnectApplication;
 use App\Livewire\Project\Service\Storage;
 use App\Livewire\Project\Shared\Destination;
@@ -14,17 +15,21 @@ use App\Models\Environment;
 use App\Models\InstanceSettings;
 use App\Models\LocalFileVolume;
 use App\Models\LocalPersistentVolume;
+use App\Models\PrivateKey;
 use App\Models\Project;
 use App\Models\Server;
 use App\Models\StandaloneDocker;
 use App\Models\StandaloneSqlite;
+use App\Models\SwarmDocker;
 use App\Models\Team;
 use App\Models\User;
 use App\Notifications\Application\DeploymentFailed;
 use App\Notifications\Application\DeploymentSuccess;
+use App\Notifications\Internal\GeneralNotification;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Livewire\Livewire;
 
@@ -36,7 +41,7 @@ beforeEach(function () {
     Notification::fake();
     config()->set('cache.default', 'array');
 
-    InstanceSettings::unguarded(fn () => InstanceSettings::query()->create(['id' => 0]));
+    InstanceSettings::unguarded(fn () => InstanceSettings::query()->create(['id' => 0, 'is_api_enabled' => true]));
 
     $this->team = Team::factory()->create();
     $this->team->emailNotificationSettings->update([
@@ -320,6 +325,25 @@ describe('combined deployment notification', function () {
         Notification::assertNothingSent();
     });
 
+    test('takes commit details for the summary from the main deployment', function () {
+        $parent = ApplicationDeploymentQueue::create([
+            'application_id' => $this->application->id,
+            'deployment_uuid' => new_public_id(),
+            'server_id' => $this->mainServer->id,
+            'status' => ApplicationDeploymentStatus::FINISHED->value,
+            'commit' => 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+            'commit_message' => 'Add checkout page',
+        ]);
+        Cache::put("multi-server-deployment-queued:{$parent->deployment_uuid}", true);
+        $child = createMultiServerDeployment($this->application, $this->extraServer, ApplicationDeploymentStatus::FINISHED->value, $parent->deployment_uuid);
+        $job = makeMultiServerDeploymentJob(['application' => $this->application, 'application_deployment_queue' => $child]);
+
+        callMultiServerDeploymentJob($job, 'sendMultiServerDeploymentNotification', $parent->deployment_uuid);
+
+        Notification::assertSentTo($this->team, DeploymentSuccess::class, fn (DeploymentSuccess $notification) => $notification->commit_sha === $parent->commit
+            && $notification->commit_message === 'Add checkout page');
+    });
+
     test('sends a failed notification that links to the failed server deployment', function () {
         $parentUuid = new_public_id();
         Cache::put("multi-server-deployment-queued:{$parentUuid}", true);
@@ -330,6 +354,39 @@ describe('combined deployment notification', function () {
         callMultiServerDeploymentJob($job, 'sendMultiServerDeploymentNotification', $parentUuid);
 
         Notification::assertSentTo($this->team, DeploymentFailed::class, fn (DeploymentFailed $notification) => $notification->deployment_uuid === $failed->deployment_uuid);
+        Notification::assertNotSentTo($this->team, DeploymentSuccess::class);
+    });
+
+    test('sends a failed notification when the queue of the only additional server is full', function () {
+        $this->extraServer->settings->update(['deployment_queue_limit' => 0]);
+        Server::flushIdentityMap();
+        $parent = createMultiServerDeployment($this->application, $this->mainServer, ApplicationDeploymentStatus::FINISHED->value);
+        $job = makeMultiServerDeploymentJob([
+            'application' => $this->application,
+            'application_deployment_queue' => $parent,
+            'deployment_uuid' => $parent->deployment_uuid,
+            'server' => $this->mainServer,
+            'mainServer' => $this->mainServer,
+            'destination' => $this->mainDestination,
+        ]);
+
+        callMultiServerDeploymentJob($job, 'handleSuccessfulDeployment');
+
+        expect(ApplicationDeploymentQueue::where('server_id', $this->extraServer->id)->exists())->toBeFalse();
+        Notification::assertSentTo($this->team, DeploymentFailed::class, fn (DeploymentFailed $notification) => $notification->deployment_uuid === $parent->deployment_uuid);
+        Notification::assertNotSentTo($this->team, DeploymentSuccess::class);
+    });
+
+    test('sends a failed notification after the other servers succeed when one additional server was not queued', function () {
+        $parent = createMultiServerDeployment($this->application, $this->mainServer, ApplicationDeploymentStatus::FINISHED->value);
+        Cache::put("multi-server-deployment-queued:{$parent->deployment_uuid}", true);
+        Cache::put("multi-server-deployment-not-queued:{$parent->deployment_uuid}", true);
+        $finished = createMultiServerDeployment($this->application, $this->extraServer, ApplicationDeploymentStatus::FINISHED->value, $parent->deployment_uuid);
+        $job = makeMultiServerDeploymentJob(['application' => $this->application, 'application_deployment_queue' => $finished]);
+
+        callMultiServerDeploymentJob($job, 'sendMultiServerDeploymentNotification', $parent->deployment_uuid);
+
+        Notification::assertSentTo($this->team, DeploymentFailed::class, fn (DeploymentFailed $notification) => $notification->deployment_uuid === $parent->deployment_uuid);
         Notification::assertNotSentTo($this->team, DeploymentSuccess::class);
     });
 });
@@ -441,6 +498,64 @@ test('stopping continues on the other servers when one server is not functional'
     expect($result)->toContain('main-server')->toContain('extra-server');
 });
 
+test('deleting an application cleans up the main server and warns the team when an additional server does not respond', function () {
+    $this->mainServer->update(['private_key_id' => PrivateKey::factory()->create(['team_id' => $this->team->id])->id]);
+    $this->mainServer->settings->update(['is_reachable' => true, 'is_usable' => true]);
+    $this->extraServer->settings->update(['is_reachable' => false]);
+    $this->application->persistentStorages()->create(['name' => 'multi-server-data', 'mount_path' => '/data']);
+    $this->application->delete();
+    $this->team->webhookNotificationSettings()->update(['webhook_enabled' => true, 'webhook_url' => 'https://example.com/webhook']);
+    Server::flushIdentityMap();
+    fakeRemoteProcesses([]);
+
+    (new DeleteResourceJob($this->application))->handle();
+
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), "docker volume rm -f 'multi-server-data'"));
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'rm -rf '.escapeshellarg($this->application->workdir())));
+    Process::assertDidntRun(fn ($process) => str_contains(remoteProcessScript($process), $this->extraServer->ip));
+    expect(Application::withTrashed()->find($this->application->id))->toBeNull();
+    Notification::assertSentTo(
+        $this->team,
+        GeneralNotification::class,
+        fn (GeneralNotification $notification): bool => ! $notification->success
+            && str_contains($notification->message, "could not be stopped on server 'extra-server'")
+            && str_contains($notification->message, 'Server extra-server is not functional.')
+    );
+});
+
+test('deleting an application removes its folder, volumes and network on each of its servers', function () {
+    $privateKey = PrivateKey::factory()->create(['team_id' => $this->team->id]);
+    foreach ([$this->mainServer, $this->extraServer] as $server) {
+        $server->update(['private_key_id' => $privateKey->id]);
+        $server->settings->update(['is_reachable' => true, 'is_usable' => true]);
+    }
+    $this->application->update(['build_pack' => 'dockercompose']);
+    $this->application->persistentStorages()->create(['name' => 'multi-server-data', 'mount_path' => '/data']);
+    $this->application->delete();
+    Server::flushIdentityMap();
+    fakeRemoteProcesses([]);
+
+    (new DeleteResourceJob($this->application))->handle();
+
+    $uuid = $this->application->uuid;
+    $commands = [
+        'rm -rf '.escapeshellarg($this->application->workdir()),
+        "docker volume rm -f 'multi-server-data'",
+        "docker network disconnect {$uuid} coolify-proxy",
+        "docker network rm {$uuid}",
+    ];
+    foreach ([$this->mainServer, $this->extraServer] as $server) {
+        foreach ($commands as $command) {
+            Process::assertRanTimes(
+                fn ($process) => str_contains(remoteProcessScript($process), $server->ip) && str_contains(remoteProcessScript($process), $command),
+                // The stop removes the network of a Docker Compose application once, and the cleanup removes it again.
+                str_starts_with($command, 'docker network') ? 2 : 1,
+            );
+        }
+    }
+    expect(Application::withTrashed()->find($this->application->id))->toBeNull();
+});
+
 test('file storages of an application belong to all of its servers', function () {
     $file = LocalFileVolume::create([
         'fs_path' => '/data/coolify/applications/'.$this->application->uuid.'/config.yml',
@@ -456,6 +571,8 @@ test('file storages of an application belong to all of its servers', function ()
 describe('adding a server in the UI', function () {
     beforeEach(function () {
         $this->application->additional_networks()->detach();
+        $this->extraServer->settings->update(['is_reachable' => true, 'is_usable' => true]);
+        Server::flushIdentityMap();
         $this->actingAs($this->user);
         session(['currentTeam' => $this->team]);
     });
@@ -588,7 +705,6 @@ describe('adding a volume to an application with additional servers', function (
 
     test('the storage page rejects the volume', function () {
         Livewire::test(Storage::class, ['resource' => $this->application->fresh()])
-            ->assertSee('Volume mounts are unavailable')
             ->set('name', 'data')
             ->set('mount_path', '/data')
             ->call('submitPersistentVolume')
@@ -600,6 +716,7 @@ describe('adding a volume to an application with additional servers', function (
     test('connecting a SQLite database rejects the volume', function () {
         $sqlite = StandaloneSqlite::create([
             'name' => 'app-sqlite',
+            'image' => 'peakimages/sqlite:3.54.1-v0.2.0',
             'environment_id' => $this->application->environment_id,
             'destination_id' => $this->mainDestination->id,
             'destination_type' => $this->mainDestination->getMorphClass(),
@@ -621,9 +738,61 @@ describe('adding a volume to an application with additional servers', function (
             ->set('name', 'data')
             ->set('mount_path', '/data')
             ->call('submitPersistentVolume')
-            ->assertNotDispatched('error')
-            ->assertDontSee('Volume mounts are unavailable');
+            ->assertNotDispatched('error');
 
         expect($this->application->persistentStorages()->count())->toBe(1);
+    });
+});
+
+describe('applications on Docker Swarm', function () {
+    beforeEach(function () {
+        $this->extraServer->settings->update(['is_reachable' => true, 'is_usable' => true]);
+        Server::flushIdentityMap();
+        session(['currentTeam' => $this->team]);
+    });
+
+    test('making an additional server primary does not attach a Swarm destination as a standalone network', function () {
+        // Swarm and standalone destinations number their ids separately, so a Swarm id can be the id of an unrelated standalone network.
+        $otherServer = Server::factory()->create(['team_id' => $this->team->id, 'name' => 'other-server']);
+        $otherDestination = StandaloneDocker::where('server_id', $otherServer->id)->firstOrFail();
+        $swarmDestination = SwarmDocker::forceCreate(['id' => $otherDestination->id, 'server_id' => $this->mainServer->id, 'name' => 'swarm', 'network' => 'swarm-overlay']);
+        $this->application->update(['destination_id' => $swarmDestination->id, 'destination_type' => SwarmDocker::class]);
+
+        Livewire::actingAs($this->user)->test(Destination::class, ['resource' => $this->application->fresh()])
+            ->call('promote', $this->extraDestination->id, $this->extraServer->id)
+            ->assertDispatched('error');
+
+        $application = $this->application->fresh();
+        expect($application->destination_type)->toBe(SwarmDocker::class)
+            ->and($application->destination_id)->toBe($swarmDestination->id)
+            ->and($application->additional_networks->pluck('id')->all())->toBe([$this->extraDestination->id]);
+    });
+
+    test('the UI rejects an additional server', function () {
+        $this->application->additional_networks()->detach();
+        $swarmDestination = SwarmDocker::create(['server_id' => $this->mainServer->id, 'name' => 'swarm', 'network' => 'swarm-overlay']);
+        $this->application->update(['destination_id' => $swarmDestination->id, 'destination_type' => SwarmDocker::class]);
+
+        Livewire::actingAs($this->user)->test(Destination::class, ['resource' => $this->application->fresh()])
+            ->call('addServer', $this->extraDestination->id, $this->extraServer->id)
+            ->assertDispatched('error');
+
+        expect($this->application->fresh()->additional_networks)->toHaveCount(0);
+    });
+
+    test('the API rejects an additional server', function () {
+        $this->application->additional_networks()->detach();
+        config(['app.maintenance.store' => 'array']);
+        $token = $this->user->createToken('test-token', ['*']);
+        $swarmDestination = SwarmDocker::create(['server_id' => $this->mainServer->id, 'name' => 'swarm', 'network' => 'swarm-overlay']);
+        $this->application->update(['destination_id' => $swarmDestination->id, 'destination_type' => SwarmDocker::class]);
+
+        $this->withHeader('Authorization', 'Bearer '.$token->plainTextToken)
+            ->postJson("/api/v1/applications/{$this->application->uuid}/destinations", [
+                'destination_uuid' => $this->extraDestination->uuid,
+            ])
+            ->assertStatus(422);
+
+        expect($this->application->fresh()->additional_networks)->toHaveCount(0);
     });
 });

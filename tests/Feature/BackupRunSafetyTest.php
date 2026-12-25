@@ -65,7 +65,7 @@ function backupRunSafetyFakeRemoteCommands(array $outputs = []): Collection
 {
     $commands = collect();
     Process::fake(function ($process) use ($commands, $outputs) {
-        $command = is_array($process->command) ? implode(' ', $process->command) : $process->command;
+        $command = is_array(remoteProcessScript($process)) ? implode(' ', remoteProcessScript($process)) : remoteProcessScript($process);
         $commands->push($command);
         foreach ($outputs as $needle => $output) {
             if (str_contains($command, $needle)) {
@@ -186,6 +186,73 @@ it('does not run a lost backup occurrence again when a newer occurrence already 
     expect($lost->fresh()->status)->toBe('failed');
 });
 
+// --- Disabled schedules ---
+
+it('skips a queued database backup occurrence when its schedule was disabled after it was queued', function () {
+    $database = create_standalone_postgresql($this->environment->id, $this->destination, ['status' => 'running:healthy']);
+    $backup = backupRunSafetySchedule($database, $this->team);
+    $occurrence = backupRunSafetyOccurrence("scheduled-backup:{$backup->id}", 'database-backup', $backup->id);
+    $job = new DatabaseBackupJob($backup, $occurrence->uuid);
+    ScheduledDatabaseBackup::query()->whereKey($backup->id)->update(['enabled' => false]);
+    $commands = backupRunSafetyFakeRemoteCommands();
+
+    dispatch_sync($job);
+
+    expect($occurrence->fresh()->status)->toBe('skipped')
+        ->and(ScheduledDatabaseBackupExecution::query()->exists())->toBeFalse()
+        ->and($commands)->toBeEmpty();
+});
+
+it('does not run a lost database backup occurrence late when its schedule was disabled', function () {
+    Carbon::setTestNow(Carbon::create(2026, 9, 17, 12, 0, 0, 'UTC'));
+    Queue::fake();
+    $database = create_standalone_postgresql($this->environment->id, $this->destination, ['status' => 'running:healthy']);
+    $backup = backupRunSafetySchedule($database, $this->team, ['enabled' => false]);
+    $lost = ScheduledJobDelivery::create([
+        'schedule_key' => "scheduled-backup:{$backup->id}",
+        'scheduled_for' => Carbon::create(2026, 9, 17, 11, 0, 0, 'UTC'),
+        'job_type' => 'database-backup',
+        'resource_id' => $backup->id,
+        'status' => 'enqueued',
+        'enqueued_at' => now()->subMinutes(ScheduledJobDeliveryService::ENQUEUED_STALE_AFTER_MINUTES + 1),
+    ]);
+    $commands = backupRunSafetyFakeRemoteCommands();
+
+    app(ScheduledJobDeliveryService::class)->recoverStaleEnqueued();
+    Queue::assertPushed(DatabaseBackupJob::class, 1);
+    Queue::pushed(DatabaseBackupJob::class)->each(fn (DatabaseBackupJob $job) => $job->handle());
+
+    expect($lost->fresh()->status)->toBe('skipped')
+        ->and(ScheduledDatabaseBackupExecution::query()->exists())->toBeFalse()
+        ->and($commands)->toBeEmpty();
+});
+
+it('runs backup now of a disabled database backup schedule', function () {
+    $database = create_standalone_postgresql($this->environment->id, $this->destination, ['status' => 'running:healthy']);
+    $backup = backupRunSafetySchedule($database, $this->team, ['enabled' => false]);
+    $commands = backupRunSafetyFakeRemoteCommands();
+
+    dispatch_sync(new DatabaseBackupJob($backup));
+
+    expect($commands->filter(fn (string $command) => str_contains($command, 'pg_dump')))->not->toBeEmpty()
+        ->and(ScheduledDatabaseBackupExecution::query()->sole()->status)->toBe('success');
+});
+
+it('skips a queued volume backup occurrence when its schedule was disabled after it was queued', function () {
+    $volume = backupRunSafetyVolume($this->environment, $this->destination);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->team->id, 'frequency' => 'daily', 'enabled' => true]);
+    $occurrence = backupRunSafetyOccurrence("scheduled-volume-backup:{$backup->id}", 'volume-backup', $backup->id);
+    $job = new VolumeBackupJob($backup, $occurrence->uuid);
+    $backup->newQuery()->whereKey($backup->id)->update(['enabled' => false]);
+    $commands = backupRunSafetyFakeRemoteCommands();
+
+    dispatch_sync($job);
+
+    expect($occurrence->fresh()->status)->toBe('skipped')
+        ->and(ScheduledVolumeBackupExecution::query()->exists())->toBeFalse()
+        ->and($commands)->toBeEmpty();
+});
+
 // --- Imports and starts (M10) ---
 
 it('does not back up a database while a start or import of it is in progress', function (Closure $startOperation) {
@@ -269,7 +336,7 @@ it('stores service database backups in the folder of earlier releases', function
         'status' => 'running:healthy',
     ]);
     $backup = backupRunSafetySchedule($database, $this->team);
-    backupRunSafetyFakeRemoteCommands(['env | grep POSTGRES_' => "POSTGRES_USER=rallly\nPOSTGRES_DB=rallly"]);
+    backupRunSafetyFakeRemoteCommands(['| grep -E' => "POSTGRES_USER=rallly\nPOSTGRES_DB=rallly"]);
 
     (new DatabaseBackupJob($backup))->handle();
 
@@ -277,9 +344,143 @@ it('stores service database backups in the folder of earlier releases', function
         ->toContain("/rallly-rallly_db-{$service->uuid}/pg-dump-rallly-");
 });
 
+it('backs up a service PostgreSQL database as the user from PGUSER or POSTGRESQL_USERNAME', function (string $env, string $user) {
+    $service = Service::factory()->create([
+        'server_id' => $this->server->id,
+        'destination_id' => $this->destination->id,
+        'destination_type' => $this->destination->getMorphClass(),
+        'environment_id' => $this->environment->id,
+    ]);
+    $database = ServiceDatabase::create([
+        'service_id' => $service->id,
+        'name' => 'app_db',
+        'image' => 'postgres:16-alpine',
+        'status' => 'running:healthy',
+    ]);
+    $backup = backupRunSafetySchedule($database, $this->team);
+    $commands = backupRunSafetyFakeRemoteCommands(['| grep -E' => $env."\nPOSTGRES_DB=app"]);
+
+    (new DatabaseBackupJob($backup))->handle();
+
+    expect($commands->first(fn (string $command) => str_contains($command, 'pg_dump')))
+        ->toContain("--username '\\''{$user}'\\''");
+})->with([
+    'PGUSER' => ['PGUSER=pguser', 'pguser'],
+    'Bitnami POSTGRESQL_USERNAME' => ['POSTGRESQL_USERNAME=bitnami', 'bitnami'],
+    'POSTGRES_USER wins' => ["POSTGRES_USER=app\nPGUSER=pguser", 'app'],
+]);
+
+it('keeps owners and privileges in a single PostgreSQL database backup', function () {
+    $service = Service::factory()->create([
+        'server_id' => $this->server->id,
+        'destination_id' => $this->destination->id,
+        'destination_type' => $this->destination->getMorphClass(),
+        'environment_id' => $this->environment->id,
+    ]);
+    $database = ServiceDatabase::create([
+        'service_id' => $service->id,
+        'name' => 'supabase-db',
+        'image' => 'supabase/postgres:15.14.1.163',
+        'status' => 'running:healthy',
+    ]);
+    $backup = backupRunSafetySchedule($database, $this->team);
+    $commands = backupRunSafetyFakeRemoteCommands(['| grep -E' => "POSTGRES_USER=postgres\nPOSTGRES_DB=postgres"]);
+
+    (new DatabaseBackupJob($backup))->handle();
+
+    expect($commands->first(fn (string $command) => str_contains($command, 'pg_dump')))
+        ->toContain('pg_dump --format=custom --username')
+        ->not->toContain('--no-acl')
+        ->not->toContain('--no-owner');
+});
+
+function backupRunSafetyServiceDatabase(Server $server, StandaloneDocker $destination, Environment $environment, string $image): ServiceDatabase
+{
+    $service = Service::factory()->create([
+        'server_id' => $server->id,
+        'destination_id' => $destination->id,
+        'destination_type' => $destination->getMorphClass(),
+        'environment_id' => $environment->id,
+    ]);
+
+    return ServiceDatabase::create([
+        'service_id' => $service->id,
+        'name' => 'db',
+        'image' => $image,
+        'status' => 'running:healthy',
+    ]);
+}
+
+it('backs up a service database without a database env variable from the backup settings', function (string $image, string $env, array $settings, string $databaseName) {
+    $database = backupRunSafetyServiceDatabase($this->server, $this->destination, $this->environment, $image);
+    $backup = backupRunSafetySchedule($database, $this->team, $settings);
+    backupRunSafetyFakeRemoteCommands(["docker exec '{$database->name}-{$database->service->uuid}' env" => $env]);
+
+    (new DatabaseBackupJob($backup))->handle();
+
+    expect(ScheduledDatabaseBackupExecution::query()->sole())
+        ->status->toBe('success')
+        ->database_name->toBe($databaseName);
+})->with([
+    'mariadb, all databases' => ['mariadb:11', 'MARIADB_ROOT_PASSWORD=secret', ['dump_all' => true], 'all'],
+    'mariadb, selected database' => ['mariadb:11', 'MARIADB_ROOT_PASSWORD=secret', ['databases_to_backup' => 'shop'], 'shop'],
+    'mysql, all databases' => ['mysql:8', 'MYSQL_ROOT_PASSWORD=secret', ['dump_all' => true], 'all'],
+    'mysql, selected database' => ['mysql:8', 'MYSQL_ROOT_PASSWORD=secret', ['databases_to_backup' => 'shop'], 'shop'],
+    'postgres with the maintenance database, all databases' => ['postgres:16-alpine', "POSTGRES_USER=odoo\nPOSTGRES_DB=postgres", ['dump_all' => true], 'all'],
+]);
+
+it('backs up the databases from the backup settings instead of the container env database', function (string $image, string $env) {
+    $database = backupRunSafetyServiceDatabase($this->server, $this->destination, $this->environment, $image);
+    $backup = backupRunSafetySchedule($database, $this->team, ['databases_to_backup' => 'shop,blog']);
+    backupRunSafetyFakeRemoteCommands(["docker exec '{$database->name}-{$database->service->uuid}' env" => $env]);
+
+    (new DatabaseBackupJob($backup))->handle();
+
+    expect(ScheduledDatabaseBackupExecution::query()->orderBy('id')->pluck('database_name')->all())->toBe(['shop', 'blog']);
+})->with([
+    'mariadb' => ['mariadb:11', "MARIADB_ROOT_PASSWORD=secret\nMARIADB_DATABASE=app"],
+    'mysql' => ['mysql:8', "MYSQL_ROOT_PASSWORD=secret\nMYSQL_DATABASE=app"],
+    'postgres' => ['postgres:16', "POSTGRES_PASSWORD=secret\nPOSTGRES_DB=app"],
+]);
+
+it('backs up the container env database when the backup settings name none', function (string $image, string $env) {
+    $database = backupRunSafetyServiceDatabase($this->server, $this->destination, $this->environment, $image);
+    $backup = backupRunSafetySchedule($database, $this->team);
+    backupRunSafetyFakeRemoteCommands(["docker exec '{$database->name}-{$database->service->uuid}' env" => $env]);
+
+    (new DatabaseBackupJob($backup))->handle();
+
+    expect(ScheduledDatabaseBackupExecution::query()->sole()->database_name)->toBe('app');
+})->with([
+    'mariadb' => ['mariadb:11', "MARIADB_ROOT_PASSWORD=secret\nMARIADB_DATABASE=app"],
+    'mariadb with mysql env' => ['mariadb:11', "MARIADB_ROOT_PASSWORD=secret\nMYSQL_DATABASE=app"],
+    'mysql' => ['mysql:8', "MYSQL_ROOT_PASSWORD=secret\nMYSQL_DATABASE=app"],
+    'postgres' => ['postgres:16', "POSTGRES_PASSWORD=secret\nPOSTGRES_DB=app"],
+]);
+
+it('records a failed execution and notifies when no service database to back up is known', function (string $image, string $env) {
+    $database = backupRunSafetyServiceDatabase($this->server, $this->destination, $this->environment, $image);
+    $backup = backupRunSafetySchedule($database, $this->team);
+    $this->team->emailNotificationSettings->update(['smtp_enabled' => true, 'backup_failure_email_notifications' => true]);
+    $commands = backupRunSafetyFakeRemoteCommands(["docker exec '{$database->name}-{$database->service->uuid}' env" => $env]);
+
+    (new DatabaseBackupJob($backup))->handle();
+
+    expect(ScheduledDatabaseBackupExecution::query()->sole())
+        ->status->toBe('failed')
+        ->message->toContain('No database to back up');
+    expect($commands->contains(fn (string $command) => str_contains($command, 'dump')))->toBeFalse();
+    Notification::assertSentTo($this->team, BackupFailed::class);
+})->with([
+    'mariadb' => ['mariadb:11', 'MARIADB_ROOT_PASSWORD=secret'],
+    'mysql' => ['mysql:8', 'MYSQL_ROOT_PASSWORD=secret'],
+]);
+
 // --- Worker timeout (M16) ---
 
 it('stops the backup command at the backup timeout, before the worker timeout', function () {
+    // The job gives the command the time that is left until the deadline. A slow run loses a second.
+    $this->freezeTime();
     $database = create_standalone_postgresql($this->environment->id, $this->destination, ['status' => 'running:healthy']);
     $backup = backupRunSafetySchedule($database, $this->team, ['timeout' => 600]);
     $commands = backupRunSafetyFakeRemoteCommands();
@@ -301,7 +502,7 @@ it('fails the running backup execution and notifies the team when the worker tim
     $team = $this->team;
     $atTimeout = null;
     Process::fake(function ($process) use ($queuedCopy, $team, &$atTimeout) {
-        if (str_contains($process->command, 'pg_dump')) {
+        if (str_contains(remoteProcessScript($process), 'pg_dump')) {
             $queuedCopy->failed(new TimeoutExceededException('App\Jobs\DatabaseBackupJob has timed out.'));
             $execution = ScheduledDatabaseBackupExecution::query()->sole();
             $atTimeout = [

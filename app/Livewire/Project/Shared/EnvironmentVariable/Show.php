@@ -4,17 +4,15 @@ namespace App\Livewire\Project\Shared\EnvironmentVariable;
 
 use App\Events\ApplicationConfigurationChanged;
 use App\Models\Application;
-use App\Models\Environment;
 use App\Models\EnvironmentVariable as ModelsEnvironmentVariable;
-use App\Models\Project;
-use App\Models\Server;
 use App\Models\Service;
 use App\Models\SharedEnvironmentVariable;
+use App\Services\SharedVariableCanvas;
 use App\Support\ValidationPatterns;
 use App\Traits\EnvironmentVariableAnalyzer;
 use App\Traits\EnvironmentVariableProtection;
 use App\Traits\HasSecretManagerAutocomplete;
-use Illuminate\Auth\Access\AuthorizationException;
+use App\Traits\HasSharedVariableAutocomplete;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Validation\ValidationException;
@@ -28,14 +26,17 @@ class Show extends Component
     /** @var array{services: list<string>, default: ?string, operator: ?string, required: bool}|null */
     public ?array $composeInfo = null;
 
-    use AuthorizesRequests, EnvironmentVariableAnalyzer, EnvironmentVariableProtection, HasSecretManagerAutocomplete;
+    use AuthorizesRequests, EnvironmentVariableAnalyzer, EnvironmentVariableProtection, HasSecretManagerAutocomplete, HasSharedVariableAutocomplete;
 
     protected function secretManagerResource(): ?Model
     {
         return $this->isSharedVariable ? null : $this->env->resourceable;
     }
 
-    public $parameters;
+    protected function sharedVariableResource(): ?Model
+    {
+        return $this->secretManagerResource();
+    }
 
     public ModelsEnvironmentVariable|SharedEnvironmentVariable $env;
 
@@ -93,6 +94,11 @@ class Show extends Component
      */
     public bool $editorOpen = false;
 
+    /**
+     * A new value for a locked variable. The locked value is never sent to the browser, but it can be replaced.
+     */
+    public ?string $newLockedValue = null;
+
     public array $problematicVariables = [];
 
     /**
@@ -117,6 +123,7 @@ class Show extends Component
             'is_runtime' => 'required|boolean',
             'is_buildtime' => 'required|boolean',
             'real_value' => 'nullable',
+            'newLockedValue' => 'nullable|string',
             'is_required' => 'required|boolean',
         ];
     }
@@ -128,11 +135,13 @@ class Show extends Component
 
     public function mount()
     {
+        if ($this->composeInfo !== null && ! (auth()->user()?->can('update', $this->resource) ?? false)) {
+            $this->composeInfo['default'] = null;
+        }
         $this->syncData();
         if ($this->env->getMorphClass() === SharedEnvironmentVariable::class) {
             $this->isSharedVariable = true;
         }
-        $this->parameters = get_route_parameters();
         $this->checkEnvs();
         if ($this->type === 'standalone-redis' && ($this->env->key === 'REDIS_PASSWORD' || $this->env->key === 'REDIS_USERNAME')) {
             $this->is_redis_credential = true;
@@ -140,7 +149,8 @@ class Show extends Component
         $this->problematicVariables = self::getProblematicVariablesForFrontend();
     }
 
-    public function getResourceProperty()
+    #[Computed]
+    public function resource()
     {
         return $this->env->resourceable ?? $this->env;
     }
@@ -160,9 +170,10 @@ class Show extends Component
      */
     public function loadValues(): void
     {
-        $this->authorize('update', $this->env);
+        $this->authorize('view', $this->env);
 
-        if ($this->valuesLoaded) {
+        // Users without viewSensitive open the editor with the value hidden; nothing to decrypt.
+        if ($this->valuesLoaded || $this->valuesHiddenForUser()) {
             return;
         }
 
@@ -197,7 +208,17 @@ class Show extends Component
             $this->env->resolveReferencedValue(),
             $this->env->resourceable,
             revealLockedSharedVariables: false,
+            canReveal: ModelsEnvironmentVariable::sharedVariablesReadableBy(auth()->user()),
         );
+    }
+
+    private function keyBelongsToAnotherVariable(): bool
+    {
+        if ($this->isSharedVariable) {
+            return false;
+        }
+
+        return $this->env->sameKeyVariables(ValidationPatterns::normalizeEnvironmentVariableKey($this->key))->exists();
     }
 
     private function syncData(bool $toModel = false): void
@@ -214,6 +235,7 @@ class Show extends Component
                     'is_literal' => 'required|boolean',
                     'is_shown_once' => 'required|boolean',
                     'real_value' => 'nullable',
+                    'newLockedValue' => 'nullable|string',
                 ]);
             } else {
                 $this->validate();
@@ -223,12 +245,18 @@ class Show extends Component
                 $this->env->is_shared = $this->is_shared;
             }
             $this->env->key = $this->key;
-            $this->env->value = $this->value;
+            // The form never holds a locked value, so keep the stored one and keep the lock.
+            if (! $this->env->is_shown_once) {
+                $this->env->value = $this->value;
+                $this->env->is_shown_once = $this->is_shown_once;
+            } elseif (filled($this->newLockedValue)) {
+                $this->env->value = $this->newLockedValue;
+            }
             $this->env->comment = $this->comment;
             $this->env->is_multiline = $this->is_multiline;
             $this->env->is_literal = $this->is_literal;
-            $this->env->is_shown_once = $this->is_shown_once;
             $this->env->save();
+            $this->newLockedValue = null;
             $this->valuesLoaded = true;
         } else {
             // Table metadata only — never decrypt here. Values load via loadValues().
@@ -250,11 +278,25 @@ class Show extends Component
             } else {
                 $this->value = null;
                 $this->real_value = null;
-                // Required badge: without decrypting, show when flagged required.
-                // Exact empty-value state is refined when the edit modal opens.
-                $this->is_really_required = $this->is_required;
+                $this->is_really_required = $this->requiredValueIsMissing();
             }
         }
+    }
+
+    /**
+     * The table row omits the encrypted value, so read it again for required variables only.
+     */
+    private function requiredValueIsMissing(): bool
+    {
+        if (! $this->is_required) {
+            return false;
+        }
+
+        if (! $this->env instanceof ModelsEnvironmentVariable || ! $this->env->exists) {
+            return true;
+        }
+
+        return $this->env->fresh()?->is_really_required ?? true;
     }
 
     private function hydrateValueFields(): void
@@ -282,7 +324,7 @@ class Show extends Component
 
     private function valuesHiddenForUser(): bool
     {
-        return auth()->user()?->cannot('update', $this->env) ?? true;
+        return auth()->user()?->cannot('viewSensitive', $this->env) ?? true;
     }
 
     public function checkEnvs()
@@ -355,9 +397,20 @@ class Show extends Component
                 }
             }
 
-            if (! $this->isSharedVariable && $this->is_required && str($this->value)->isEmpty()) {
-                $oldValue = $this->env->getOriginal('value');
-                $this->value = $oldValue;
+            if ($this->keyBelongsToAnotherVariable()) {
+                $this->key = $this->env->key;
+                $this->dispatch('error', 'Environment variable already exists.');
+
+                return;
+            }
+
+            $submittedValue = $this->env->is_shown_once
+                ? (filled($this->newLockedValue) ? $this->newLockedValue : $this->env->value)
+                : $this->value;
+            if (! $this->isSharedVariable && $this->is_required && str($submittedValue)->isEmpty()) {
+                if (! $this->env->is_shown_once) {
+                    $this->value = $this->env->getOriginal('value');
+                }
                 $this->dispatch('error', 'Required environment variables cannot be empty.');
 
                 return;
@@ -404,147 +457,13 @@ class Show extends Component
         );
     }
 
+    /**
+     * Shared variables only: the connect envs canvas with this variable selected.
+     */
     #[Computed]
-    public function availableSharedVariables(): array
+    public function connectLink(): ?string
     {
-        // Shared across all Show row components in the same request (edit modals).
-        static $requestCache = [];
-
-        $team = $this->isSharedVariable ? $this->env->team : $this->env->resourceable?->team();
-        $cacheKey = implode('|', [
-            $team?->id ?? 'none',
-            data_get($this->parameters, 'project_uuid', ''),
-            data_get($this->parameters, 'environment_uuid', ''),
-            data_get($this->parameters, 'server_uuid', ''),
-            data_get($this->parameters, 'application_uuid', ''),
-            data_get($this->parameters, 'service_uuid', ''),
-        ]);
-
-        if (array_key_exists($cacheKey, $requestCache)) {
-            return $requestCache[$cacheKey];
-        }
-
-        $result = [
-            'team' => [],
-            'project' => [],
-            'environment' => [],
-            'server' => [],
-        ];
-
-        // Early return if no team
-        if (! $team) {
-            return $requestCache[$cacheKey] = $result;
-        }
-
-        // Check if user can view team variables
-        try {
-            $this->authorize('view', $team);
-            $result['team'] = $team->environment_variables()
-                ->pluck('key')
-                ->toArray();
-        } catch (AuthorizationException $e) {
-            // User not authorized to view team variables
-        }
-
-        // Get project variables if we have a project_uuid in route
-        $projectUuid = data_get($this->parameters, 'project_uuid');
-        if ($projectUuid) {
-            $project = Project::where('team_id', $team->id)
-                ->where('uuid', $projectUuid)
-                ->first();
-
-            if ($project) {
-                try {
-                    $this->authorize('view', $project);
-                    $result['project'] = $project->environment_variables()
-                        ->pluck('key')
-                        ->toArray();
-
-                    // Get environment variables if we have an environment_uuid in route
-                    $environmentUuid = data_get($this->parameters, 'environment_uuid');
-                    if ($environmentUuid) {
-                        $environment = $project->environments()
-                            ->where('uuid', $environmentUuid)
-                            ->first();
-
-                        if ($environment) {
-                            try {
-                                $this->authorize('view', $environment);
-                                $result['environment'] = $environment->environment_variables()
-                                    ->pluck('key')
-                                    ->toArray();
-                            } catch (AuthorizationException $e) {
-                                // User not authorized to view environment variables
-                            }
-                        }
-                    }
-                } catch (AuthorizationException $e) {
-                    // User not authorized to view project variables
-                }
-            }
-        }
-
-        // Get server variables
-        $serverUuid = data_get($this->parameters, 'server_uuid');
-        if ($serverUuid) {
-            // If we have a specific server_uuid, show variables for that server
-            $server = Server::where('team_id', $team->id)
-                ->where('uuid', $serverUuid)
-                ->first();
-
-            if ($server) {
-                try {
-                    $this->authorize('view', $server);
-                    $result['server'] = $server->environment_variables()
-                        ->pluck('key')
-                        ->toArray();
-                } catch (AuthorizationException $e) {
-                    // User not authorized to view server variables
-                }
-            }
-        } else {
-            // For application environment variables, try to use the application's destination server
-            $applicationUuid = data_get($this->parameters, 'application_uuid');
-            if ($applicationUuid) {
-                $application = Application::whereRelation('environment.project.team', 'id', $team->id)
-                    ->where('uuid', $applicationUuid)
-                    ->with('destination.server')
-                    ->first();
-
-                if ($application && $application->destination && $application->destination->server) {
-                    try {
-                        $this->authorize('view', $application->destination->server);
-                        $result['server'] = $application->destination->server->environment_variables()
-                            ->pluck('key')
-                            ->toArray();
-                    } catch (AuthorizationException $e) {
-                        // User not authorized to view server variables
-                    }
-                }
-            } else {
-                // For service environment variables, try to use the service's server
-                $serviceUuid = data_get($this->parameters, 'service_uuid');
-                if ($serviceUuid) {
-                    $service = Service::whereRelation('environment.project.team', 'id', $team->id)
-                        ->where('uuid', $serviceUuid)
-                        ->with('server')
-                        ->first();
-
-                    if ($service && $service->server) {
-                        try {
-                            $this->authorize('view', $service->server);
-                            $result['server'] = $service->server->environment_variables()
-                                ->pluck('key')
-                                ->toArray();
-                        } catch (AuthorizationException $e) {
-                            // User not authorized to view server variables
-                        }
-                    }
-                }
-            }
-        }
-
-        return $requestCache[$cacheKey] = $result;
+        return $this->isSharedVariable ? app(SharedVariableCanvas::class)->connectLink($this->env) : null;
     }
 
     public function delete()
@@ -552,8 +471,9 @@ class Show extends Component
         try {
             $this->authorize('delete', $this->env);
 
-            // Check if the variable is used in Docker Compose
-            if ($this->type === 'service' || $this->type === 'application' && $this->env->resourceable?->docker_compose) {
+            // A Compose variable must keep one row, but an extra copy of it can go.
+            $isDuplicate = ! $this->isSharedVariable && $this->env->sameKeyVariables()->exists();
+            if (! $isDuplicate && ($this->type === 'service' || $this->type === 'application' && $this->env->resourceable?->docker_compose)) {
                 [$isUsed, $reason] = $this->isEnvironmentVariableUsedInDockerCompose($this->env->key, $this->env->resourceable?->docker_compose);
 
                 if ($isUsed) {

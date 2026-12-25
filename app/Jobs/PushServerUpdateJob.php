@@ -116,7 +116,12 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
 
     public bool $foundLogDrainContainer = false;
 
+    public array $logDrainContainerLabels = [];
+
     private ?array $cachedDestinationIds = null;
+
+    /** Databases whose TCP proxy was already checked in this snapshot, keyed by UUID. */
+    private array $proxyCheckedDatabaseUuids = [];
 
     public function middleware(): array
     {
@@ -130,6 +135,7 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
 
     public function __construct(public Server $server, public $data)
     {
+        $this->onQueue(sentinel_queue());
         $this->containers = collect();
         $this->foundApplicationIds = collect();
         $this->foundDatabaseUuids = collect();
@@ -245,9 +251,15 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
         $this->allTcpProxyUuids = $this->databases->where('is_public', true)->pluck('uuid');
         $this->allServiceApplicationIds = $this->serviceApplicationsById->keys();
         $this->allServiceDatabaseIds = $this->serviceDatabasesById->keys();
+        $upResourceIds = NotifyResourceStoppedJob::upResourceIds($this->applications->whereIn('id', $this->allApplicationIds)
+            ->concat($this->previews)
+            ->concat($this->databases)
+            ->concat($this->serviceApplicationsById)
+            ->concat($this->serviceDatabasesById));
 
         // Owners of application containers outside this server's applications, in one query.
         $foreignApplicationIdsByUuid = containerApplicationIdsByUuid(
+            $this->server,
             $this->applications,
             $this->containers
                 ->map(fn ($container) => collect(data_get($container, 'labels')))
@@ -275,10 +287,11 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
             $name = data_get($container, 'name');
             if ($name === 'coolify-log-drain' && $this->isRunning($containerStatus)) {
                 $this->foundLogDrainContainer = true;
+                $this->logDrainContainerLabels = $labels->all();
             }
             // Containers are matched by owner UUID; numeric ids differ between instances.
             if (isContainerOfType($labels, 'application')) {
-                $applicationId = resolveContainerApplicationId($this->applications, $labels, $foreignApplicationIdsByUuid);
+                $applicationId = resolveContainerApplicationId($this->server, $this->applications, $labels, $foreignApplicationIdsByUuid);
                 if ($applicationId === null) {
                     continue;
                 }
@@ -287,6 +300,10 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
                 try {
                     if ($pullRequestId === '0') {
                         $application = $this->applicationsById->get((string) $applicationId);
+                        // An additional server reports only its own replica, see updateAdditionalServersStatus().
+                        if ($application && ! $this->isPrimaryServerOf($application)) {
+                            continue;
+                        }
                         if ($application && $application->container_present !== true) {
                             $application->update(['container_present' => true]);
                         }
@@ -402,6 +419,8 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
         // Aggregate multi-container service statuses
         $this->aggregateServiceContainerStatuses();
 
+        NotifyResourceStoppedJob::dispatchForStopped($upResourceIds);
+
         $this->checkLogDrainContainer();
 
         ServiceChecked::dispatch($this->server->team_id);
@@ -477,7 +496,10 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
 
     private function loadPreviews(): Collection
     {
-        $applicationIds = $this->applications->pluck('id');
+        // Previews run only on the primary server of their application.
+        $applicationIds = $this->applications
+            ->filter(fn (Application $application) => $this->isPrimaryServerOf($application))
+            ->pluck('id');
 
         if ($applicationIds->isEmpty()) {
             return collect();
@@ -551,7 +573,7 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
                 ->select($databaseColumns)
                 ->where(fn ($query) => $this->scopeDestination($query, $standaloneDockerIds, $swarmDockerIds))
                 ->get();
-        })->filter(fn ($database) => data_get($database, 'name') !== 'coolify-db')->values();
+        })->reject(fn ($database) => $database instanceof StandalonePostgresql && $database->isInstanceDatabase())->values();
     }
 
     private function serverDestinationIds(): array
@@ -564,6 +586,20 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
             StandaloneDocker::where('server_id', $this->server->id)->pluck('id'),
             SwarmDocker::where('server_id', $this->server->id)->pluck('id'),
         ];
+    }
+
+    /**
+     * Whether the primary destination of the application is on this server, not only an additional one.
+     */
+    private function isPrimaryServerOf(Application $application): bool
+    {
+        [$standaloneDockerIds, $swarmDockerIds] = $this->serverDestinationIds();
+
+        return match ($application->destination_type) {
+            StandaloneDocker::class => $standaloneDockerIds->contains($application->destination_id),
+            SwarmDocker::class => $swarmDockerIds->contains($application->destination_id),
+            default => false,
+        };
     }
 
     private function scopeDestination($query, Collection $standaloneDockerIds, Collection $swarmDockerIds): void
@@ -614,7 +650,9 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
                         ->where('restart_limit_reached', false)
                         ->update(['restart_limit_reached' => true]) === 1;
 
-                    if ($restartLimitClaimed) {
+                    // Stop again while a container still runs: an earlier stop can fail or come too late.
+                    $stillRunning = $containerStatuses->contains(fn (string $status): bool => ! str($status)->contains('exited'));
+                    if ($restartLimitClaimed || $stillRunning) {
                         $application->refresh();
                         StopApplication::dispatch(
                             application: $application,
@@ -623,6 +661,8 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
                             resetRestartCount: false,
                             removeContainers: false,
                         );
+                    }
+                    if ($restartLimitClaimed) {
                         $application->environment->project->team?->notify(new ApplicationRestartLimitReached($application));
                     }
                 }
@@ -817,7 +857,7 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
     private function updateProxyStatus()
     {
         // If proxy is not found, start it
-        if ($this->server->isProxyShouldRun()) {
+        if ($this->server->isProxyShouldRun() && ! $this->server->isProxyTransitionInProgress()) {
             if ($this->foundProxy === false) {
                 try {
                     if (CheckProxy::run($this->server)) {
@@ -826,6 +866,9 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
                     }
                 } catch (\Throwable $e) {
                 }
+            } elseif ($this->server->proxy->get('status') !== 'running') {
+                $this->server->proxy->set('status', 'running');
+                $this->server->save();
             }
         }
     }
@@ -847,18 +890,25 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
                 'last_restart_type' => 'crash',
             ]);
         }
-        if (! $this->isCompleteSnapshot()) {
+        if (! $this->isCompleteSnapshot() || ! $this->isRunning($containerStatus)) {
             return;
         }
-        if ($this->isRunning($containerStatus) && $tcpProxy) {
+        // A snapshot can list the container of a database more than once; its TCP proxy is checked once.
+        if (isset($this->proxyCheckedDatabaseUuids[$databaseUuid])) {
+            return;
+        }
+        $this->proxyCheckedDatabaseUuids[$databaseUuid] = true;
+        if ($tcpProxy) {
             $tcpProxyContainerFound = $this->containers->filter(function ($value, $key) use ($databaseUuid) {
                 return data_get($value, 'name') === "$databaseUuid-proxy" && data_get($value, 'state') === 'running';
             })->first();
             if (! $tcpProxyContainerFound) {
                 StartDatabaseProxy::dispatch($database);
                 $this->server->team?->notify(new ContainerRestarted("TCP Proxy for {$database->name}", $this->server, restartedResource: $database));
+            } elseif (StartDatabaseProxy::claimOutdatedRefresh($databaseUuid, data_get($tcpProxyContainerFound, 'labels'))) {
+                StartDatabaseProxy::dispatch($database);
             }
-        } elseif ($this->isRunning($containerStatus) && ! $tcpProxy) {
+        } else {
             // Clean up orphaned proxy containers when is_public=false
             $orphanedProxy = $this->containers->filter(function ($value, $key) use ($databaseUuid) {
                 return data_get($value, 'name') === "$databaseUuid-proxy" && data_get($value, 'state') === 'running';
@@ -970,7 +1020,10 @@ class PushServerUpdateJob implements ShouldBeEncrypted, ShouldQueue, Silenced
 
     private function checkLogDrainContainer()
     {
-        if ($this->server->isLogDrainEnabled() && $this->foundLogDrainContainer === false) {
+        if (! $this->server->isFluentBitLogDrainEnabled()) {
+            return;
+        }
+        if ($this->foundLogDrainContainer === false || StartLogDrain::claimOutdatedRefresh($this->server, $this->logDrainContainerLabels)) {
             StartLogDrain::dispatch($this->server);
         }
     }

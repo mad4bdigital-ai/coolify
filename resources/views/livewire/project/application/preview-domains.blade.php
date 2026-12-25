@@ -57,7 +57,7 @@
                 </x-slot:content>
                 <form wire:submit="addDomain" class="application-settings-form flex flex-col gap-4">
                     @if ($isCompose && count($composeServices) > 0)
-                        <x-forms.listbox id="newDomainService" label="Service" required
+                        <x-forms.listbox id="newDomainService" htmlId="{{ $this->getId() }}-newDomainService" label="Service" required
                             :options="collect($composeServices)->map(fn ($service) => ['value' => $service, 'label' => $service])->all()" />
                     @endif
                     <x-forms.domain-input id="newDomainParts" />
@@ -121,7 +121,7 @@
                                 <div class="flex min-w-0 items-center gap-2">
                                     <x-reicon name="globe" class="size-4 shrink-0 text-neutral-400 dark:text-fg-faint" />
                                     <a href="{{ getFqdnWithoutPort($row['url']) }}" target="_blank" rel="noopener noreferrer"
-                                        class="min-w-0 flex-1 truncate text-[13px] text-black underline decoration-neutral-300 underline-offset-2 hover:decoration-coollabs sm:truncate dark:text-fg dark:decoration-white/20 dark:hover:decoration-warning"
+                                        class="min-w-0 flex-1 truncate text-[13px] text-black underline decoration-neutral-300 underline-offset-2 hover:decoration-coollabs sm:truncate dark:text-fg dark:decoration-white/20 dark:hover:decoration-brand-light"
                                         title="{{ getFqdnWithoutPort($row['url']) }}">{{ getFqdnWithoutPort($row['url']) }}</a>
                                 </div>
                             </div>
@@ -177,34 +177,33 @@
                             </div>
                             <div class="service-domain-actions flex items-center justify-end gap-1">
                                 @can('update', $preview->application)
-                                    <button type="button" wire:click="checkDomainDns({{ $index }})"
-                                        wire:loading.attr="disabled"
-                                        wire:target="checkDomainDns({{ $index }}),checkAllDns"
-                                        class="icon-button shrink-0" title="Check DNS" aria-label="Check DNS">
-                                        <x-reicon name="refresh" class="size-3.5" />
-                                    </button>
-                                    <button type="button"
-                                        @click="openEditDomain(@js($index), @js($row['url']), @js($editingParts), @js($row['service']))"
-                                        class="icon-button shrink-0" title="Domain settings" aria-label="Settings for {{ getFqdnWithoutPort($row['url']) }}">
-                                        <x-reicon name="settings" class="size-3.5" />
-                                    </button>
-                                    <x-modal-confirmation class="!w-auto shrink-0" title="Remove domain?"
-                                        buttonTitle="Remove" isErrorButton
-                                        submitAction="removeDomainByKey({{ $domainKey }})"
-                                        :actions="[
-                                            'This domain will be removed from the preview deployment.',
-                                            'Redeploy the preview to apply proxy changes.',
-                                        ]"
-                                        :confirmWithPassword="false" :confirmWithText="false"
-                                        step2ButtonText="Remove domain">
-                                        <x-slot:trigger>
-                                            <button type="button"
-                                                class="icon-button shrink-0 text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"
-                                                title="Remove domain" aria-label="Remove domain">
-                                                <x-reicon name="trash" class="size-3.5" />
-                                            </button>
-                                        </x-slot:trigger>
-                                    </x-modal-confirmation>
+                                    <x-table.row-actions label="Domain actions">
+                                        <x-table.row-action wire:click="checkDomainDns({{ $index }})"
+                                            wire:loading.attr="disabled"
+                                            wire:target="checkDomainDns({{ $index }}),checkAllDns">
+                                            Check DNS
+                                        </x-table.row-action>
+                                        <x-table.row-action
+                                            x-on:click="openEditDomain({{ \Illuminate\Support\Js::from($index) }}, {{ \Illuminate\Support\Js::from($row['url']) }}, {{ \Illuminate\Support\Js::from($editingParts) }}, {{ \Illuminate\Support\Js::from($row['service']) }})"
+                                            aria-label="Edit {{ getFqdnWithoutPort($row['url']) }}">
+                                            Edit
+                                        </x-table.row-action>
+                                        <x-slot:danger>
+                                            <x-modal-confirmation buttonFullWidth title="Remove domain?"
+                                                buttonTitle="Remove" isErrorButton
+                                                submitAction="removeDomainByKey({{ $domainKey }})"
+                                                :actions="[
+                                                    'This domain will be removed from the preview deployment.',
+                                                    'Redeploy the preview to apply proxy changes.',
+                                                ]"
+                                                :confirmWithPassword="false" :confirmWithText="false"
+                                                step2ButtonText="Remove domain">
+                                                <x-slot:trigger>
+                                                    <x-table.row-action>Delete</x-table.row-action>
+                                                </x-slot:trigger>
+                                            </x-modal-confirmation>
+                                        </x-slot:danger>
+                                    </x-table.row-actions>
                                 @endcan
                             </div>
                         </div>
@@ -221,10 +220,10 @@
         <div x-show="editOpen" x-cloak class="fixed inset-0 z-99 overflow-y-auto">
             <div class="absolute inset-0 bg-black/50 backdrop-blur-[2px]" @click="closeEditDomain()"></div>
             <div class="relative flex min-h-full items-center justify-center p-4">
-                <div x-show="editOpen" x-trap.inert.noscroll="editOpen"
+                <div x-show="editOpen" x-trap.inert.noscroll="editOpen" role="dialog" aria-modal="true" aria-labelledby="{{ $this->getId() }}-domain-settings-title"
                     data-preview-domain-dialog class="application-settings-form application-settings-section relative w-full max-w-3xl">
                     <header>
-                        <h3>Domain settings</h3>
+                        <h3 id="{{ $this->getId() }}-domain-settings-title">Domain settings</h3>
                         <button type="button" @click="closeEditDomain()" class="icon-button" aria-label="Close">
                             <x-reicon name="x" class="size-4" />
                         </button>
@@ -233,9 +232,9 @@
                         <form x-ref="editForm" wire:submit="updateDomain" class="flex flex-col gap-4">
                             <div x-show="editingServiceLabel" x-cloak>
                                 <div class="mb-1.5 flex h-4 items-center">
-                                    <label class="mb-0! leading-4">Service</label>
+                                    <label for="{{ $this->getId() }}-service" class="mb-0! leading-4">Service</label>
                                 </div>
-                                <input type="text" class="input" readonly x-bind:value="editingServiceLabel" />
+                                <input id="{{ $this->getId() }}-service" type="text" class="input" readonly x-bind:value="editingServiceLabel" />
                             </div>
                             <x-forms.domain-input id="editingDomainParts" />
                             <div class="grid grid-cols-1 gap-4 border-t border-neutral-200 pt-4 sm:grid-cols-2 dark:border-white/10">
@@ -271,11 +270,11 @@
                 <div x-show="modalOpen"
                     class="fixed inset-0 z-99 flex min-h-full items-center justify-center overflow-y-auto p-4" x-cloak>
                     <div class="absolute inset-0 bg-black/50 backdrop-blur-[2px]"></div>
-                    <div x-show="modalOpen" x-trap.inert.noscroll="modalOpen"
+                    <div x-show="modalOpen" x-trap.inert.noscroll="modalOpen" role="dialog" aria-modal="true" aria-labelledby="{{ $this->getId() }}-use-a-different-port-title"
                         class="application-settings-form application-settings-section relative w-full lg:min-w-[36rem] lg:max-w-2xl"
                         style="box-shadow: 0 0 0 1px var(--coollabs-hairline), var(--shadow-modal)">
                         <header>
-                            <h3>Use a different port?</h3>
+                            <h3 id="{{ $this->getId() }}-use-a-different-port-title">Use a different port?</h3>
                             <button type="button"
                                 @click="modalOpen = false; $wire.call('cancelUseUnknownPort')"
                                 class="icon-button" aria-label="Close">

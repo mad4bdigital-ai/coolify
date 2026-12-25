@@ -70,8 +70,9 @@ class Heading extends Component
     {
         $this->checkDeployments();
 
-        if ($this->database->destination->server->isFunctional()) {
-            GetContainersStatus::dispatch($this->database->destination->server);
+        $server = $this->database->destination?->server;
+        if ($server?->isFunctional()) {
+            GetContainersStatus::dispatch($server);
         } else {
             $this->dispatch('error', 'Server is not functional.');
         }
@@ -136,7 +137,7 @@ class Heading extends Component
     public function stop()
     {
         try {
-            $this->authorize('manage', $this->database);
+            $this->authorize('deploy', $this->database);
 
             $this->dispatch('info', 'Gracefully stopping database.');
             StopDatabase::dispatch($this->database, false, $this->docker_cleanup);
@@ -149,7 +150,7 @@ class Heading extends Component
     public function restart()
     {
         try {
-            $this->authorize('manage', $this->database);
+            $this->authorize('deploy', $this->database);
 
             $activity = RestartDatabase::run($this->database);
             if (is_string($activity)) {
@@ -170,7 +171,7 @@ class Heading extends Component
     public function start()
     {
         try {
-            $this->authorize('manage', $this->database);
+            $this->authorize('deploy', $this->database);
 
             $activity = StartDatabase::run($this->database);
             if (is_string($activity)) {

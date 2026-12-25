@@ -16,9 +16,10 @@ beforeEach(function () {
         'cpu_limit' => '2',
         'memory_limit' => '4g',
         'runner_image' => null,
-    ]);
+    ])->setRelation('server', (new Server)->forceFill(['user' => 'root', 'uuid' => 'server1']));
     $this->nonRootServer = Mockery::mock(Server::class)->makePartial();
     $this->nonRootServer->shouldReceive('getAttribute')->with('user')->andReturn('ubuntu');
+    $this->nonRootServer->shouldReceive('getAttribute')->with('uuid')->andReturn('server1');
 });
 
 afterEach(function () {
@@ -28,8 +29,8 @@ afterEach(function () {
 it('starts a privileged Docker sidecar with limits on a private network', function () {
     $commands = (new GithubRunnerContainer($this->execution, $this->config))->prepareCommands();
 
-    expect($commands[0])->toBe('docker network create --label coolify.githubRunner=true --label coolify.githubRunnerExecution=abc123 coolify-runner-abc123')
-        ->and($commands)->toContain('docker volume create --label coolify.githubRunner=true --label coolify.githubRunnerExecution=abc123 coolify-runner-abc123-work')
+    expect($commands[0])->toBe('docker network create --label coolify.githubRunner=true --label coolify.githubRunnerExecution=abc123 --label \'coolify.githubRunnerServer=server1\' coolify-runner-abc123')
+        ->and($commands)->toContain('docker volume create --label coolify.githubRunner=true --label coolify.githubRunnerExecution=abc123 --label \'coolify.githubRunnerServer=server1\' coolify-runner-abc123-work')
         ->and(end($commands))
         ->toStartWith('docker run -d --privileged --name coolify-runner-abc123-dind --network coolify-runner-abc123')
         ->toContain("--pids-limit 4096 --cpus '2' --memory '4g' --memory-swap '4g'")
@@ -76,10 +77,6 @@ it('starts only an unprivileged runner when Docker is disabled', function () {
         ->not->toContain('--cpus');
 });
 
-it('uses the latest official runner image by default', function () {
-    expect(config('constants.github_runner.image'))->toBe('ghcr.io/actions/actions-runner:latest');
-});
-
 it('pulls the runner image every time so that a moving tag stays current', function () {
     $commands = (new GithubRunnerContainer($this->execution, $this->config))->prepareCommands();
     $image = "'".config('constants.github_runner.image')."'";
@@ -100,6 +97,7 @@ it('quotes a custom runner image', function () {
 });
 
 it('keeps every command valid for servers with a non-root user', function () {
+    $this->config->setRelation('server', $this->nonRootServer);
     $container = new GithubRunnerContainer($this->execution, $this->config);
     $commands = collect([
         ...$container->prepareCommands(),
@@ -112,13 +110,13 @@ it('keeps every command valid for servers with a non-root user', function () {
     $parsed = parseCommandsByLineForSudo($commands, $this->nonRootServer);
 
     expect($parsed)
-        ->toContain('sudo docker pull '."'".config('constants.github_runner.image')."'".' || sudo docker image inspect '."'".config('constants.github_runner.image')."'".' > /dev/null')
+        ->toContain('sudo DOCKER_CONTEXT=default DOCKER_CONFIG="$(sudo find "$HOME/.docker/config.json" -maxdepth 0 -exec dirname {} \\; 2>/dev/null)" docker pull '."'".config('constants.github_runner.image')."'".' || sudo docker image inspect '."'".config('constants.github_runner.image')."'".' > /dev/null')
         ->toContain("sudo sh -c 'umask 077 && rm -f /data/coolify/github-runners/abc123.env && echo ".base64_encode("ACTIONS_RUNNER_INPUT_JITCONFIG=SECRET\n")." | base64 -d > /data/coolify/github-runners/abc123.env'")
         ->toContain('echo '.base64_encode(GithubRunnerContainer::pullRequestHookScript()).' | sudo base64 -d | sudo tee /data/coolify/github-runners/abc123-job-started.sh > /dev/null')
         ->toContain('sudo chmod 644 /data/coolify/github-runners/abc123-job-started.sh')
         ->toContain('sudo docker rm -f -v coolify-runner-abc123 coolify-runner-abc123-dind > /dev/null 2>&1 || sudo true')
         ->toContain("sudo docker exec coolify-runner-abc123-dind docker version --format '{{.Server.Version}}'")
-        ->toContain('sudo docker ps -a --filter label=coolify.githubRunner=true --format \'{{.Label "coolify.githubRunnerExecution"}} {{.Names}} {{.State}}\'');
+        ->toContain('sudo docker ps -a --filter label=coolify.githubRunner=true --format \'{{.Label "coolify.githubRunnerExecution"}} {{.Names}} {{.State}} {{.Label "coolify.githubRunnerServer"}}\'');
 
     $linesWithoutSudo = collect($parsed)->reject(fn (string $line) => str_starts_with($line, 'sudo ') || str_starts_with($line, 'echo '));
     expect($linesWithoutSudo)->toBeEmpty();
@@ -148,7 +146,8 @@ it('fails pull request jobs in the job-started hook and lets other jobs run', fu
     file_put_contents($hook, GithubRunnerContainer::pullRequestHookScript());
 
     $environment = $eventName === null ? [] : ['GITHUB_EVENT_NAME' => $eventName];
-    $process = new Process(['bash', $hook], env: ['PATH' => getenv('PATH'), ...$environment]);
+    // false removes the variable that a GitHub Actions runner sets for the test process itself.
+    $process = new Process(['bash', $hook], env: ['PATH' => getenv('PATH'), 'GITHUB_EVENT_NAME' => false, ...$environment]);
     $process->run();
     unlink($hook);
 

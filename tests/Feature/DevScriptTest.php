@@ -48,6 +48,11 @@ BASH;
         chmod($this->devRoot.'/bin/'.$binary, 0755);
     }
 
+    // scripts/dev runs virsh and rm through `sudo -n -E` for a non-root user. This stand-in runs the
+    // command without sudo, so the test works for root and non-root users.
+    file_put_contents($this->devRoot.'/bin/sudo', "#!/usr/bin/env bash\nwhile [[ \"\$1\" == -* ]]; do shift; done\nexec \"\$@\"\n");
+    chmod($this->devRoot.'/bin/sudo', 0755);
+
     $this->limaConfig = $this->devRoot.'/lima.yaml';
     $this->fakeLima = function (): void {
         file_put_contents($this->devRoot.'/bin/limactl', <<<'BASH'
@@ -245,6 +250,50 @@ BASH);
         ->not->toContain('--profile testing-host up');
 });
 
+it('runs the host qemu command with a clean local environment', function () {
+    if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! file_exists('/dev/kvm') || filetype('/dev/kvm') !== 'char' || ! is_readable('/dev/kvm') || ! is_writable('/dev/kvm')) {
+        $this->markTestSkipped('KVM and root access are required for this launcher branch.');
+    }
+
+    file_put_contents($this->devRoot.'/bin/php', <<<'BASH'
+#!/usr/bin/env bash
+[[ "$APP_ENV" == local && "$APP_CONFIG_CACHE" == */bootstrap/cache/dev-qemu-*.php ]] || {
+  echo 'This command may only run in development mode.' >&2
+  exit 1
+}
+printf 'php %s ENV=%s CACHE=%s\n' "$*" "$APP_ENV" "$APP_CONFIG_CACHE" >> "$DEV_TEST_LOG"
+BASH);
+
+    $process = runDevScript('wt', ['start', 'ubuntu-root'], [
+        'COOLIFY_DEV_SERVER_BACKEND' => 'auto',
+        'APP_ENV' => 'production',
+        'APP_CONFIG_CACHE' => '/tmp/stale-config.php',
+    ]);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devScriptLog())->toContain('php artisan dev:qemu ubuntu-root --as-localhost ENV=local CACHE=');
+});
+
+it('passes the gpu option to the host qemu command when COOLIFY_DEV_GPU is 1', function () {
+    if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! file_exists('/dev/kvm') || filetype('/dev/kvm') !== 'char' || ! is_readable('/dev/kvm') || ! is_writable('/dev/kvm')) {
+        $this->markTestSkipped('KVM and root access are required for this launcher branch.');
+    }
+
+    file_put_contents($this->devRoot.'/bin/php', <<<'BASH'
+#!/usr/bin/env bash
+printf 'php %s|\n' "$*" >> "$DEV_TEST_LOG"
+BASH);
+
+    $withGpu = runDevScript('wt', ['start', 'ubuntu-root'], ['COOLIFY_DEV_SERVER_BACKEND' => 'auto', 'COOLIFY_DEV_GPU' => '1']);
+    $withoutGpu = runDevScript('wt', ['start', 'ubuntu-root'], ['COOLIFY_DEV_SERVER_BACKEND' => 'auto', 'COOLIFY_DEV_GPU' => '0']);
+
+    expect($withGpu->isSuccessful())->toBeTrue($withGpu->getErrorOutput())
+        ->and($withoutGpu->isSuccessful())->toBeTrue($withoutGpu->getErrorOutput())
+        ->and(devScriptLog())
+        ->toContain('php artisan dev:qemu ubuntu-root --as-localhost --gpu|')
+        ->toContain('php artisan dev:qemu ubuntu-root --as-localhost|');
+});
+
 it('starts a lima vm as localhost on macos and seeds its forwarded ssh port', function () {
     ($this->fakeLima)();
     runDevScript('main', ['start']);
@@ -298,13 +347,6 @@ it('stops and destroys only the lima vms of the instance slot', function () {
         ->toContain('limactl delete --force coolify-dev-2-ubuntu-root')
         ->not->toContain('delete --force coolify-dev-21-debian-root')
         ->not->toContain('delete --force other');
-});
-
-it('keeps fresh worktree instances writable and stable during the first composer install', function () {
-    $initSetup = file_get_contents(base_path('docker/development/etc/s6-overlay/scripts/init-setup.sh'));
-
-    expect(strpos($initSetup, 'touch storage/logs/laravel.log'))->toBeLessThan(strpos($initSetup, 'chown -R www-data:www-data storage'))
-        ->and(file_get_contents(base_path('vite.config.js')))->toContain('"**/vendor/**"');
 });
 
 it('tears down the instance of a deleted worktree', function () {

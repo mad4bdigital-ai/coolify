@@ -47,17 +47,17 @@ beforeEach(function () {
 function fakeCloneArchiveServers(object $test, bool $failScp = false): void
 {
     Process::fake(function ($process) use ($test, $failScp) {
-        if (str_contains($process->command, 'mktemp -d')) {
+        if (str_contains(remoteProcessScript($process), 'mktemp -d')) {
             $directory = '/var/tmp/coolify-clone.'.Str::random(10);
             $test->mktempDirectories[] = $directory;
 
             return Process::result(output: $directory);
         }
-        if ($failScp && str_contains($process->command, ' scp ')) {
+        if ($failScp && str_contains(remoteProcessScript($process), ' scp ')) {
             return Process::result(output: '', errorOutput: 'scp failed', exitCode: 1);
         }
 
-        return Process::result(output: str_contains($process->command, 'docker volume inspect') ? '[]' : '');
+        return Process::result(output: str_contains(remoteProcessScript($process), 'docker volume inspect') ? json_encode([['Name' => 'source-volume', 'Driver' => 'local', 'Options' => null]]) : '');
     });
 }
 
@@ -68,7 +68,7 @@ function cloneArchiveCommands(): array
 {
     $commands = [];
     Process::assertRan(function ($process) use (&$commands) {
-        $commands[] = $process->command;
+        $commands[] = remoteProcessScript($process);
 
         return true;
     });
@@ -124,7 +124,7 @@ it('removes the random non-root clone directories when the copy fails', function
     expect($commands)->not->toContain('tar xzf');
 })->with('clone jobs');
 
-it('keeps the /data/coolify/clone directory for a root SSH user and removes it', function (Closure $makeJob, string $archive, bool $fail) {
+it('stages a root clone in /data/coolify/clone with mode 700 and removes it', function (Closure $makeJob, string $archive, bool $fail) {
     $source = ($this->makeServer)('root');
     $target = ($this->makeServer)('root');
     fakeCloneArchiveServers($this, failScp: $fail);
@@ -147,9 +147,26 @@ it('keeps the /data/coolify/clone directory for a root SSH user and removes it',
 
     expect($this->mktempDirectories)->toBe([])
         ->and($all)->not->toContain('/var/tmp')
-        ->and($directories)->toHaveCount(2);
+        ->and($directories)->toHaveCount(2)
+        ->and($all)->not->toContain('chmod 777')
+        ->and($all)->toContain("chmod 700 '/data/coolify/clone'");
     foreach ($directories as $directory) {
-        expect($all)->toContain('chmod 777 '.escapeshellarg($directory))
+        expect($all)->toContain('chmod 700 '.escapeshellarg($directory))
             ->and($all)->toContain('rm -rf '.escapeshellarg($directory));
     }
 })->with('clone jobs')->with(['success' => false, 'failure' => true]);
+
+it('refuses a root clone of a volume whose name is not a single directory name', function (string $sourceVolume, string $targetVolume) {
+    $source = ($this->makeServer)('root');
+    $target = ($this->makeServer)('root');
+    fakeCloneArchiveServers($this);
+
+    expect(fn () => (new VolumeCloneJob($sourceVolume, $targetVolume, $source, $target, $this->volume))->handle())
+        ->toThrow(RuntimeException::class);
+
+    $directoryCommands = array_filter(cloneArchiveCommands(), fn (string $command) => str_contains($command, 'mkdir') || str_contains($command, 'chmod') || str_contains($command, 'rm -rf'));
+    expect(implode("\n", $directoryCommands))->not->toContain('srv/other-app-data');
+})->with([
+    'source name' => ['x/../../../srv/other-app-data', 'clone-target'],
+    'target name' => ['clone-source', 'uuid-x/../../../srv/other-app-data'],
+]);

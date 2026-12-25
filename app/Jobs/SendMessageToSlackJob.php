@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\SlackNotificationSettings;
 use App\Notifications\Dto\SlackMessage;
 use App\Rules\SafeWebhookUrl;
+use App\Support\LimitResponseBody;
 use App\Traits\HandlesNotificationResponse;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
@@ -71,9 +72,9 @@ class SendMessageToSlackJob implements ShouldBeEncrypted, ShouldQueue
          *
          * @see https://github.com/coollabsio/coolify/pull/6139#issuecomment-3756777708
          */
-        $response = $this->isSlackWebhook()
+        $response = $this->sendNotificationRequest('Slack', $this->webhookUrl, fn () => $this->isSlackWebhook()
             ? $this->sendToSlack($httpOptions)
-            : $this->sendToMattermost($httpOptions);
+            : $this->sendToMattermost($httpOptions));
 
         // 403: posting is not allowed, 404: the webhook or channel was removed, 410: the channel is archived.
         $this->handleNotificationResponse($response, 'Slack', in_array($response->status(), [403, 404, 410], true));
@@ -98,7 +99,7 @@ class SendMessageToSlackJob implements ShouldBeEncrypted, ShouldQueue
      */
     private function sendToSlack(array $httpOptions): Response
     {
-        return Http::withOptions($httpOptions)->post($this->webhookUrl, [
+        return Http::withOptions($httpOptions)->withMiddleware(new LimitResponseBody)->post($this->webhookUrl, [
             'text' => $this->message->title,
             'blocks' => [
                 [
@@ -143,7 +144,7 @@ class SendMessageToSlackJob implements ShouldBeEncrypted, ShouldQueue
     {
         $username = config('app.name');
 
-        return Http::withOptions($httpOptions)->post($this->webhookUrl, [
+        return Http::withOptions($httpOptions)->withMiddleware(new LimitResponseBody)->post($this->webhookUrl, [
             'username' => $username,
             'attachments' => [
                 [

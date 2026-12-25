@@ -4,10 +4,24 @@
         monacoContent: @entangle($id),
         monacoLanguage: '',
         monacoLoader: true,
+        monacoLoaderInterval: null,
         monacoFontSize: '15px',
         monacoId: $id('monaco-editor'),
         isDarkMode() {
             return document.documentElement.classList.contains('dark') || localStorage.theme === 'dark' || (!('theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        },
+        destroy() {
+            clearInterval(this.monacoLoaderInterval);
+            this.disposeMonacoEditor(this.$refs.monacoEditorElement);
+        },
+        disposeMonacoEditor(element) {
+            // The editor lives on the DOM node, not in Alpine state. Alpine can
+            // init the same element again, and Monaco does not remove its DOM.
+            element._monacoThemeObserver?.disconnect();
+            element._monacoEditor?.dispose();
+            element._monacoThemeObserver = null;
+            element._monacoEditor = null;
+            element.replaceChildren();
         },
         monacoEditor(editor) {
             editor.onDidChangeModelContent((e) => {
@@ -34,8 +48,9 @@
             monacoEditorAddLoaderScriptToHead();
         }
         checkTheme();
-        let monacoLoaderInterval = setInterval(() => {
+        monacoLoaderInterval = setInterval(() => {
             if (typeof _amdLoaderGlobal !== 'undefined') {
+                clearInterval(monacoLoaderInterval);
                 require.config({ paths: { 'vs': `/js/monaco-editor-${monacoVersion}/min/vs` } });
                 let proxy = URL.createObjectURL(new Blob([`self.MonacoEnvironment={baseUrl:'${window.location.origin}/js/monaco-editor-${monacoVersion}/min'};importScripts('${window.location.origin}/js/monaco-editor-${monacoVersion}/min/vs/base/worker/workerMain.js');`], { type: 'text/javascript' }));
                 window.MonacoEnvironment = { getWorkerUrl: () => proxy };
@@ -86,7 +101,12 @@
                         });
                     }
                     @endif
-                    const editor = monaco.editor.create($refs.monacoEditorElement, {
+                    const editorElement = $refs.monacoEditorElement;
+                    if (!editorElement.isConnected) {
+                        return;
+                    }
+                    disposeMonacoEditor(editorElement);
+                    const editor = monaco.editor.create(editorElement, {
                         value: monacoContent ?? '',
                         theme: document.documentElement.classList.contains('dark') ? 'coolify-dark' : 'vs',
                         wordWrap: 'on',
@@ -100,6 +120,11 @@
                         domReadOnly: '{{ $readonly ?? false }}',
                         contextmenu: '!{{ $readonly ?? false }}',
                         renderLineHighlight: 'none',
+                        // Keep the full selection in Monaco's hidden textarea. If the
+                        // browser copies it natively (no copy event for the page),
+                        // the clipboard gets the full text, not 'visible text…}'.
+                        accessibilitySupport: 'on',
+                        accessibilityPageSize: 1073741824,
                         stickyScroll: { enabled: false },
                         padding: { top: 12, bottom: 12 },
                         overviewRulerLanes: 0,
@@ -127,7 +152,21 @@
                         attributes: true,
                         attributeFilter: ['class']
                     });
+                    editorElement._monacoEditor = editor;
+                    editorElement._monacoThemeObserver = observer;
         
+                    // Some browsers, clipboard tools, and remote desktops insert pasted
+                    // text as typed input. Monaco then indents each new line on top of
+                    // the pasted indentation, so send multi-line input through paste.
+                    editor.getDomNode().addEventListener('beforeinput', (event) => {
+                        const text = event.data ?? event.dataTransfer?.getData('text/plain') ?? '';
+                        if (event.isComposing || !event.inputType.startsWith('insert') || !text.includes('\n')) {
+                            return;
+                        }
+                        event.preventDefault();
+                        editor.trigger('keyboard', 'paste', { text });
+                    }, true);
+
                     monacoEditor(editor);
 
                     document.getElementById(monacoId).editor = editor;
@@ -145,7 +184,6 @@
         
         
                 });
-                clearInterval(monacoLoaderInterval);
                 monacoLoader = false;
         
             }

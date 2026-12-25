@@ -3,13 +3,17 @@
 namespace App\Http\Controllers;
 
 use App\Support\DatabaseBackupFileValidator;
+use App\Support\DatabaseImport\ChunkUploadHandler;
+use App\Support\DatabaseImport\UploadStorage;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Routing\Controller as BaseController;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Pion\Laravel\ChunkUpload\Exceptions\UploadMissingFileException;
-use Pion\Laravel\ChunkUpload\Handler\HandlerFactory;
 use Pion\Laravel\ChunkUpload\Receiver\FileReceiver;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class UploadController extends BaseController
 {
@@ -24,7 +28,7 @@ class UploadController extends BaseController
         $databaseIdentifier = request()->route('databaseUuid');
         $resource = getResourceByUuid($databaseIdentifier, data_get(auth()->user()->currentTeam(), 'id'));
         if (is_null($resource)) {
-            return response()->json(['error' => 'You do not have permission for this database'], 500);
+            return response()->json(['error' => 'Database not found.'], 404);
         }
 
         $this->authorize('uploadBackup', $resource);
@@ -37,26 +41,40 @@ class UploadController extends BaseController
             ], 422);
         }
 
-        $declaredTotalSize = (int) $request->input('dzTotalFilesize', 0);
+        $declaredTotalSize = (int) $request->input('dztotalfilesize', 0);
         if ($declaredTotalSize > self::MAX_BYTES) {
             return response()->json([
                 'error' => 'File exceeds maximum allowed size of '.self::formatMaxSize().'.',
             ], 422);
         }
 
-        $receiver = new FileReceiver('file', $request, HandlerFactory::classFromRequest($request));
+        if (! ChunkUploadHandler::declaresTotalSize($request)) {
+            return response()->json(['error' => 'The total file size is required for an upload in more than one chunk.'], 422);
+        }
+
+        $receiver = new FileReceiver('file', $request, ChunkUploadHandler::for($request));
 
         if ($receiver->isUploaded() === false) {
             throw new UploadMissingFileException;
         }
 
+        $teamId = (int) $resource->team()->id;
+        $uploadKey = $teamId.':ui:'.auth()->id().':'.($request->string('dzuuid')->value() ?: Str::uuid()->toString());
+        try {
+            UploadStorage::accept($teamId, $uploadKey, $declaredTotalSize, ChunkUploadHandler::chunkIndex($request), $chunk);
+        } catch (HttpException $exception) {
+            return response()->json(['error' => $exception->getMessage()], $exception->getStatusCode());
+        }
+
         $save = $receiver->receive();
 
         if ($save->isFinished()) {
-            // Use the original identifier from the route to maintain path consistency
-            // For ServiceDatabase: {name}-{service_uuid}
-            // For standalone databases: {uuid}
-            return $this->saveFile($save->getFile(), $databaseIdentifier);
+            try {
+                // The team is in the path, because a uuid alone does not tell which team may restore the file.
+                return $this->saveFile($save->getFile(), "{$teamId}/{$resource->uuid}");
+            } finally {
+                UploadStorage::release($uploadKey);
+            }
         }
 
         $handler = $save->handler();
@@ -78,9 +96,7 @@ class UploadController extends BaseController
         }
 
         $mime = str_replace('/', '-', $file->getMimeType());
-        $filePath = "upload/{$resourceIdentifier}";
-        $finalPath = storage_path('app/'.$filePath);
-        $file->move($finalPath, 'restore');
+        $file->move(Storage::path("upload/{$resourceIdentifier}"), 'restore');
 
         return response()->json([
             'mime_type' => $mime,

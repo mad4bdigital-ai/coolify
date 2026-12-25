@@ -20,7 +20,7 @@
                                     {{ data_get($resource, 'destination.server.name') }}
                                 </h4>
                                 <span
-                                    class="rounded-sm bg-coollabs/10 px-1.5 py-0.5 text-[11px] font-medium text-coollabs dark:bg-warning/10 dark:text-warning">
+                                    class="rounded-sm bg-coollabs/10 px-1.5 py-0.5 text-[11px] font-medium text-coollabs dark:bg-brand/15 dark:text-brand-light">
                                     Primary
                                 </span>
                                 <x-status-summary :status="$resource->status" />
@@ -49,7 +49,7 @@
                                         </span>
                                     </button>
                                     <div x-cloak x-show="open" x-transition.origin.top.right
-                                        class="listbox-panel top-full! right-0! left-auto! z-[90]! mt-1! w-52! min-w-52!" role="menu">
+                                        x-anchor.bottom-end.fixed.offset.4="$el.parentElement" class="listbox-panel z-[90]! w-52! min-w-52!" role="menu">
                                         <button type="button" class="listbox-option justify-start! gap-2.5!" role="menuitem"
                                             wire:click="redeploy('{{ data_get($resource, 'destination.id') }}','{{ data_get($resource, 'destination.server.id') }}')" @click="open = false">
                                             <x-reicon name="refresh" class="size-3.5 opacity-70" />
@@ -116,7 +116,7 @@
                                                 </span>
                                             </button>
                                             <div x-cloak x-show="open" x-transition.origin.top.right
-                                                class="listbox-panel top-full! right-0! left-auto! z-[90]! mt-1! w-52! min-w-52!" role="menu">
+                                                x-anchor.bottom-end.fixed.offset.4="$el.parentElement" class="listbox-panel z-[90]! w-52! min-w-52!" role="menu">
                                                 <button type="button" class="listbox-option justify-start! gap-2.5!" role="menuitem"
                                                     wire:click="redeploy('{{ data_get($destination, 'id') }}','{{ data_get($destination, 'server.id') }}')" @click="open = false">
                                                     <x-reicon name="refresh" class="size-3.5 opacity-70" />
@@ -243,7 +243,7 @@
                                     {{ data_get($resource, 'destination.server.name') }}
                                 </h4>
                                 <span
-                                    class="rounded-sm bg-coollabs/10 px-1.5 py-0.5 text-[11px] font-medium text-coollabs dark:bg-warning/10 dark:text-warning">
+                                    class="rounded-sm bg-coollabs/10 px-1.5 py-0.5 text-[11px] font-medium text-coollabs dark:bg-brand/15 dark:text-brand-light">
                                     Primary
                                 </span>
                             </div>

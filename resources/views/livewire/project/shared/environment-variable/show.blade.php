@@ -87,7 +87,13 @@
                 @endif
             @endforeach
         @endif
-        <div class="flex items-center gap-0.5 justify-self-end">
+        <div class="flex items-center justify-end gap-0.5 justify-self-end">
+            @if ($this->connectLink)
+                <a href="{{ $this->connectLink }}" class="icon-button shrink-0"
+                    title="Connect {{ $key }} to resources" aria-label="Connect {{ $key }} to resources">
+                    <x-reicon name="link" class="size-3.5" />
+                </a>
+            @endif
             @if (! $isLocked && ! $isValueHidden)
                 <x-copy-button resolve="$wire.copyValue()" label="Copy value" />
             @endif
@@ -115,16 +121,15 @@
                     <div>
                         @if ($isValueHidden)
                             <div class="w-full">
-                                <label class="mb-1 flex items-center gap-1 text-sm font-medium">Value</label>
-                                <input disabled type="text" value="Hidden (only admins can view)"
+                                <label for="{{ $this->getId() }}-hidden-value" class="mb-1 flex items-center gap-1 text-sm font-medium">Value</label>
+                                <input id="{{ $this->getId() }}-hidden-value" disabled type="text" value="Hidden (only admins can view)"
                                     class="input w-full italic !text-neutral-500 dark:!text-neutral-500" />
                             </div>
                         @elseif ($isLocked)
-                            <div class="w-full">
-                                <label class="mb-1 flex items-center gap-1 text-sm font-medium">Value</label>
-                                <input disabled type="text" value="Hidden after locking"
-                                    class="input w-full italic !text-neutral-500 dark:!text-neutral-500" />
-                            </div>
+                            <x-forms.input id="newLockedValue" type="password" label="Value" :copyable="false"
+                                placeholder="Hidden after locking. Enter a new value to replace it."
+                                helper="The locked value cannot be shown. Leave this empty to keep it."
+                                :disabled="!$canUpdate || $isDisabled" />
                         @else
                             {{-- Multiline: same shell while loading/loaded to avoid layout jump. --}}
                             <div x-show="isMultiline" x-cloak wire:key="env-show-value-multiline-{{ $env->id }}"
@@ -141,7 +146,7 @@
                                         <x-loading text="Loading value..." />
                                     </div>
                                 @else
-                                    <x-forms.textarea id="value" class="font-sans" :required="$is_redis_credential"
+                                    <x-forms.textarea id="value" aria-label="Value" class="font-sans" :required="$is_redis_credential"
                                         :disabled="!$canEditValue" spellcheck />
                                 @endif
                             </div>
@@ -160,15 +165,15 @@
                                         <x-forms.input loading loadingText="Loading value..."
                                             defaultClass="input input-with-password-toggle" />
                                     @else
-                                        <x-forms.env-var-input id="value" type="password"
+                                        <x-forms.env-var-input id="value" aria-label="Value" type="password"
                                             canGate="manageEnvironment" :canResource="$this->resource"
                                             :required="$is_redis_credential" :disabled="!$canEditValue"
                                             :placeholder="$composeInfo['default'] ?? null"
                                             :availableVars="$isSharedVariable ? [] : $this->availableSharedVariables"
                                             :hasVaultSource="$this->hasSecretManagerSource()"
-                                            :projectUuid="data_get($parameters, 'project_uuid')"
-                                            :environmentUuid="data_get($parameters, 'environment_uuid')"
-                                            :serverUuid="data_get($parameters, 'server_uuid')" />
+                                            :projectUuid="$this->sharedVariableScopes['project']?->uuid"
+                                            :environmentUuid="$this->sharedVariableScopes['environment']?->uuid"
+                                            :serverUuid="$this->sharedVariableScopes['server']?->uuid" />
                                     @endif
                                 </div>
                             </div>
@@ -178,7 +183,7 @@
                             <div x-cloak x-show="!isMultiline" wire:key="env-show-value-tip-{{ $env->id }}"
                                 class="mt-1.5 text-xs text-neutral-500 dark:text-fg-faint">
                                 Tip: Type <span
-                                    class="font-mono text-coollabs dark:text-warning">{{ '{{' }}</span> to reference
+                                    class="font-mono text-coollabs dark:text-brand-light">{{ '{{' }}</span> to reference
                                 a shared environment variable
                             </div>
                         @endif
@@ -217,14 +222,14 @@
                         <div
                             class="grid gap-4 border-t border-neutral-200 pt-4 dark:border-white/[0.07] sm:grid-cols-2">
                             @if ($showValueType)
-                                <x-forms.listbox id="is_multiline" label="Value type" :live="true" :options="[
+                                <x-forms.listbox id="is_multiline" htmlId="{{ $this->getId() }}-is_multiline" label="Value type" :live="true" :options="[
                                     ['value' => false, 'label' => 'Single line'],
                                     ['value' => true, 'label' => 'Multiline'],
                                 ]"
                                     :disabled="! $canUpdate" />
                             @endif
                             @if ($showInterpolation)
-                                <x-forms.listbox id="is_literal" label="Interpolation" :options="[
+                                <x-forms.listbox id="is_literal" htmlId="{{ $this->getId() }}-is_literal" label="Interpolation" :options="[
                                     ['value' => false, 'label' => 'Interpolate $VARIABLES'],
                                     ['value' => true, 'label' => 'Literal (keep $ characters as-is)'],
                                 ]"
@@ -232,15 +237,15 @@
                                     :disabled="! $canUpdate" />
                             @endif
                             @if ($showBuildtime)
-                                <x-forms.listbox id="is_buildtime" label="Build time" :options="[
-                                    ['value' => true, 'label' => 'Available during build'],
+                                <x-forms.listbox id="is_buildtime" htmlId="{{ $this->getId() }}-is_buildtime" label="Build time" :options="[
+                                    ['value' => true, 'label' => 'Available during build (a change needs a rebuild)'],
                                     ['value' => false, 'label' => 'Not available during build'],
                                 ]"
-                                    helper="Make this variable available during the Docker build process. Useful for build secrets and dependencies."
+                                    helper="Make this variable available during the Docker build process. Useful for build secrets and dependencies.<br><br>A change to a build-time variable needs a new build, because the variable can change the image. A restart cannot apply it. Select <b>Not available during build</b> when only the running application reads the variable. Then a restart applies a change."
                                     :disabled="! $canUpdate" />
                             @endif
                             @if ($showRuntime)
-                                <x-forms.listbox id="is_runtime" label="Runtime" :options="[
+                                <x-forms.listbox id="is_runtime" htmlId="{{ $this->getId() }}-is_runtime" label="Runtime" :options="[
                                     ['value' => true, 'label' => 'Available in the container'],
                                     ['value' => false, 'label' => 'Not available in the container'],
                                 ]" helper="Make this variable available in the running container at runtime."
@@ -270,8 +275,19 @@
                                 @endcan
                             </div>
                             <div class="ml-auto flex flex-wrap gap-2" data-environment-variable-update-actions>
+                                @if ($this->connectLink)
+                                    <a href="{{ $this->connectLink }}" class="button" title="Add this variable to resources, and see which resources use it">
+                                        <x-reicon name="link" class="size-3.5" />
+                                        Connect to resources
+                                    </a>
+                                @endif
                                 @if ($canUpdate && !$isLocked && !$isMagicVariable)
-                                    <x-forms.button type="button" wire:click="lock">Lock</x-forms.button>
+                                    <div wire:key="env-lock-action-{{ $env->id }}">
+                                        <x-modal-confirmation title="Lock Environment Variable?" buttonTitle="Lock"
+                                            submitAction="lock"
+                                            :actions="['The value will be hidden. You cannot see or copy it again.', 'You can still replace the value with a new one, but you cannot unlock the variable.']"
+                                            :confirmWithText="false" :confirmWithPassword="false" step2ButtonText="Lock" />
+                                    </div>
                                 @endif
                                 @if ($canUpdate && !$isDisabled)
                                     <fieldset disabled wire:dirty.attr.remove="disabled">

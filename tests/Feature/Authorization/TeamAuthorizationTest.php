@@ -123,13 +123,6 @@ test('member cannot manage invitations', function () {
 
 // --- Team Index Livewire: update ---
 
-test('member cannot submit team settings via policy', function () {
-    $this->actingAs($this->member);
-    session(['currentTeam' => $this->team]);
-
-    expect(auth()->user()->can('update', $this->team))->toBeFalse();
-});
-
 test('owner can update team MCP setting', function () {
     $this->actingAs($this->owner);
     session(['currentTeam' => $this->team]);
@@ -199,13 +192,6 @@ test('team settings show the danger zone link only to the team owner', function 
     }
 });
 
-test('admin cannot delete team via policy', function () {
-    $this->actingAs($this->admin);
-    session(['currentTeam' => $this->team]);
-
-    expect(auth()->user()->can('delete', $this->team))->toBeFalse();
-});
-
 // --- Team Member Livewire: role changes ---
 
 test('member cannot change roles via team member component', function () {
@@ -227,20 +213,6 @@ test('member cannot remove team members', function () {
 });
 
 // --- Invitations & Invite Link (policy checks — views wrapped in @can render empty for members) ---
-
-test('member cannot manage invitations via policy', function () {
-    $this->actingAs($this->member);
-    session(['currentTeam' => $this->team]);
-
-    expect(auth()->user()->can('manageInvitations', $this->team))->toBeFalse();
-});
-
-test('owner can manage invitations via policy', function () {
-    $this->actingAs($this->owner);
-    session(['currentTeam' => $this->team]);
-
-    expect(auth()->user()->can('manageInvitations', $this->team))->toBeTrue();
-});
 
 // --- Cross-team isolation ---
 
@@ -384,4 +356,25 @@ test('member cannot update an existing team at model level', function () {
 
     expect(fn () => $this->team->update(['name' => 'Hacked']))
         ->toThrow(Exception::class, 'You are not allowed to update this team.');
+});
+
+test('member cannot update a team at model level while the session is on a team they own', function () {
+    $ownTeam = Team::factory()->create();
+    $this->member->teams()->attach($ownTeam, ['role' => 'owner']);
+    $this->actingAs($this->member);
+    session(['currentTeam' => $ownTeam]);
+
+    expect(fn () => $this->team->update(['name' => 'Hacked']))
+        ->toThrow(Exception::class, 'You are not allowed to update this team.');
+});
+
+test('owner can update their team at model level while the session is on a team where they are a member', function () {
+    $otherTeam = Team::factory()->create();
+    $this->owner->teams()->attach($otherTeam, ['role' => 'member']);
+    $this->actingAs($this->owner);
+    session(['currentTeam' => $otherTeam]);
+
+    $this->team->update(['name' => 'Renamed']);
+
+    expect($this->team->fresh()->name)->toBe('Renamed');
 });

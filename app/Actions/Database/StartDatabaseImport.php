@@ -2,11 +2,14 @@
 
 namespace App\Actions\Database;
 
+use App\Helpers\SshMultiplexingHelper;
+use App\Helpers\SshRetryHandler;
 use App\Models\S3Storage;
 use App\Models\Server;
 use App\Models\ServiceDatabase;
 use App\Models\StandaloneSqlite;
 use App\Models\SwarmDocker;
+use App\Services\RcloneTransfer;
 use App\Support\DatabaseBackupFileValidator;
 use App\Support\DatabaseImport\DatabaseImportCleanup;
 use App\Support\DatabaseImport\DatabaseImportCommandBuilder;
@@ -17,6 +20,7 @@ use App\Support\ResourceStartActivity;
 use App\Support\ValidationPatterns;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Lorisleiva\Actions\Concerns\AsAction;
@@ -30,6 +34,11 @@ class StartDatabaseImport
     public const MAX_BYTES = 10 * 1024 * 1024 * 1024;
 
     public const LOCK_SECONDS = 1800;
+
+    /** Bytes that must stay free on the database server after the copies of an import. */
+    public const SERVER_MIN_FREE_BYTES = 1024 * 1024 * 1024;
+
+    public const OWN_BACKUPS_ONLY_MESSAGE = 'You can import only backups of this database. Importing other files needs write access on the whole team.';
 
     /**
      * Added to the SSH command timeout, so the remote restore ends (or times out) before the job.
@@ -55,6 +64,32 @@ class StartDatabaseImport
     public static function lockKey(string $resourceUuid): string
     {
         return "database-import:{$resourceUuid}";
+    }
+
+    /**
+     * True when the server path or S3 key can be imported into the database. Without write access on the whole
+     * team, a user can import only the backups of this database, not the files of other resources.
+     */
+    public static function allowsSourcePath(Model $resource, string $path): bool
+    {
+        if (Gate::allows('useTeamCredentials', $resource)) {
+            return true;
+        }
+
+        $teamId = $resource->team()?->id;
+        if ($teamId === null) {
+            return false;
+        }
+
+        // Same folders as DatabaseBackupJob. S3 keys are the local backup path without the leading slash.
+        // The folder names end with the team ID and the database container name, so a rename keeps old backups.
+        $directorySuffix = $resource instanceof ServiceDatabase
+            ? $resource->name.'-'.$resource->service?->uuid
+            : $resource->uuid;
+        $pattern = '#^'.preg_quote(backup_dir().'/databases/', '#').'[^/]*-'.preg_quote((string) $teamId, '#')
+            .'/[^/]*-'.preg_quote((string) $directorySuffix, '#').'/[^/]+$#';
+
+        return preg_match($pattern, '/'.ltrim($path, '/')) === 1;
     }
 
     public function handle(Model $resource, DatabaseImportSource $source, int $teamId): Activity
@@ -119,7 +154,7 @@ class StartDatabaseImport
         if ($source->type === 'upload') {
             $staged = $source->uploadId
                 ? "upload/imports/{$teamId}/{$resource->uuid}/{$source->uploadId}/restore"
-                : "upload/{$resource->uuid}/restore";
+                : "upload/{$teamId}/{$resource->uuid}/restore";
             if (! Storage::exists($staged)) {
                 throw new DatabaseImportException('The completed upload was not found.');
             }
@@ -128,8 +163,13 @@ class StartDatabaseImport
                 Storage::delete($staged);
                 throw new DatabaseImportException('The uploaded backup contains disallowed PostgreSQL restore directives.');
             }
+            $this->assertServerHasRoomFor($server, (int) filesize($local));
             $serverPath = "/tmp/database-import-{$operation}";
             $magic = bin2hex((string) file_get_contents($local, length: 6));
+            // scp gives the file on the server the mode of the local file. Mode 0600 keeps the file private in the shared /tmp.
+            if (! chmod($local, 0600)) {
+                throw new DatabaseImportException('Could not protect the uploaded backup before the copy to the server.');
+            }
             instant_scp($local, $serverPath, $server);
             $source->uploadId ? Storage::deleteDirectory(dirname($staged)) : Storage::delete($staged);
             $commandList = [...$commandList, ...$this->copyIntoContainer($serverPath, $magic, $server, $operation, $container, $containerPath, $cleanup)];
@@ -137,31 +177,51 @@ class StartDatabaseImport
             $cleanup['serverTmpPath'] = $serverPath;
         } elseif ($source->type === 'server') {
             $this->assertServerPath($source->path);
+            if (! self::allowsSourcePath($resource, $source->path)) {
+                throw new DatabaseImportException(self::OWN_BACKUPS_ONLY_MESSAGE, 403);
+            }
             $size = (int) trim((string) instant_remote_process(['stat -c %s -- '.escapeshellarg($source->path)], $server));
             if ($size < 1 || $size > self::MAX_BYTES) {
                 throw new DatabaseImportException('The backup file is empty or exceeds the 10 GiB limit.');
             }
+            $this->assertServerHasRoomFor($server, $size);
             $magic = (string) instant_remote_process(['head -c 6 -- '.escapeshellarg($source->path).' | od -An -tx1'], $server);
             $commandList = [...$commandList, ...$this->copyIntoContainer($source->path, $magic, $server, $operation, $container, $containerPath, $cleanup)];
         } else {
             $storage = S3Storage::ownedByCurrentTeamAPI($teamId)
                 ->where(fn ($query) => $query->whereUuid($source->s3StorageUuid)->orWhere('id', ctype_digit((string) $source->s3StorageUuid) ? (int) $source->s3StorageUuid : -1))
                 ->where('is_usable', true)->first();
-            if (! $storage || ! ValidationPatterns::isValidS3BucketName($storage->bucket)) {
+            if (! $storage || ($storage->isS3() && ! ValidationPatterns::isValidS3BucketName($storage->bucket))) {
                 throw new DatabaseImportException('S3 storage was not found or has an invalid bucket.');
             }
             $key = ltrim((string) $source->path, '/');
             $this->assertS3Path($key);
+            if (! self::allowsSourcePath($resource, $key)) {
+                throw new DatabaseImportException(self::OWN_BACKUPS_ONLY_MESSAGE, 403);
+            }
             $disk = $storage->filesystem();
-            if (! $disk->exists($key) || $disk->size($key) > self::MAX_BYTES) {
+            $size = $disk->exists($key) ? (int) $disk->size($key) : null;
+            if ($size === null || $size > self::MAX_BYTES) {
                 throw new DatabaseImportException('The S3 backup was not found or exceeds the 10 GiB limit.');
             }
+            $this->assertServerHasRoomFor($server, $size);
             $helper = "s3-restore-{$operation}";
-            $this->startS3HelperWithEnv($storage, $server, $helper, $network);
-            $sourceArg = escapeshellarg("s3temp/{$storage->bucket}/{$key}");
+            if ($storage->isS3()) {
+                $downloadCommand = $this->startS3Helper($storage, $server, $helper, $network, $key);
+            } else {
+                // The rclone image has the BusyBox tools that streamFromHelper() needs.
+                $transfer = new RcloneTransfer($storage, $server, $helper);
+                try {
+                    $transfer->start(network: $network);
+                } catch (Throwable) {
+                    instant_remote_process([$transfer->removeCommand()], $server, throwError: false);
+
+                    throw new DatabaseImportException('Unable to start the restore helper.');
+                }
+                $downloadCommand = $transfer->downloadCommand($key, '/tmp/restore');
+            }
             $commandList = [
-                'docker exec '.escapeshellarg($helper).' sh -c '.escapeshellarg('mc alias set s3temp "$S3_ENDPOINT" "$S3_ACCESS_KEY" "$S3_SECRET_KEY"'),
-                'docker exec '.escapeshellarg($helper).' mc cp '.$sourceArg.' /tmp/restore',
+                $downloadCommand,
                 ...$this->streamFromHelper($helper, $container, $containerPath),
                 'docker rm -f '.escapeshellarg($helper).' 2>/dev/null || true',
             ];
@@ -190,6 +250,39 @@ class StartDatabaseImport
             'operation_uuid' => $operation,
             DatabaseImportCleanup::PROPERTY => DatabaseImportCleanup::storable($cleanup),
         ]);
+    }
+
+    /**
+     * An import copies the backup to the server or into a helper container, and then into the database
+     * container. So /tmp and the Docker data directory of the server need about two times the backup size.
+     * When the free space cannot be read, the import starts.
+     */
+    private function assertServerHasRoomFor(Server $server, int $backupBytes): void
+    {
+        $paths = ['/tmp'];
+        $dockerRoot = trim((string) instant_remote_process(["docker info --format '{{.DockerRootDir}}'"], $server, throwError: false));
+        if (str_starts_with($dockerRoot, '/') && ! preg_match('/\\s/', $dockerRoot)) {
+            $paths[] = $dockerRoot;
+        }
+
+        $output = (string) instant_remote_process(['df -Pk -- '.implode(' ', array_map('escapeshellarg', $paths))], $server, throwError: false);
+        $freeBytes = collect(preg_split('/\\R/', trim($output)))
+            ->skip(1)
+            ->map(fn (string $line): string => preg_split('/\\s+/', trim($line))[3] ?? '')
+            ->filter(fn (string $kilobytes): bool => ctype_digit($kilobytes))
+            ->map(fn (string $kilobytes): int => (int) $kilobytes * 1024);
+        if ($freeBytes->isEmpty()) {
+            return;
+        }
+
+        $neededBytes = 2 * $backupBytes + self::SERVER_MIN_FREE_BYTES;
+        if ($freeBytes->min() < $neededBytes) {
+            throw new DatabaseImportException(sprintf(
+                'The database server has %.1f GiB free disk space, but the import needs about %.1f GiB: two copies of the backup and 1 GiB that stays free.',
+                $freeBytes->min() / 1024 ** 3,
+                $neededBytes / 1024 ** 3,
+            ), 507);
+        }
     }
 
     private function target(Model $resource): array
@@ -221,17 +314,18 @@ class StartDatabaseImport
 
     /**
      * Server backups can have any file name; the restore script checks the format.
+     * Paths must be valid UTF-8: escapeshellarg() drops invalid bytes, so the shell would get another path.
      */
     private function assertServerPath(?string $path): void
     {
-        if (! $path || ! str_starts_with($path, '/') || preg_match('/\.\.|[$()`|;&><\r\n\0\'"\\\\]/', $path)) {
+        if (! $path || ! mb_check_encoding($path, 'UTF-8') || ! str_starts_with($path, '/') || preg_match('/\.\.|[$()`|;&><\r\n\0\'"\\\\]/', $path)) {
             throw new DatabaseImportException('The server path is invalid.');
         }
     }
 
     private function assertS3Path(string $path): void
     {
-        if ($path === '' || preg_match('/\.\.|[$()`|;&><\r\n\0\'"\\\\]/', $path) || ! DatabaseBackupFileValidator::hasAllowedExtension(basename($path))) {
+        if ($path === '' || ! mb_check_encoding($path, 'UTF-8') || preg_match('/\.\.|[$()`|;&><\r\n\0\'"\\\\]/', $path) || ! DatabaseBackupFileValidator::hasAllowedExtension(basename($path))) {
             throw new DatabaseImportException('The S3 path is invalid.');
         }
     }
@@ -289,24 +383,55 @@ class StartDatabaseImport
         ];
     }
 
-    private function startS3HelperWithEnv(S3Storage $storage, Server $server, string $helper, string $network): void
+    /**
+     * Starts the S3 restore helper and sets its `s3temp` mc alias, or the curl config for endpoints with a path.
+     * The S3 keys go to mc through the stdin of a separate SSH process, so they are not in the arguments of any
+     * process on Coolify or on the server. The helper is removed when either step fails.
+     *
+     * @return string The command that downloads $key to /tmp/restore in the helper.
+     */
+    private function startS3Helper(S3Storage $storage, Server $server, string $helper, string $network, string $key): string
     {
-        $image = escapeshellarg(coolifyHelperImage().':'.getHelperVersion());
+        $image = coolifyHelperImage().':'.getHelperVersion();
 
         try {
             instant_remote_process([
                 'docker rm -f '.escapeshellarg($helper).' 2>/dev/null || true',
                 'docker run -d --network '.escapeshellarg($network)
                     .' --name '.escapeshellarg($helper)
-                    .' -e S3_ENDPOINT='.escapeshellarg((string) $storage->endpoint)
-                    .' -e S3_ACCESS_KEY='.escapeshellarg((string) $storage->key)
-                    .' -e S3_SECRET_KEY='.escapeshellarg((string) $storage->secret)
-                    .' '.$image.' sleep 86400',
+                    .' '.$storage->minioClientEnvOptions()
+                    .' '.escapeshellarg($image).' sleep 86400',
             ], $server);
+            if ($storage->usesCurlTransfer()) {
+                return $storage->prepareCurlDownload($server, $helper, $key, '/tmp/restore');
+            }
+            $resolveOptions = $storage->minioClientResolveOptions($server, $image, $network);
+            $this->setMinioClientAlias($storage, $server, $helper, $resolveOptions);
+
+            return 'docker exec '.escapeshellarg($helper).' mc cp'.$resolveOptions.' '.escapeshellarg("s3temp/{$storage->bucket}/{$key}").' /tmp/restore';
         } catch (Throwable) {
             instant_remote_process(['docker rm -f '.escapeshellarg($helper).' 2>/dev/null || true'], $server, throwError: false);
 
             throw new DatabaseImportException('Unable to start the S3 restore helper.');
         }
+    }
+
+    private function setMinioClientAlias(S3Storage $storage, Server $server, string $helper, string $resolveOptions): void
+    {
+        $remoteCommand = ($server->isNonRoot() ? 'sudo ' : '').'docker exec -i '.escapeshellarg($helper)
+            .' mc alias set'.$resolveOptions.$storage->minioClientAliasOptions().' s3temp '.escapeshellarg((string) $storage->endpoint).' >/dev/null';
+        $timeout = (int) config('constants.ssh.command_timeout');
+
+        SshRetryHandler::retry(
+            function () use ($server, $remoteCommand, $storage, $timeout) {
+                $sshCommand = SshMultiplexingHelper::generateSshStdinCommand($server, $remoteCommand, disableMultiplexing: true, commandTimeout: $timeout);
+                $process = runSshProcess($sshCommand, $timeout, $storage->key."\n".$storage->secret."\n");
+
+                if ($process->exitCode() !== 0) {
+                    excludeCertainErrors($process->errorOutput(), $process->exitCode());
+                }
+            },
+            ['server' => $server->ip, 'function' => 'setMinioClientAlias'],
+        );
     }
 }

@@ -816,7 +816,130 @@ it('preserves migrated null assignments separately for production and previews',
 
     $parsed = applicationParser($application, $pullRequestId, $previewId);
 
-    expect(data_get($parsed, 'services.'.($pullRequestId ? 'app-pr-42' : 'app').'.environment.LEGACY'))
+    expect(data_get($parsed, 'services.app.environment.LEGACY'))
         ->toBe($pullRequestId ? '${LEGACY:-default}' : '')
         ->and($application->fresh()->docker_compose_raw)->toBe($compose);
 })->with([0, 42]);
+
+test('applicationParser keeps port-suffixed SERVICE_URL and SERVICE_FQDN variables in sync with a changed domain', function () {
+    $application = Application::factory()->create([
+        'environment_id' => $this->environment->id,
+        'destination_id' => $this->destination->id,
+        'destination_type' => StandaloneDocker::class,
+        'build_pack' => 'dockercompose',
+        'docker_compose_raw' => <<<'YAML'
+services:
+  api:
+    image: nginx
+    environment:
+      - PUBLIC_API_URL=${SERVICE_URL_API_8000}
+  api2:
+    image: nginx
+    environment:
+      - PUBLIC_API2_URL=${SERVICE_URL_API2_9000}
+YAML,
+    ]);
+
+    applicationParser($application);
+    $application->refresh();
+
+    $application->docker_compose_domains = json_encode([
+        'api' => ['domain' => 'https://frontend.example.com:8000'],
+        'api2' => ['domain' => 'https://api2.example.com:9000'],
+    ]);
+    $application->save();
+
+    applicationParser($application);
+
+    $variables = $application->environment_variables()->pluck('value', 'key');
+
+    expect($variables['SERVICE_URL_API'])->toBe('https://frontend.example.com')
+        ->and($variables['SERVICE_FQDN_API'])->toBe('frontend.example.com')
+        ->and($variables['SERVICE_URL_API_8000'])->toBe('https://frontend.example.com:8000')
+        ->and($variables['SERVICE_FQDN_API_8000'])->toBe('frontend.example.com:8000')
+        ->and($variables['SERVICE_URL_API2'])->toBe('https://api2.example.com')
+        ->and($variables['SERVICE_URL_API2_9000'])->toBe('https://api2.example.com:9000')
+        ->and($variables['SERVICE_FQDN_API2_9000'])->toBe('api2.example.com:9000');
+});
+
+test('applicationParser clears magic URL variables only for the service whose domain is removed', function () {
+    $application = Application::factory()->create([
+        'environment_id' => $this->environment->id,
+        'destination_id' => $this->destination->id,
+        'destination_type' => StandaloneDocker::class,
+        'build_pack' => 'dockercompose',
+        'docker_compose_raw' => <<<'YAML'
+services:
+  api:
+    image: nginx
+    environment:
+      - PUBLIC_API_URL=${SERVICE_URL_API_8000}
+  api2:
+    image: nginx
+    environment:
+      - PUBLIC_API2_URL=${SERVICE_URL_API2_9000}
+YAML,
+    ]);
+
+    applicationParser($application);
+    $application->refresh();
+
+    $application->docker_compose_domains = json_encode([
+        'api' => ['domain' => ''],
+        'api2' => ['domain' => 'https://api2.example.com:9000'],
+    ]);
+    $application->save();
+
+    applicationParser($application);
+
+    $variables = $application->environment_variables()->pluck('value', 'key');
+
+    expect($variables['SERVICE_URL_API'])->toBeNull()
+        ->and($variables['SERVICE_URL_API_8000'])->toBeNull()
+        ->and($variables['SERVICE_FQDN_API_8000'])->toBeNull()
+        ->and($variables['SERVICE_URL_API2'])->toBe('https://api2.example.com')
+        ->and($variables['SERVICE_URL_API2_9000'])->toBe('https://api2.example.com:9000');
+});
+
+test('applicationParser gives each port-suffixed SERVICE_URL and SERVICE_FQDN variable the domain of its port', function (string $domains, ?array $portOverrides) {
+    $application = Application::factory()->create([
+        'environment_id' => $this->environment->id,
+        'destination_id' => $this->destination->id,
+        'destination_type' => StandaloneDocker::class,
+        'build_pack' => 'dockercompose',
+        'docker_compose_raw' => <<<'YAML'
+services:
+  storage:
+    image: alpine:3.21
+    expose: ["3900", "3902"]
+    environment:
+      SERVICE_URL_STORAGE_3900: /
+      SERVICE_URL_STORAGE_3902: /
+  consumer:
+    image: alpine:3.21
+    environment:
+      S3_URL: ${SERVICE_URL_STORAGE_3900}
+      BOOKS_URL: ${SERVICE_URL_STORAGE_3902}
+YAML,
+    ]);
+
+    applicationParser($application);
+    $application->refresh();
+
+    $application->docker_compose_domains = json_encode(['storage' => ['domain' => $domains]]);
+    $application->domain_port_overrides = $portOverrides;
+    $application->save();
+
+    applicationParser($application);
+
+    $variables = $application->environment_variables()->pluck('value', 'key');
+
+    expect($variables['SERVICE_URL_STORAGE'])->toBe('https://s3.example.com')
+        ->and($variables['SERVICE_URL_STORAGE_3900'])->toBe('https://s3.example.com:3900')
+        ->and($variables['SERVICE_FQDN_STORAGE_3900'])->toBe('s3.example.com:3900')
+        ->and($variables['SERVICE_URL_STORAGE_3902'])->toBe('https://books.example.com:3902')
+        ->and($variables['SERVICE_FQDN_STORAGE_3902'])->toBe('books.example.com:3902');
+})->with([
+    'ports saved on the Domains page' => ['https://s3.example.com,https://books.example.com', ['https://s3.example.com' => 3900, 'https://books.example.com' => 3902]],
+    'ports in the domain URLs' => ['https://s3.example.com:3900,https://books.example.com:3902', null],
+]);

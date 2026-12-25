@@ -9,9 +9,7 @@ function importFormWithResource(string $modelClass): ImportForm
         public $resource;
     };
 
-    $database = Mockery::mock($modelClass);
-    $database->shouldReceive('getMorphClass')->andReturn($modelClass);
-    $component->resource = $database;
+    $component->resource = new $modelClass;
 
     return $component;
 }
@@ -40,6 +38,7 @@ if [ ! -t 0 ]; then
     cat >/dev/null
 fi
 printf '%s:%s\\n' '{$tool}' "\$header" >> '{$logFile}'
+case "\$*" in *rolsuper*) echo t ;; esac
 exit 0
 SH;
             $path = $binDir.'/'.$tool;
@@ -107,7 +106,7 @@ test('buildRestoreCommand handles PostgreSQL with dumpAll', function () {
     $result = $component->buildRestoreCommand('/tmp/test.dump');
 
     expect($result)->toStartWith("backup='/tmp/test.dump'");
-    expect($result)->toContain('stream | psql -U ${POSTGRES_USER} -d "$db"');
+    expect($result)->toContain('stream | psql -U "$pg_user" -d "$db"');
 });
 
 test('buildRestoreCommand dump-all PostgreSQL restore is pg_restore for PGDMP otherwise psql', function () {
@@ -118,9 +117,22 @@ test('buildRestoreCommand dump-all PostgreSQL restore is pg_restore for PGDMP ot
 
     expect($command)
         ->toContain('if [ "$(stream | head -c 5)" = PGDMP ] || is_tar; then')
-        ->toContain('stream | pg_restore -U ${POSTGRES_USER} -d "$db"')
-        ->toContain('stream | psql -U ${POSTGRES_USER} -d "$db"')
+        ->toContain('stream | pg_restore -U "$pg_user" -d "$db"')
+        ->toContain('stream | psql -U "$pg_user" -d "$db"')
         ->and(strpos($command, 'kind=archive'))->toBeLessThan(strpos($command, 'dropdb'));
+});
+
+test('dump-all PostgreSQL restore does not stop on the errors every pg_dumpall dump produces', function () {
+    $component = importFormWithResource('App\Models\StandalonePostgresql');
+    $component->dumpAll = true;
+
+    // A pg_dumpall dump always runs CREATE ROLE for the existing superuser (and CREATE DATABASE
+    // for the recreated target database), and an archive with owners can reference missing
+    // roles. Stopping on that first error would leave the server without the dropped databases.
+    expect($component->buildRestoreCommand('/tmp/test.dump'))
+        ->not->toContain('ON_ERROR_STOP')
+        ->not->toContain('--exit-on-error')
+        ->not->toContain('--single-transaction');
 });
 
 test('dump-all PostgreSQL import text shows the client chosen by the dump format', function () {
@@ -131,8 +143,9 @@ test('dump-all PostgreSQL import text shows the client chosen by the dump format
 });
 
 test('dump-all PostgreSQL restore selects the client for the dump format', function (string $contents, bool $gzip, string $restore, array $preflight) {
-    // Check the archive, terminate sessions, list databases, recreate the target database, then restore.
-    expect(invokedPostgresRestoreClients($contents, $gzip))->toBe([...$preflight, 'psql:', 'psql:', 'createdb:', $restore]);
+    // Check the archive, terminate sessions, list databases, recreate the target database and the
+    // postgres database (POSTGRES_DB is "app" here), then restore.
+    expect(invokedPostgresRestoreClients($contents, $gzip))->toBe([...$preflight, 'psql:', 'psql:', 'psql:', 'createdb:', 'createdb:', $restore]);
 })->with([
     'custom archive' => ['PGDMP'.str_repeat("\0", 16), false, 'pg_restore:PGDMP', ['pg_restore:PGDMP']],
     'gzip custom archive' => ['PGDMP'.str_repeat("\0", 16), true, 'pg_restore:PGDMP', ['pg_restore:PGDMP']],
@@ -147,7 +160,7 @@ test('buildRestoreCommand handles MySQL without dumpAll', function () {
     $result = $component->buildRestoreCommand('/tmp/test.dump');
 
     expect($result)->toStartWith("backup='/tmp/test.dump'");
-    expect($result)->toContain('stream | mysql -u $MYSQL_USER -p$MYSQL_PASSWORD $MYSQL_DATABASE');
+    expect($result)->toContain('stream | mysql $client_safety -u $MYSQL_USER -p$MYSQL_PASSWORD $MYSQL_DATABASE');
     expect($result)->not->toContain("< '/tmp/test.dump'");
 });
 
@@ -158,7 +171,7 @@ test('buildRestoreCommand handles MariaDB without dumpAll', function () {
     $result = $component->buildRestoreCommand('/tmp/test.dump');
 
     expect($result)->toStartWith("backup='/tmp/test.dump'");
-    expect($result)->toContain('stream | mariadb -u $MARIADB_USER -p$MARIADB_PASSWORD $MARIADB_DATABASE');
+    expect($result)->toContain('stream | mariadb $client_safety -u $MARIADB_USER -p$MARIADB_PASSWORD $MARIADB_DATABASE');
     expect($result)->not->toContain("< '/tmp/test.dump'");
 });
 

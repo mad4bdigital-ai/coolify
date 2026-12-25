@@ -28,7 +28,7 @@ uses(RefreshDatabase::class);
 
 beforeEach(function () {
     Server::flushIdentityMap();
-    InstanceSettings::forceCreate(['id' => 0]);
+    InstanceSettings::forceCreate(['id' => 0, 'is_api_enabled' => true]);
     config(['app.maintenance.store' => 'array', 'constants.ssh.mux_enabled' => false]);
     Process::fake();
     Queue::fake();
@@ -56,7 +56,7 @@ function startedClickhouseCompose(): array
 {
     $compose = null;
     Process::assertRan(function ($process) use (&$compose) {
-        if (preg_match("/echo '([A-Za-z0-9+\/=]+)' \| base64 -d \| (?:sudo )?tee \S+\/docker-compose\.yml/", $process->command, $matches)) {
+        if (preg_match("/echo '([A-Za-z0-9+\/=]+)' \| base64 -d \| (?:sudo )?tee \S+\/docker-compose\.yml/", remoteProcessScript($process), $matches)) {
             $compose = Yaml::parse(base64_decode($matches[1]));
         }
 
@@ -91,7 +91,7 @@ it('keeps the data volume when a file mount is added', function () {
 function fakeClickhouseDataMount(string $volumeName): void
 {
     Process::fake(fn ($process) => Process::result(
-        output: str_contains($process->command, 'docker inspect') ? "volume {$volumeName}" : 'OK',
+        output: str_contains(remoteProcessScript($process), 'docker inspect') ? "volume {$volumeName}" : 'OK',
     ));
 }
 
@@ -99,7 +99,7 @@ function ranRemoteCommandContaining(string $needle): bool
 {
     $ran = false;
     Process::assertRan(function ($process) use ($needle, &$ran) {
-        $ran = $ran || str_contains($process->command, $needle);
+        $ran = $ran || str_contains(remoteProcessScript($process), $needle);
 
         return true;
     });
@@ -131,7 +131,7 @@ it('keeps the container on stop so the unnamed volume stays linked, except on de
 
     StopDatabase::run($database->fresh(), dockerCleanup: false, keepAnonymousDataVolume: $keepAnonymousDataVolume);
 
-    expect(ranRemoteCommandContaining("docker rm -f {$database->uuid}"))->toBe($removesContainer);
+    expect(ranRemoteCommandContaining("docker rm -f '\\''{$database->uuid}'\\''"))->toBe($removesContainer);
 })->with([
     'stop' => [true, false],
     'delete' => [false, true],
@@ -215,3 +215,16 @@ it('reports a blocked database in the deploy API', function () {
     expect($response->json('deployments.0.message'))->toContain('unnamed Docker volume 3f1c0ffee');
     Queue::assertNothingPushed();
 });
+
+it('does not offer a data mount name from the server that is not a volume name', function (string $reportedName) {
+    $database = create_standalone_clickhouse($this->environment->id, $this->destination);
+    fakeClickhouseDataMount($reportedName);
+    $this->actingAs($this->owner);
+    session(['currentTeam' => $this->team]);
+
+    Livewire::test(ClickhouseGeneral::class, ['database' => $database->fresh()])
+        ->call('keepCurrentDataVolume');
+
+    expect($database->persistentStorages()->where('mount_path', StandaloneClickhouse::DATA_DIRECTORY)->value('name'))
+        ->toBe("clickhouse-data-{$database->uuid}");
+})->with(['x/../../../srv/other-app-data', '../etc', '/srv/data']);

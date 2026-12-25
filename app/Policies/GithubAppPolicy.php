@@ -17,10 +17,11 @@ class GithubAppPolicy
 
     /**
      * Determine whether the user can view the model.
+     * A public source (the seeded Public GitHub) holds no credentials, so every user can use it.
      */
     public function view(User $user, GithubApp $githubApp): bool
     {
-        if ($githubApp->is_system_wide) {
+        if ($githubApp->is_system_wide || $githubApp->is_public) {
             return true;
         }
 
@@ -33,6 +34,14 @@ class GithubAppPolicy
     public function create(User $user): bool
     {
         return $user->isAdmin();
+    }
+
+    /**
+     * Determine whether the user can make a Github App available to every team on the instance.
+     */
+    public function makeSystemWide(User $user): bool
+    {
+        return $user->canAccessSystemResources();
     }
 
     /**

@@ -2,6 +2,8 @@
 
 namespace App\Support;
 
+use Illuminate\Validation\ValidationException;
+
 /**
  * Shared validation patterns for consistent use across the application
  */
@@ -10,36 +12,43 @@ class ValidationPatterns
     /**
      * Pattern for names excluding all dangerous characters
      */
-    public const NAME_PATTERN = '/^[\p{L}\p{M}\p{N}\s\-_.@\/&()#,:+]+$/u';
+    public const NAME_PATTERN = '/^[\p{L}\p{M}\p{N}\s\-_.@\/&()#,:+]+$/uD';
+
+    /**
+     * Pattern for removing characters not allowed in names (the opposite of NAME_PATTERN).
+     */
+    public const INVALID_NAME_CHARACTERS_PATTERN = '/[^\p{L}\p{M}\p{N}\s\-_.@\/&()#,:+]/u';
 
     /**
      * Pattern for descriptions excluding all dangerous characters with some additional allowed characters
      */
-    public const DESCRIPTION_PATTERN = '/^[\p{L}\p{M}\p{N}\s\-_.,!?()\'\"+=*@\/&]+$/u';
+    public const DESCRIPTION_PATTERN = '/^[\p{L}\p{M}\p{N}\s\-_.,!?()\'\"+=*@\/&]+$/uD';
 
     /**
      * Pattern for file paths (dockerfile location, docker compose location, etc.)
      * Allows alphanumeric, dots, hyphens, underscores, slashes, @, ~, and +
      */
-    public const FILE_PATH_PATTERN = '/^\/[a-zA-Z0-9._\-\/~@+]+$/';
+    public const FILE_PATH_PATTERN = '/^\/[a-zA-Z0-9._\-\/~@+]+$/D';
 
     /**
      * Pattern for directory paths (base_directory, publish_directory, etc.)
      * Like FILE_PATH_PATTERN but also allows bare "/" (root directory)
      */
-    public const DIRECTORY_PATH_PATTERN = '/^\/([a-zA-Z0-9._\-\/~@+]*)?$/';
+    public const DIRECTORY_PATH_PATTERN = '/^\/([a-zA-Z0-9._\-\/~@+]*)?$/D';
 
     /**
      * Pattern for Docker build target names (multi-stage build stage names)
      * Allows alphanumeric, dots, hyphens, and underscores
      */
-    public const DOCKER_TARGET_PATTERN = '/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/';
+    public const DOCKER_TARGET_PATTERN = '/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/D';
 
     /**
      * Pattern for SSH usernames.
-     * Allows alphanumeric characters, dots, hyphens, and underscores.
+     * Allows alphanumeric characters, dots, hyphens, and underscores. The first character must not be
+     * a hyphen, so ssh and scp cannot read the user as an option.
+     * The terminal server uses the same rule (docker/coolify-terminal/terminal-utils.js).
      */
-    public const SERVER_USERNAME_PATTERN = '/^[a-zA-Z0-9._-]+$/';
+    public const SERVER_USERNAME_PATTERN = '/^[a-zA-Z0-9_.][a-zA-Z0-9._-]*$/D';
 
     /**
      * Pattern for removing characters not allowed in SSH usernames.
@@ -71,14 +80,14 @@ class ValidationPatterns
      *   docker compose up -d --build-arg VERSION="1.0.0"
      *   --entrypoint "sh -c 'npm start'"
      */
-    public const SHELL_SAFE_COMMAND_PATTERN = '/^(?:[ \t]+|&&|\|\||"[^"$`\\\\\n\r]*"|\'[^\'\n\r]*\'|[a-zA-Z0-9._\-\/=:@,+\[\]{}#%^~*?!]+)+$/';
+    public const SHELL_SAFE_COMMAND_PATTERN = '/^(?:[ \t]+|&&|\|\||"[^"$`\\\\\n\r]*"|\'[^\'\n\r]*\'|[a-zA-Z0-9._\-\/=:@,+\[\]{}#%^~*?!]+)+$/D';
 
     /**
      * Pattern for Docker volume names
      * Must start with alphanumeric, followed by alphanumeric, dots, hyphens, or underscores
      * Matches Docker's volume naming rules
      */
-    public const VOLUME_NAME_PATTERN = '/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/';
+    public const VOLUME_NAME_PATTERN = '/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/D';
 
     /**
      * Pattern for Docker container names
@@ -91,7 +100,7 @@ class ValidationPatterns
      * Must start with alphanumeric, followed by alphanumeric, dots, hyphens, or underscores
      * Matches Docker's network naming rules and prevents shell injection
      */
-    public const DOCKER_NETWORK_PATTERN = '/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/';
+    public const DOCKER_NETWORK_PATTERN = '/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/D';
 
     /**
      * Pattern for S3 bucket names.
@@ -115,23 +124,24 @@ class ValidationPatterns
 
     /**
      * Characters that are valid in some URL positions but unsafe for values
-     * that are later reused in shell assignment contexts.
+     * that are later reused in shell assignment contexts, and the braces of a
+     * shared variable reference, which the Compose parsers would resolve.
      */
-    public const APPLICATION_DOMAIN_FORBIDDEN_PATTERN = '/[`$;&|<>()\\\\\r\n]/';
+    public const APPLICATION_DOMAIN_FORBIDDEN_PATTERN = '/[`$;&|<>()\\\\\r\n]|\{\{|\}\}/';
 
     /**
      * Pattern for SQL-safe unquoted database identifiers (usernames, database names).
      * Allows letters, digits, underscore; first char must be letter or underscore.
      * Excludes all shell metacharacters. Max 63 chars (Postgres identifier limit).
      */
-    public const DB_IDENTIFIER_PATTERN = '/^[A-Za-z_][A-Za-z0-9_]{0,62}$/';
+    public const DB_IDENTIFIER_PATTERN = '/^[A-Za-z_][A-Za-z0-9_]{0,62}$/D';
 
     /**
      * Pattern for database passwords.
      * Excludes shell-dangerous characters: backtick, $, ;, |, &, <, >, \, ', ", space, newline, CR, tab, null.
      * Allows a broad set of printable characters so passwords remain strong.
      */
-    public const DB_PASSWORD_PATTERN = '/^[A-Za-z0-9!@#%^*()_+\-=\[\]{}:,.?\/~]+$/';
+    public const DB_PASSWORD_PATTERN = '/^[A-Za-z0-9!@#%^*()_+\-=\[\]{}:,.?\/~]+$/D';
 
     /**
      * Pattern for Docker image repository names without a tag.
@@ -144,12 +154,23 @@ class ValidationPatterns
     public const DOCKER_IMAGE_NAME_PATTERN = '/\A(?=.{1,255}\z)(?:(?:(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[0-9a-f:.]+\])(?::[0-9]+)?\/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*)(?:@sha256)?\z/';
 
     /**
-     * Pattern for Docker image tags.
+     * Pattern for literal Docker image tags.
      *
      * Docker tags may contain letters, digits, underscores, dots, and hyphens,
      * must start with an alphanumeric/underscore, and are limited to 128 chars.
      */
-    public const DOCKER_IMAGE_TAG_PATTERN = '/\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z/';
+    public const DOCKER_IMAGE_LITERAL_TAG_PATTERN = '/\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z/';
+
+    /**
+     * Pattern for Docker image tags of applications.
+     *
+     * Same as DOCKER_IMAGE_LITERAL_TAG_PATTERN, but
+     * $VAR, ${VAR}, ${VAR:-default} and ${VAR-default} references are also allowed,
+     * because Docker Compose fills them in from the application's environment
+     * variables at deploy time. A default may only hold tag characters. Other
+     * expansions ($(...), ${VAR:?...}, nested references, $1, $$) are rejected.
+     */
+    public const DOCKER_IMAGE_TAG_PATTERN = '/\A(?=.{1,128}\z)(?:[A-Za-z0-9_]|\$(?:[A-Za-z_][A-Za-z0-9_]*+|\{[A-Za-z_][A-Za-z0-9_]*+(?::?-[A-Za-z0-9_.-]*+)?\}))(?:[A-Za-z0-9_.-]|\$(?:[A-Za-z_][A-Za-z0-9_]*+|\{[A-Za-z_][A-Za-z0-9_]*+(?::?-[A-Za-z0-9_.-]*+)?\}))*\z/';
 
     /**
      * Normalize environment variable keys before validation and storage.
@@ -266,6 +287,18 @@ class ValidationPatterns
     }
 
     /**
+     * Rejects an environment variable value with a NUL byte. A container cannot start with one.
+     *
+     * @throws ValidationException
+     */
+    public static function rejectNulByteInEnvironmentVariableValue(?string $value): void
+    {
+        if ($value !== null && str_contains($value, "\0")) {
+            throw ValidationException::withMessages(['value' => 'The value cannot contain a NUL character.']);
+        }
+    }
+
+    /**
      * Get validation rules for Docker image repository names without tags.
      */
     public static function dockerImageNameRules(bool $required = false, int $maxLength = 255): array
@@ -312,7 +345,7 @@ class ValidationPatterns
     {
         return [
             "{$nameField}.regex" => 'The Docker registry image name must be a valid image repository without a tag and may not contain shell metacharacters.',
-            "{$tagField}.regex" => 'The Docker registry image tag must be a valid Docker tag and may not contain shell metacharacters.',
+            "{$tagField}.regex" => 'The Docker registry image tag must be a valid Docker tag or a $VARIABLE reference and may not contain shell metacharacters.',
         ];
     }
 
@@ -348,14 +381,17 @@ class ValidationPatterns
 
     /**
      * Check if a string is a valid Docker image tag.
+     *
+     * Set $allowVariables to false where Docker Compose does not fill in the tag,
+     * for example for images that Coolify runs with docker run.
      */
-    public static function isValidDockerImageTag(?string $value): bool
+    public static function isValidDockerImageTag(?string $value, bool $allowVariables = true): bool
     {
         if (blank($value)) {
             return true;
         }
 
-        return preg_match(self::DOCKER_IMAGE_TAG_PATTERN, $value) === 1;
+        return preg_match($allowVariables ? self::DOCKER_IMAGE_TAG_PATTERN : self::DOCKER_IMAGE_LITERAL_TAG_PATTERN, $value) === 1;
     }
 
     /**
@@ -474,14 +510,16 @@ class ValidationPatterns
 
     /**
      * Get validation rules for name fields
+     *
+     * Set $nullable to false for optional fields that may be left out but not set to null.
      */
-    public static function nameRules(bool $required = true, int $minLength = 3, int $maxLength = 255): array
+    public static function nameRules(bool $required = true, int $minLength = 3, int $maxLength = 255, bool $nullable = true): array
     {
         $rules = [];
 
         if ($required) {
             $rules[] = 'required';
-        } else {
+        } elseif ($nullable) {
             $rules[] = 'nullable';
         }
 
@@ -560,6 +598,17 @@ class ValidationPatterns
     public static function directoryPathRules(int $maxLength = 255): array
     {
         return ['nullable', 'string', 'max:'.$maxLength, 'regex:'.self::DIRECTORY_PATH_PATTERN];
+    }
+
+    /**
+     * Normalize a typed directory path to the form that DIRECTORY_PATH_PATTERN expects:
+     * "apps/web/" becomes "/apps/web", and an empty value becomes "/".
+     */
+    public static function normalizeDirectoryPath(?string $path): string
+    {
+        $path = trim(trim((string) $path), '/');
+
+        return '/'.$path;
     }
 
     /**
@@ -791,7 +840,7 @@ class ValidationPatterns
             (?:(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[[\da-fA-F:]+\]):)?
             \d+(?:-\d+)?(?:\/(?:tcp|udp|sctp))?
         )*
-    $/x';
+    $/xD';
 
     /**
      * Get validation rules for container name fields
@@ -816,6 +865,58 @@ class ValidationPatterns
     {
         return [
             "{$field}.regex" => 'Port mappings must be a comma-separated list of port pairs or ranges with optional IP and protocol (e.g. 3000:3000, 8080:80/udp, 127.0.0.1:8080:80, [::1]::80).',
+        ];
+    }
+
+    /**
+     * Get validation rules for exposed ports: a comma-separated list of ports from 1 to 65535.
+     */
+    public static function exposedPortsRules(): array
+    {
+        return ['string', 'regex:/^(\d+)(,\d+)*$/', function (string $attribute, mixed $value, \Closure $fail): void {
+            foreach (explode(',', (string) $value) as $port) {
+                if ((int) $port < 1 || (int) $port > 65535) {
+                    $fail('Each exposed port must be between 1 and 65535.');
+
+                    return;
+                }
+            }
+        }];
+    }
+
+    /**
+     * Get validation rules for a CPU limit: a number (integer or decimal), 0 for no limit.
+     */
+    public static function cpuLimitRules(): array
+    {
+        return ['string', 'regex:/^\d*\.?\d+$/'];
+    }
+
+    /**
+     * Get validation rules for a CPU set: CPU numbers or ranges, for example 0-2 or 0,1,3.
+     */
+    public static function cpusetRules(): array
+    {
+        return ['string', 'regex:/^\d+([,-]\d+)*$/'];
+    }
+
+    /**
+     * Get validation rules for the container path of a persistent volume:
+     * an absolute path with safe characters and without '..' segments.
+     */
+    public static function volumeMountPathRules(): array
+    {
+        return ['string', 'max:255', 'regex:'.self::DIRECTORY_PATH_PATTERN, 'not_regex:#(^|/)\.\.(/|$)#'];
+    }
+
+    /**
+     * Get validation messages for the container path of a persistent volume.
+     */
+    public static function volumeMountPathMessages(string $field = 'mount_path'): array
+    {
+        return [
+            "{$field}.regex" => 'The mount path must be an absolute path (start with /) and contain only letters, numbers, and . _ - / ~ @ +.',
+            "{$field}.not_regex" => "The mount path must not contain '..' segments.",
         ];
     }
 
