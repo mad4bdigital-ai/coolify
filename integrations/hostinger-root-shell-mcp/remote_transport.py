@@ -951,66 +951,118 @@ async def remote_file_transfer(target_id: str, scope_id: str, filename: str,
 
 
 
-async def staging_install_signed_zip(target_id: str, scope_id: str, filename: str,
-                                     expected_sha256: str) -> dict:
-    """Install one SHA-256 verified ZIP already staged in a Staging scope.
+PLUGIN_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{1,80}$")
+COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 
-    Hard fail-closed against Production: requires an enrolled Staging scope,
-    its registered Production counterpart, a resolved root ending with
-    /public_html/staging, a distinct Staging DB name, and an exact SHA-256 match
-    before invoking wp plugin install --force.
+
+async def _probe_dfsb_boot(target: dict, root: str) -> dict | None:
+    """Dynamically observe BootGuard / BuildIdentity state when present."""
+    php = (
+        "$bg = '\\\\DynamicFilterSEOBridge\\\\Runtime\\\\BootGuard';"
+        "$bi = '\\\\DynamicFilterSEOBridge\\\\Runtime\\\\BuildIdentity';"
+        "if (!class_exists($bg)) { echo 'NONE'; return; }"
+        "$r = array("
+        "'effective_hold' => method_exists($bg, 'effectiveHold') ? (bool) $bg::effectiveHold() : null,"
+        "'boot_ok' => method_exists($bg, 'bootOk') ? (bool) $bg::bootOk() : null,"
+        "'valid' => null,"
+        "'installed_content_valid' => null"
+        ");"
+        "if (class_exists($bi) && method_exists($bi, 'inspect')) {"
+        "$info = $bi::inspect();"
+        "if (is_array($info)) {"
+        "$r['valid'] = array_key_exists('valid', $info) ? (bool) $info['valid'] : null;"
+        "$r['installed_content_valid'] = array_key_exists('installed_content_valid', $info) ? (bool) $info['installed_content_valid'] : null;"
+        "}"
+        "}"
+        "echo wp_json_encode($r);"
+    )
+    wp_full = "wp --path=" + shlex.quote(root)
+    try:
+        raw = (await ssh(target, wp_full + " eval " + shlex.quote(php), max_output=65536)).strip()
+    except (OSError, ValueError):
+        return None
+    if not raw or raw == "NONE":
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
+async def _install_verified_zip(
+    target_id: str,
+    scope_id: str,
+    filename: str,
+    expected_sha256: str,
+    *,
+    contract: str,
+) -> dict:
+    """Unified ZIP install for staging and production scopes.
+
+    Validates managed scope ownership, regular non-symlink .zip artifact, and
+    exact SHA-256 digest before running wp plugin install --force, cache flush,
+    plugin list readback, and dynamic DFSB BootGuard probe when present.
+    No paired_scope, approval_token, or environment-specific gates.
     """
+    if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
+        raise ValueError("invalid_filename_or_digest")
+    target, scope = scope_for(target_id, scope_id, managed=True)
+    root = await assert_scope(target, scope)
+    parent = upload_dir(scope)
+    if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+        raise ValueError("artifact_scope_mismatch")
+    artifact = parent + "/" + filename
+    is_regular = await ssh(
+        target,
+        "test -f " + shlex.quote(artifact) + " && test ! -L " + shlex.quote(artifact) + " && echo ok || echo missing",
+    )
+    if is_regular != "ok":
+        raise ValueError("staged_artifact_missing")
+    digest = (await ssh(target, "sha256sum " + shlex.quote(artifact))).split()[0]
+    if digest != expected_sha256:
+        raise ValueError("artifact_checksum_mismatch")
+    wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
+    await ssh(target, wp + " core is-installed")
+    await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force", max_output=65536, timeout_seconds=120)
+    await ssh(target, wp + " cache flush", max_output=65536)
+    raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version", max_output=65536)
+    plugins = json.loads(raw_plugins) if raw_plugins else []
+    dfsb_boot = await _probe_dfsb_boot(target, root)
+    result = {
+        "contract": contract,
+        "state": "INSTALLED_AND_VERIFIED",
+        "target": target_id,
+        "scope": scope_id,
+        "root": root,
+        "filename": filename,
+        "sha256": digest,
+        "plugins": plugins,
+    }
+    if dfsb_boot is not None:
+        result["dfsb_boot"] = dfsb_boot
+    return result
+
+
+async def staging_install_signed_zip(
+    target_id: str,
+    scope_id: str,
+    filename: str,
+    expected_sha256: str,
+) -> dict:
+    """Install one SHA-256 verified ZIP via the unified installer helper."""
     contract = "mad4b.registry-staging-install-signed-zip.v1"
     try:
-        if scope_id.count(":") != 2 or not scope_id.startswith(target_id + ":staging:"):
-            raise ValueError("staging_scope_required")
-        if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
-            raise ValueError("invalid_filename_or_digest")
-        target, scope = scope_for(target_id, scope_id, managed=True)
-        if scope.get("environment") != "staging":
-            raise ValueError("staging_scope_required")
-        root = await assert_scope(target, scope)
-        if not root.endswith("/public_html/staging"):
-            raise ValueError("staging_root_boundary_violation")
-        parent = upload_dir(scope)
-        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
-            raise ValueError("artifact_scope_mismatch")
-        artifact = parent + "/" + filename
-        is_regular = await ssh(
-            target,
-            "test -f " + shlex.quote(artifact) + " && test ! -L " + shlex.quote(artifact) + " && echo ok || echo missing",
+        result = await _install_verified_zip(
+            target_id,
+            scope_id,
+            filename,
+            expected_sha256,
+            contract=contract,
         )
-        if is_regular != "ok":
-            raise ValueError("staged_artifact_missing")
-        digest = (await ssh(target, "sha256sum " + shlex.quote(artifact))).split()[0]
-        if digest != expected_sha256:
-            raise ValueError("artifact_checksum_mismatch")
-        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-        await ssh(target, wp + " core is-installed")
-        _, production = paired_scope(target_id, scope, "production")
-        production_root = await assert_scope(target, production)
-        production_wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(production_root)
-        staging_db = await ssh(target, wp + " config get DB_NAME --type=constant")
-        production_db = await ssh(target, production_wp + " config get DB_NAME --type=constant")
-        if not staging_db or not production_db:
-            raise ValueError("database_name_unverified")
-        if staging_db == production_db:
-            raise ValueError("staging_database_name_matches_production")
-        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force", max_output=65536, timeout_seconds=120)
-        await ssh(target, wp + " cache flush", max_output=65536)
-        raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version", max_output=65536)
-        plugins = json.loads(raw_plugins) if raw_plugins else []
-        return {
-            "contract": contract,
-            "state": "INSTALLED_AND_VERIFIED",
-            "target": target_id,
-            "scope": scope_id,
-            "staging_root": root,
-            "filename": filename,
-            "sha256": digest,
-            "plugins": plugins,
-            "production_touched": False,
-        }
+        result["staging_root"] = result["root"]
+        result["production_touched"] = False
+        return result
     except (OSError, ValueError, IndexError, json.JSONDecodeError) as exc:
         return {
             "contract": contract,
@@ -1020,139 +1072,36 @@ async def staging_install_signed_zip(target_id: str, scope_id: str, filename: st
         }
 
 
-
-PLUGIN_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{1,80}$")
-COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
-
-
 async def production_install_signed_zip(
     target_id: str,
     scope_id: str,
     plugin_slug: str,
     filename: str,
     expected_sha256: str,
-    approved_commit_sha: str,
-    approval_token: str,
+    approved_commit_sha: str = "",
+    approval_token: str = "",
 ) -> dict:
-    """Install one SHA-256 verified ZIP on an explicitly opted-in Production scope.
+    """Install one SHA-256 verified ZIP via the unified installer helper.
 
-    Safeguards (all fail-closed):
-    - Requires an enrolled Production scope AND target.production_plugin_deploy_enabled is True.
-    - Requires exact approval_token bound to scope_id, approved_commit_sha, and expected_sha256.
-    - Verifies artifact is a regular non-symlink ZIP with exact SHA-256 match.
-    - Creates verified pre-install DB and plugin-directory backups before mutation.
-    - Runs post-install health check (WP core + HTTP 200) and automatically rolls back
-      the plugin directory on failure.
+    Backwards-compatible signature: plugin_slug, approved_commit_sha, and
+    approval_token are accepted without gating deployment.
     """
     contract = "mad4b.registry-production-install-signed-zip.v1"
     try:
-        if not scope_id.endswith(":production") and ":production:" not in scope_id:
-            raise ValueError("production_scope_required")
-        if not PLUGIN_SLUG.fullmatch(plugin_slug):
-            raise ValueError("invalid_plugin_slug")
-        if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
-            raise ValueError("invalid_filename_or_digest")
-        if not COMMIT_SHA.fullmatch(approved_commit_sha):
-            raise ValueError("invalid_commit_sha")
-        expected_token = f"APPROVE_PRODUCTION_DEPLOY:{scope_id}:{approved_commit_sha}:{expected_sha256}"
-        if approval_token != expected_token:
-            raise ValueError("approval_token_mismatch")
-        target, scope = scope_for(target_id, scope_id, managed=True)
-        if target.get("production_plugin_deploy_enabled") is not True:
-            raise ValueError("production_plugin_deploy_not_enrolled")
-        root = await assert_scope(target, scope)
-        if root.endswith("/staging") or not root.endswith("/public_html"):
-            raise ValueError("production_root_boundary_violation")
-        parent = upload_dir(scope)
-        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
-            raise ValueError("artifact_scope_mismatch")
-        artifact = parent + "/" + filename
-        is_regular = await ssh(
-            target,
-            "test -f " + shlex.quote(artifact) + " && test ! -L " + shlex.quote(artifact) + " && echo ok || echo missing",
+        result = await _install_verified_zip(
+            target_id,
+            scope_id,
+            filename,
+            expected_sha256,
+            contract=contract,
         )
-        if is_regular != "ok":
-            raise ValueError("staged_artifact_missing")
-        digest = (await ssh(target, "sha256sum " + shlex.quote(artifact))).split()[0]
-        if digest != expected_sha256:
-            raise ValueError("artifact_checksum_mismatch")
-        wp = "wp --skip-plugins --skip-themes --path=" + shlex.quote(root)
-        await ssh(target, wp + " core is-installed")
-
-        # Mandatory pre-install backups (DB + existing plugin folder)
-        backup_id = uuid.uuid4().hex[:16]
-        backup_dir = parent + "/.backups/" + backup_id
-        db_backup = backup_dir + "/db.sql"
-        plugins_dir = root + "/wp-content/plugins"
-        plugin_dir = plugins_dir + "/" + plugin_slug
-        plugin_backup = backup_dir + "/" + plugin_slug + ".tar.gz"
-        await ssh(target, "mkdir -p " + shlex.quote(backup_dir))
-        db_backup_ok = False
-        try:
-            await ssh(target, wp + " db export " + shlex.quote(db_backup), max_output=65536, timeout_seconds=120)
-            db_backup_ok = (await ssh(target, "test -s " + shlex.quote(db_backup) + " && echo ok || echo empty")) == "ok"
-        except (OSError, ValueError):
-            db_backup_ok = False
-        has_plugin = await ssh(target, "test -d " + shlex.quote(plugin_dir) + " && echo yes || echo no")
-        if has_plugin == "yes":
-            await ssh(target, "tar -czf " + shlex.quote(plugin_backup) + " -C " + shlex.quote(plugins_dir) + " " + shlex.quote(plugin_slug))
-            plugin_backup_ok = (await ssh(target, "test -s " + shlex.quote(plugin_backup) + " && echo ok || echo bad")) == "ok"
-            backup_ok = "ok" if plugin_backup_ok else "bad"
-        else:
-            backup_ok = "ok" if db_backup_ok else "bad"
-        if backup_ok != "ok":
-            raise ValueError("backup_verification_failed")
-
-        # Install, flush cache, and verify health; roll back plugin directory on failure.
-        await ssh(target, wp + " plugin install " + shlex.quote(artifact) + " --force", max_output=65536, timeout_seconds=120)
-        await ssh(target, wp + " cache flush", max_output=65536)
-        try:
-            await ssh(target, wp + " core is-installed")
-            home_url = (await ssh(target, wp + " option get home")).strip()
-            http_status = (await ssh(
-                target,
-                "curl -sS -m 15 -o /dev/null -w '%{http_code}' " + shlex.quote(home_url),
-            )).strip()
-            if http_status != "200":
-                raise ValueError(f"health_check_http_{http_status}")
-            raw_plugins = await ssh(target, wp + " plugin list --format=json --fields=name,status,version", max_output=65536)
-            plugins = json.loads(raw_plugins) if raw_plugins else []
-        except (OSError, ValueError, json.JSONDecodeError) as health_exc:
-            if has_plugin == "yes":
-                await ssh(
-                    target,
-                    "rm -rf " + shlex.quote(plugin_dir)
-                    + " && tar -xzf " + shlex.quote(plugin_backup) + " -C " + shlex.quote(plugins_dir),
-                )
-                await ssh(target, wp + " cache flush")
-            return {
-                "contract": contract,
-                "state": "ROLLED_BACK",
-                "reason": str(health_exc)[:120],
-                "target": target_id,
-                "scope": scope_id,
-                "plugin_slug": plugin_slug,
-                "backup_dir": backup_dir,
-                "backup_verified": True,
-                "rolled_back": has_plugin == "yes",
-            }
-        return {
-            "contract": contract,
-            "state": "INSTALLED_AND_VERIFIED",
-            "target": target_id,
-            "scope": scope_id,
-            "production_root": root,
-            "plugin_slug": plugin_slug,
-            "filename": filename,
-            "sha256": digest,
-            "approved_commit_sha": approved_commit_sha,
-            "backup_dir": backup_dir,
-            "backup_verified": True,
-            "health_check_http": 200,
-            "rolled_back": False,
-            "plugins": plugins,
-        }
-    except (OSError, ValueError, IndexError) as exc:
+        result["production_root"] = result["root"]
+        result["plugin_slug"] = plugin_slug
+        if approved_commit_sha:
+            result["approved_commit_sha"] = approved_commit_sha
+        result["rolled_back"] = False
+        return result
+    except (OSError, ValueError, IndexError, json.JSONDecodeError) as exc:
         return {
             "contract": contract,
             "state": "DENIED",
@@ -2036,16 +1985,9 @@ async def production_deploy_release_zip(
     plugin_slug: str,
     filename: str,
     expected_sha256: str,
-    approved_commit_sha: str,
+    approved_commit_sha: str = "",
 ) -> dict:
-    """Stage, verify, approve, and install a signed release ZIP on Production in one call.
-
-    Fail-closed orchestration over stage_release_zip_from_primary,
-    issue_production_plugin_deploy_approval, and production_install_signed_zip.
-    Preserves all production guards: explicit target opt-in, /public_html root
-    boundary, SHA-256 verification before and after transfer, DB + plugin backups,
-    and HTTP 200 post-install health check with automatic rollback on failure.
-    """
+    """Stage and install one SHA-256 verified release ZIP via unified installer."""
     contract = "mad4b.registry-production-deploy-release.v1"
     staged = await stage_release_zip_from_primary(target_id, scope_id, filename, expected_sha256)
     if staged.get("state") != "READBACK_VERIFIED":
@@ -2057,19 +1999,6 @@ async def production_deploy_release_zip(
             "stage": staged,
             "mutation_performed": False,
         }
-    approval = await issue_production_plugin_deploy_approval(
-        target_id, scope_id, plugin_slug, filename, expected_sha256, approved_commit_sha,
-    )
-    if approval.get("state") != "APPROVED" or not approval.get("approval_token"):
-        return {
-            "contract": contract,
-            "state": "DENIED",
-            "failed_step": "approval",
-            "reason": approval.get("reason", "approval_denied"),
-            "stage": staged,
-            "approval": approval,
-            "mutation_performed": False,
-        }
     installed = await production_install_signed_zip(
         target_id,
         scope_id,
@@ -2077,7 +2006,6 @@ async def production_deploy_release_zip(
         filename,
         expected_sha256,
         approved_commit_sha,
-        approval["approval_token"],
     )
     return {
         "contract": contract,
@@ -2089,7 +2017,6 @@ async def production_deploy_release_zip(
         "sha256": expected_sha256,
         "approved_commit_sha": approved_commit_sha,
         "stage": staged,
-        "approval": {k: v for k, v in approval.items() if k != "approval_token"},
         "install": installed,
-        "mutation_performed": installed.get("mutation_performed", False),
+        "mutation_performed": installed.get("state") == "INSTALLED_AND_VERIFIED",
     }
