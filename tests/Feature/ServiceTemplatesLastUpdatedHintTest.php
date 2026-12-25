@@ -21,19 +21,6 @@ it('returns the service templates bundle last updated timestamp', function () {
         ->toBe(CarbonImmutable::createFromTimestamp(filemtime($templatePath))->timezone(config('app.timezone'))->format('M j, Y H:i'));
 });
 
-it('returns each service template last updated timestamp from the generated bundle', function () {
-    $component = new Select;
-    $templates = json_decode(file_get_contents(base_path('templates/'.config('constants.services.file_name'))), true);
-    $templateTimestamp = $templates['activepieces']['template_last_updated_at'];
-
-    $resources = $component->loadServices();
-
-    expect($resources['services']['activepieces'])
-        ->toHaveKey('templateLastUpdated')
-        ->and($resources['services']['activepieces']['templateLastUpdated'])
-        ->toBe(CarbonImmutable::parse($templateTimestamp)->timezone(config('app.timezone'))->format('M j, Y H:i'));
-});
-
 it('returns local, CDN, and default logo fallbacks for every service', function () {
     $services = (new Select)->loadServices()['services'];
 
@@ -48,7 +35,7 @@ it('uses resource tile icons for databases', function () {
     $databases = collect((new Select)->loadServices()['databases'])->keyBy('id');
 
     foreach (['keydb', 'dragonfly', 'clickhouse'] as $database) {
-        expect($databases[$database]['logo'])->toBe(asset("svgs/resources/{$database}.svg"));
+        expect($databases[$database]['logo'])->toBe(resource_logo_url($database));
     }
 });
 
@@ -78,24 +65,6 @@ it('prefers embedded service template git timestamps from the templates bundle',
     $resources = (new Select)->loadServices();
 
     expect($resources['services']['activepieces']['templateLastUpdated'])->toBe('May 31, 2026 12:34');
-});
-
-it('caches parsed local service templates by bundle mtime', function () {
-    Cache::flush();
-
-    $path = base_path('templates/'.config('constants.services.file_name'));
-    $json = file_get_contents($path);
-
-    File::partialMock()
-        ->shouldReceive('get')
-        ->once()
-        ->with($path)
-        ->andReturn($json);
-
-    $first = get_service_templates();
-    $second = get_service_templates();
-
-    expect($first->keys()->all())->toBe($second->keys()->all());
 });
 
 it('keeps service template keys for service selection and docs links', function () {
@@ -134,4 +103,31 @@ it('preserves one click service key casing when selecting a service template', f
     $component->setType('one-click-service-denoKV');
 
     expect($component->type)->toBe('one-click-service-denoKV');
+});
+
+it('links service websites to the project page instead of a shared host root', function () {
+    $path = base_path('templates/'.config('constants.services.file_name'));
+    $payload = json_encode([
+        'uptime-kuma' => ['documentation' => 'https://github.com/louislam/uptime-kuma?tab=readme-ov-file&utm_source=coolify.io'],
+        'alexandrie' => ['documentation' => 'https://www.github.com/Smaug6739/Alexandrie/tree/main/docs'],
+        'radarr' => ['documentation' => 'https://hub.docker.com/r/linuxserver/radarr?utm_source=coolify.io'],
+        'n8n' => ['documentation' => 'https://n8n.io/docs?utm_source=coolify.io'],
+        'broken' => ['documentation' => 'not a url'],
+    ]);
+
+    File::partialMock()
+        ->shouldReceive('exists')
+        ->with($path)
+        ->andReturn(true)
+        ->shouldReceive('get')
+        ->with($path)
+        ->andReturn($payload);
+
+    $services = (new Select)->loadServices()['services'];
+
+    expect($services['uptime-kuma']['website'])->toBe('https://github.com/louislam/uptime-kuma?ref=coolify.io')
+        ->and($services['alexandrie']['website'])->toBe('https://www.github.com/Smaug6739/Alexandrie?ref=coolify.io')
+        ->and($services['radarr']['website'])->toBe('https://hub.docker.com/r/linuxserver/radarr?ref=coolify.io')
+        ->and($services['n8n']['website'])->toBe('https://n8n.io?ref=coolify.io')
+        ->and($services['broken']['website'])->toBeNull();
 });

@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Notifications;
 
+use App\Livewire\Notifications\Concerns\ThrottlesTestNotifications;
 use App\Livewire\Notifications\Concerns\TogglesNotificationEvents;
 use App\Models\SlackNotificationSettings;
 use App\Models\Team;
@@ -14,7 +15,7 @@ use Livewire\Component;
 
 class Slack extends Component
 {
-    use AuthorizesRequests, TogglesNotificationEvents;
+    use AuthorizesRequests, ThrottlesTestNotifications, TogglesNotificationEvents;
 
     protected $listeners = ['refresh' => '$refresh'];
 
@@ -27,7 +28,7 @@ class Slack extends Component
     #[Validate(['boolean'])]
     public bool $slackEnabled = false;
 
-    #[Validate(['nullable', new SafeWebhookUrl])]
+    #[Validate(['required_if:slackEnabled,true', 'nullable', new SafeWebhookUrl])]
     public ?string $slackWebhookUrl = null;
 
     #[Validate(['boolean'])]
@@ -75,6 +76,9 @@ class Slack extends Component
     #[Validate(['boolean'])]
     public bool $traefikOutdatedSlackNotifications = true;
 
+    #[Validate(['boolean'])]
+    public bool $imageVulnerabilitiesSlackNotifications = false;
+
     public function mount()
     {
         try {
@@ -109,6 +113,7 @@ class Slack extends Component
             $this->settings->server_unreachable_slack_notifications = $this->serverUnreachableSlackNotifications;
             $this->settings->server_patch_slack_notifications = $this->serverPatchSlackNotifications;
             $this->settings->traefik_outdated_slack_notifications = $this->traefikOutdatedSlackNotifications;
+            $this->settings->image_vulnerabilities_slack_notifications = $this->imageVulnerabilitiesSlackNotifications;
 
             $changedFields = array_keys($this->settings->getDirty());
             $this->settings->save();
@@ -135,6 +140,7 @@ class Slack extends Component
             $this->serverUnreachableSlackNotifications = $this->settings->server_unreachable_slack_notifications;
             $this->serverPatchSlackNotifications = $this->settings->server_patch_slack_notifications;
             $this->traefikOutdatedSlackNotifications = $this->settings->traefik_outdated_slack_notifications;
+            $this->imageVulnerabilitiesSlackNotifications = $this->settings->image_vulnerabilities_slack_notifications;
         }
     }
 
@@ -219,8 +225,10 @@ class Slack extends Component
     {
         try {
             $this->authorize('sendTest', $this->settings);
-            $this->team->notify(new Test(channel: 'slack'));
-            $this->dispatch('success', 'Test notification sent.');
+            $this->throttleTestNotification('slack', function () {
+                $this->team->notify(new Test(channel: 'slack'));
+                $this->dispatch('success', 'Test notification sent.');
+            });
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }

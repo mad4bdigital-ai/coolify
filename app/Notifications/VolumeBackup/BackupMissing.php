@@ -3,12 +3,11 @@
 namespace App\Notifications\VolumeBackup;
 
 use App\Models\ScheduledVolumeBackup;
-use App\Models\ServiceApplication;
-use App\Models\ServiceDatabase;
 use App\Notifications\CustomEmailNotification;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\Dto\PushoverMessage;
 use App\Notifications\Dto\SlackMessage;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Support\Carbon;
 
@@ -27,10 +26,12 @@ class BackupMissing extends CustomEmailNotification
         $this->resourceName = $resource?->name ?? 'Unknown resource';
         $this->target = $backup->targetType().' '.$backup->targetName();
 
-        $linkable = $resource instanceof ServiceApplication || $resource instanceof ServiceDatabase ? $resource->service : $resource;
-        if ($linkable && method_exists($linkable, 'link')) {
-            $this->url = $linkable->link();
-        }
+        $this->url = $backup->resourceUrl();
+    }
+
+    public function mailResource(object $notifiable): ?Model
+    {
+        return $this->backup->targetResource();
     }
 
     public function via(object $notifiable): array

@@ -1,0 +1,11 @@
+# Optional operator-managed provider credential binding for either backend compose.
+# Use with compose.yaml or compose.backend.yaml. No credential is created here.
+services:
+  shell-mcp:
+    volumes:
+      - type: bind
+        source: "${COOLIFY_PROVIDER_SECRET_SOURCE:?Private provider secret directory required}"
+        target: /run/secrets/coolify-provider
+        read_only: true
+        bind:
+          create_host_path: false

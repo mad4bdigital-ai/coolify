@@ -40,7 +40,9 @@ describe('GitHub Source Create Component', function () {
         expect($githubApp->team_id)->toBe($this->team->id);
     });
 
-    test('creates github app with system wide enabled', function () {
+    test('instance admin creates github app with system wide enabled', function () {
+        Team::factory()->create(['id' => 0])->members()->attach($this->user->id, ['role' => 'owner']);
+
         Livewire::test(Create::class)
             ->assertSuccessful()
             ->set('name', 'system-wide-app')
@@ -102,6 +104,40 @@ describe('GitHub Source Create Component', function () {
         expect($githubApp)->not->toBeNull();
         expect($githubApp->api_url)->toBe('https://github.ghe.com/api/v3');
         expect($githubApp->html_url)->toBe('https://github.ghe.com');
+    });
+
+    test('html url without a scheme shows a validation error, and the corrected url creates the app with its derived api url', function () {
+        $component = Livewire::test(Create::class)
+            ->assertSuccessful()
+            ->set('name', 'ghes-app')
+            ->set('html_url', 'github.mycompany.com')
+            ->call('createGitHubApp')
+            ->assertHasErrors(['html_url']);
+
+        expect(GithubApp::where('name', 'ghes-app')->exists())->toBeFalse();
+
+        $component->set('html_url', 'https://github.mycompany.com')
+            ->call('createGitHubApp')
+            ->assertHasNoErrors()
+            ->assertRedirect();
+
+        $githubApp = GithubApp::where('name', 'ghes-app')->first();
+        expect($githubApp->html_url)->toBe('https://github.mycompany.com')
+            ->and($githubApp->api_url)->toBe('https://github.mycompany.com/api/v3');
+    });
+
+    test('html url without a scheme keeps a custom api url', function () {
+        Livewire::test(Create::class)
+            ->assertSuccessful()
+            ->set('name', 'ghes-custom-api-app')
+            ->set('api_url', 'https://ghe-api.mycompany.com/api/v3')
+            ->set('html_url', 'github.mycompany.com')
+            ->assertSet('api_url', 'https://ghe-api.mycompany.com/api/v3')
+            ->set('html_url', 'https://github.mycompany.com')
+            ->call('createGitHubApp')
+            ->assertRedirect();
+
+        expect(GithubApp::where('name', 'ghes-custom-api-app')->first()->api_url)->toBe('https://ghe-api.mycompany.com/api/v3');
     });
 
     test('validates required fields', function () {

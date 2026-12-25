@@ -75,7 +75,6 @@ trait HasDatabaseStatusInfo
 
     public function mount(): void
     {
-        $this->isPasswordHiddenForMember = auth()->user()?->isMember() ?? false;
         $this->refresh();
     }
 
@@ -83,7 +82,7 @@ trait HasDatabaseStatusInfo
     {
         $this->database->refresh();
         $this->isPasswordHiddenForMember = ! (auth()->user()?->can('update', $this->database) ?? false);
-        if ($this->isPasswordHiddenForMember) {
+        if ($this->isPasswordHiddenForMember || databaseConnectionUrlsHiddenFromUser($this->database)) {
             $this->dbUrl = null;
             $this->dbUrlPublic = null;
         } else {

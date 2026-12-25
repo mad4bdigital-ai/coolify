@@ -41,8 +41,9 @@ class Tags extends Component
             $this->authorize('update', $this->resource);
             $this->validate();
             $tags = str($this->newTags)->trim()->explode(' ');
+            $canCreateTags = auth()->user()->can('create', [Tag::class, $this->resource->team()]);
             foreach ($tags as $tag) {
-                $tag = strip_tags($tag);
+                $tag = strtolower(strip_tags($tag));
                 if (strlen($tag) < 2) {
                     $this->dispatch('error', 'Invalid tag.', "Tag <span class='dark:text-warning'>$tag</span> is invalid. Min length is 2.");
 
@@ -53,11 +54,16 @@ class Tags extends Component
 
                     continue;
                 }
-                $found = $this->resourceTags()->where('name', $tag)->first()
-                    ?? Tag::create([
-                        'name' => $tag,
-                        'team_id' => $this->resource->team()->id,
-                    ]);
+                $found = $this->resourceTags()->where('name', $tag)->first();
+                if (! $found && ! $canCreateTags) {
+                    $this->dispatch('error', 'Insufficient permissions.', "Tag <span class='dark:text-warning'>".e($tag).'</span> does not exist, and you do not have permission to create team tags.');
+
+                    continue;
+                }
+                $found ??= Tag::create([
+                    'name' => $tag,
+                    'team_id' => $this->resource->team()->id,
+                ]);
                 $this->resource->tags()->attach($found->id);
             }
             $this->refresh();
@@ -88,11 +94,10 @@ class Tags extends Component
     {
         try {
             $this->authorize('update', $this->resource);
+            // The tag stays, also without resources. Delete it on the Tags page.
             $this->resource->tags()->detach($id);
-            $found_more_tags = $this->resourceTags()->find($id);
-            $found_more_tags?->deleteIfOrphaned();
             $this->refresh();
-            $this->dispatch('success', 'Tag deleted.');
+            $this->dispatch('success', 'Tag removed.');
         } catch (\Exception $e) {
             return handleError($e, $this);
         }

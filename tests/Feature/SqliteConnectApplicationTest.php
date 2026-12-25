@@ -63,6 +63,7 @@ beforeEach(function () {
 
     $this->sqlite = StandaloneSqlite::create([
         'name' => 'app-sqlite',
+        'image' => 'peakimages/sqlite:3.54.1-v0.2.0',
         'environment_id' => $this->environment->id,
         'destination_id' => $this->destination->id,
         'destination_type' => $this->destination->getMorphClass(),
@@ -264,8 +265,8 @@ it('keeps a docker volume shared with another resource when the application volu
 
     $this->application->deleteVolumes();
 
-    Process::assertRan(fn ($process) => str_contains($process->command, 'docker volume rm -f '.escapeshellarg($this->application->uuid.'-data')));
-    Process::assertNotRan(fn ($process) => str_contains($process->command, 'sqlite-data-'.$this->sqlite->uuid));
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'docker volume rm -f '.escapeshellarg($this->application->uuid.'-data')));
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'sqlite-data-'.$this->sqlite->uuid));
 });
 
 it('keeps the sqlite data volume when the database volumes are deleted while an application mounts it', function () {
@@ -275,7 +276,7 @@ it('keeps the sqlite data volume when the database volumes are deleted while an 
 
     $this->sqlite->deleteVolumes();
 
-    Process::assertNotRan(fn ($process) => str_contains($process->command, $databaseVolume->name));
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), $databaseVolume->name));
 });
 
 it('removes the sqlite data volume when no application mounts it', function () {
@@ -284,7 +285,7 @@ it('removes the sqlite data volume when no application mounts it', function () {
 
     $this->sqlite->deleteVolumes();
 
-    Process::assertRan(fn ($process) => str_contains($process->command, 'docker volume rm -f '.escapeshellarg($databaseVolume->name)));
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'docker volume rm -f '.escapeshellarg($databaseVolume->name)));
 });
 
 function connectSqliteVolume(Application $application, StandaloneSqlite $sqlite): LocalPersistentVolume
@@ -367,4 +368,49 @@ it('allows deleting the sqlite database once the original application is gone, e
     Livewire::test(Danger::class, ['resource' => $this->sqlite])
         ->call('delete', 'password')
         ->assertNotDispatched('error', fn (string $name, array $params) => str_contains($params[0] ?? '', 'is mounted by'));
+});
+
+it('forbids a member to unlink an application that their grants do not let them update', function (array $applicationLevels) {
+    $otherProject = Project::factory()->create(['team_id' => $this->team->id]);
+    $otherEnvironment = Environment::factory()->create(['project_id' => $otherProject->id]);
+    $otherApplication = createSqliteConnectApplication($otherEnvironment, $this->destination, 'Other Project App');
+    $volume = connectSqliteVolume($otherApplication, $this->sqlite);
+
+    $grants = [['scope' => 'project', 'uuid' => $this->project->uuid, 'levels' => ['write']]];
+    if ($applicationLevels !== []) {
+        $grants[] = ['scope' => 'project', 'uuid' => $otherProject->uuid, 'levels' => $applicationLevels];
+    }
+    $member = User::factory()->create();
+    $this->team->members()->attach($member->id, ['role' => 'member', 'access' => json_encode($grants)]);
+    $this->actingAs($member);
+    session(['currentTeam' => $this->team]);
+
+    Livewire::actingAs($member)
+        ->test(ConnectApplication::class, ['database' => $this->sqlite])
+        ->call('unlink', $volume->id)
+        ->assertForbidden();
+
+    expect($volume->fresh())->not->toBeNull();
+})->with([
+    'application hidden from the member' => [[]],
+    'application readable by the member' => [['read']],
+]);
+
+it('lets a member who can update the database unlink an application that no longer exists', function () {
+    $volume = connectSqliteVolume($this->application, $this->sqlite);
+    $this->application->deleteQuietly();
+
+    $member = User::factory()->create();
+    $this->team->members()->attach($member->id, ['role' => 'member', 'access' => json_encode([
+        ['scope' => 'project', 'uuid' => $this->project->uuid, 'levels' => ['write']],
+    ])]);
+    $this->actingAs($member);
+    session(['currentTeam' => $this->team]);
+
+    Livewire::actingAs($member)
+        ->test(ConnectApplication::class, ['database' => $this->sqlite])
+        ->call('unlink', $volume->id)
+        ->assertDispatched('success');
+
+    expect($volume->fresh())->toBeNull();
 });

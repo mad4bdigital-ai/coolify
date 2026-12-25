@@ -6,6 +6,8 @@ use App\Models\InstanceSettings;
 use App\Models\PrivateKey;
 use App\Models\Project;
 use App\Models\Server;
+use App\Models\Service;
+use App\Models\ServiceDatabase;
 use App\Models\StandaloneDocker;
 use App\Models\StandalonePostgresql;
 use App\Models\Team;
@@ -93,7 +95,7 @@ test('database proxy resolves the database container on every connection', funct
 
     $commands = [];
     Process::fake(function ($process) use (&$commands) {
-        $commands[] = is_array($process->command) ? implode(' ', $process->command) : $process->command;
+        $commands[] = is_array(remoteProcessScript($process)) ? implode(' ', remoteProcessScript($process)) : remoteProcessScript($process);
 
         return Process::result(output: '');
     });
@@ -117,4 +119,66 @@ test('database proxy resolves the database container on every connection', funct
         ->toContain("set \$upstream {$database->uuid}:5432;")
         ->toContain('proxy_pass $upstream;')
         ->not->toContain("proxy_pass {$database->uuid}:5432;");
+});
+
+test('database proxy runs Docker Compose only with the compose file that Coolify wrote', function () {
+    Server::flushIdentityMap();
+    InstanceSettings::forceCreate(['id' => 0]);
+    config(['constants.ssh.mux_enabled' => false]);
+
+    $commands = [];
+    Process::fake(function ($process) use (&$commands) {
+        $commands[] = is_array(remoteProcessScript($process)) ? implode(' ', remoteProcessScript($process)) : remoteProcessScript($process);
+
+        return Process::result(output: '');
+    });
+
+    $team = Team::factory()->create();
+    $privateKey = PrivateKey::factory()->create(['team_id' => $team->id]);
+    $server = Server::factory()->create(['team_id' => $team->id, 'private_key_id' => $privateKey->id]);
+    $destination = StandaloneDocker::query()->where('server_id', $server->id)->firstOrFail();
+    $project = Project::factory()->create(['team_id' => $team->id]);
+    $environment = Environment::factory()->create(['project_id' => $project->id]);
+    $database = create_standalone_postgresql($environment->id, $destination);
+    $database->update(['is_public' => true, 'public_port' => 15432]);
+
+    StartDatabaseProxy::run($database->fresh());
+
+    $proxyDir = database_proxy_dir($database->uuid);
+    preg_match_all('/docker compose [^\n]*/', implode("\n", $commands), $matches);
+    expect($matches[0])->toHaveCount(2);
+    foreach ($matches[0] as $composeCommand) {
+        expect($composeCommand)->toContain("--project-directory {$proxyDir} -f {$proxyDir}/docker-compose.yaml ");
+    }
+});
+
+test('database proxy refuses a service database whose name is not a container name', function () {
+    Server::flushIdentityMap();
+    InstanceSettings::forceCreate(['id' => 0]);
+    config(['constants.ssh.mux_enabled' => false]);
+    Process::fake();
+
+    $team = Team::factory()->create();
+    $server = Server::factory()->create(['team_id' => $team->id, 'private_key_id' => PrivateKey::factory()->create(['team_id' => $team->id])->id]);
+    $destination = StandaloneDocker::query()->where('server_id', $server->id)->firstOrFail();
+    $environment = Environment::factory()->create(['project_id' => Project::factory()->create(['team_id' => $team->id])->id]);
+    $service = Service::create([
+        'name' => 'svc',
+        'environment_id' => $environment->id,
+        'destination_id' => $destination->id,
+        'destination_type' => $destination->getMorphClass(),
+        'server_id' => $server->id,
+        'docker_compose_raw' => "services:\n  db:\n    image: postgres:17\n",
+    ]);
+    $database = ServiceDatabase::create([
+        'name' => "db;}\nserver {",
+        'image' => 'postgres:17',
+        'service_id' => $service->id,
+        'is_public' => true,
+        'public_port' => 15432,
+    ]);
+
+    expect(fn () => StartDatabaseProxy::run($database->fresh()))->toThrow(Exception::class);
+
+    Process::assertNothingRan();
 });

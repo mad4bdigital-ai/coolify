@@ -5,6 +5,7 @@ namespace App\Actions\Service;
 use App\Actions\Server\CleanupDocker;
 use App\Enums\ProcessStatus;
 use App\Events\ServiceStatusChanged;
+use App\Jobs\NotifyResourceStoppedJob;
 use App\Models\Server;
 use App\Models\Service;
 use Lorisleiva\Actions\Concerns\AsAction;
@@ -39,15 +40,18 @@ class StopService
             $containersToStop = [];
             $applications = $service->applications()->get();
             foreach ($applications as $application) {
+                NotifyResourceStoppedJob::expectStop($application);
                 $containersToStop[] = "{$application->name}-{$service->uuid}";
             }
             $dbs = $service->databases()->get();
             foreach ($dbs as $db) {
+                NotifyResourceStoppedJob::expectStop($db);
                 $containersToStop[] = "{$db->name}-{$service->uuid}";
             }
 
+            [$stopCommand, $removeCommand] = self::stopContainersCommands($containersToStop, $server);
             if (! empty($containersToStop)) {
-                $this->stopContainersInParallel($containersToStop, $server);
+                $this->runIgnoringMissingContainers($stopCommand, $server);
             }
 
             $applications->each(function ($application): void {
@@ -57,6 +61,11 @@ class StopService
             $dbs->each(function ($database): void {
                 $database->update(['status' => 'exited']);
             });
+
+            // The containers are stopped at this point, so a failed removal keeps the exited status and only reports the error.
+            if (! empty($containersToStop)) {
+                $this->runIgnoringMissingContainers($removeCommand, $server);
+            }
 
             if ($deleteConnectedNetworks) {
                 $service->deleteConnectedNetworks();
@@ -74,17 +83,27 @@ class StopService
         }
     }
 
-    private function stopContainersInParallel(array $containersToStop, Server $server): void
+    /**
+     * A container that was never created is already stopped. Any other error (for example a failed SSH
+     * connection) throws, so the service is not marked as exited while its containers still run.
+     */
+    private function runIgnoringMissingContainers(string $command, Server $server): void
+    {
+        instant_remote_process(command: [dockerCommandIgnoringError($command, 'No such container:')], server: $server);
+    }
+
+    /**
+     * @param  list<string>  $containersToStop
+     * @return list<string>
+     */
+    public static function stopContainersCommands(array $containersToStop, Server $server): array
     {
         $timeout = count($containersToStop) > 5 ? 10 : 30;
-        $commands = [];
         $containerList = implode(' ', array_map('escapeshellarg', $containersToStop));
-        $commands[] = dockerStopCommand($timeout, $containerList, $server);
-        $commands[] = "docker rm -f $containerList";
-        instant_remote_process(
-            command: $commands,
-            server: $server,
-            throwError: false
-        );
+
+        return [
+            dockerStopCommand($timeout, $containerList, $server),
+            "docker rm -f $containerList",
+        ];
     }
 }

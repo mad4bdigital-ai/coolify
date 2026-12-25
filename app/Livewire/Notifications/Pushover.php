@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Notifications;
 
+use App\Livewire\Notifications\Concerns\ThrottlesTestNotifications;
 use App\Livewire\Notifications\Concerns\TogglesNotificationEvents;
 use App\Models\PushoverNotificationSettings;
 use App\Models\Team;
@@ -13,7 +14,7 @@ use Livewire\Component;
 
 class Pushover extends Component
 {
-    use AuthorizesRequests, TogglesNotificationEvents;
+    use AuthorizesRequests, ThrottlesTestNotifications, TogglesNotificationEvents;
 
     protected $listeners = ['refresh' => '$refresh'];
 
@@ -26,10 +27,10 @@ class Pushover extends Component
     #[Validate(['boolean'])]
     public bool $pushoverEnabled = false;
 
-    #[Validate(['nullable', 'string'])]
+    #[Validate(['required_if:pushoverEnabled,true', 'nullable', 'string'])]
     public ?string $pushoverUserKey = null;
 
-    #[Validate(['nullable', 'string'])]
+    #[Validate(['required_if:pushoverEnabled,true', 'nullable', 'string'])]
     public ?string $pushoverApiToken = null;
 
     #[Validate(['boolean'])]
@@ -77,6 +78,9 @@ class Pushover extends Component
     #[Validate(['boolean'])]
     public bool $traefikOutdatedPushoverNotifications = true;
 
+    #[Validate(['boolean'])]
+    public bool $imageVulnerabilitiesPushoverNotifications = false;
+
     public function mount()
     {
         try {
@@ -112,6 +116,7 @@ class Pushover extends Component
             $this->settings->server_unreachable_pushover_notifications = $this->serverUnreachablePushoverNotifications;
             $this->settings->server_patch_pushover_notifications = $this->serverPatchPushoverNotifications;
             $this->settings->traefik_outdated_pushover_notifications = $this->traefikOutdatedPushoverNotifications;
+            $this->settings->image_vulnerabilities_pushover_notifications = $this->imageVulnerabilitiesPushoverNotifications;
 
             $changedFields = array_keys($this->settings->getDirty());
             $this->settings->save();
@@ -142,6 +147,7 @@ class Pushover extends Component
             $this->serverUnreachablePushoverNotifications = $this->settings->server_unreachable_pushover_notifications;
             $this->serverPatchPushoverNotifications = $this->settings->server_patch_pushover_notifications;
             $this->traefikOutdatedPushoverNotifications = $this->settings->traefik_outdated_pushover_notifications;
+            $this->imageVulnerabilitiesPushoverNotifications = $this->settings->image_vulnerabilities_pushover_notifications;
         }
     }
 
@@ -230,8 +236,10 @@ class Pushover extends Component
     {
         try {
             $this->authorize('sendTest', $this->settings);
-            $this->team->notify(new Test(channel: 'pushover'));
-            $this->dispatch('success', 'Test notification sent.');
+            $this->throttleTestNotification('pushover', function () {
+                $this->team->notify(new Test(channel: 'pushover'));
+                $this->dispatch('success', 'Test notification sent.');
+            });
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }

@@ -1,7 +1,7 @@
-<div class="w-full">
+<div class="w-full" x-data="{ hasEdgeSpace: false }">
     @if ($label)
         <div class="mb-1.5 flex h-4 w-full items-center gap-1.5">
-            <label class="mb-0! flex items-center gap-1 text-sm font-medium leading-4">{{ $label }}
+            <label for="{{ $htmlId }}" class="mb-0! flex items-center gap-1 text-sm font-medium leading-4"><span id="{{ $htmlId }}-label">{{ $label }}</span>
                 @if ($required)
                     <x-highlighted text="*" />
                 @endif
@@ -22,6 +22,9 @@
             availableVars: @js($availableVars),
             hasVaultSource: @js($hasVaultSource),
             vaultKeysLoading: false,
+            checkEdgeSpace() {
+                this.hasEdgeSpace = /^\s|\s$/.test(this.$refs.input?.value || '');
+            },
             get availableScopes() {
                 // Only include scopes that have at least one variable
                 const allScopes = ['team', 'project', 'environment', 'server'];
@@ -224,17 +227,19 @@
                 }
             }
         }"
-        @click.outside="showDropdown = false">
+        @click.outside="showDropdown = false" x-init="$nextTick(() => checkEdgeSpace())">
 
         <input
             x-ref="input"
-            @input="handleInput()"
+            @input="handleInput(); checkEdgeSpace()"
             @keydown="handleKeydown($event)"
             @click="handleInput()"
             autocomplete="{{ $autocomplete }}"
-            x-bind:type="type"
-            x-bind:class="{ 'truncate': type === 'text' && ! $el.disabled }"
-            {{ $attributes->merge(['class' => $defaultClass]) }}
+            {{-- Mask with CSS instead of type="password": Chrome treats any form with a password
+                 field as a login form and autofills saved credentials into the variable fields. --}}
+            type="{{ $type === 'password' ? 'text' : $type }}"
+            x-bind:class="{ 'input-masked': type === 'password', 'truncate': type === 'text' && ! $el.disabled }"
+            {{ $attributes->merge(['class' => $defaultClass.($type === 'password' ? ' input-masked' : '')]) }}
             @required($required)
             @readonly($readonly)
             @if ($modelBinding !== 'null')
@@ -244,10 +249,7 @@
             wire:loading.attr="disabled"
             wire:target.except="fetchSecretManagerKeys"
             @disabled($disabled)
-            @if ($type !== 'password')
-                type="{{ $type }}"
-            @endif
-            @if ($htmlId !== 'null') id="{{ $htmlId }}" @endif
+            @if ($htmlId !== 'null') id="{{ $htmlId }}" @endif @if ($label) aria-labelledby="{{ $htmlId }}-label" @endif
             name="{{ $name }}"
             placeholder="{{ $attributes->get('placeholder') }}"
             @if ($autofocus) autofocus @endif>
@@ -276,7 +278,7 @@
                 <div class="px-2 py-2 text-sm text-neutral-500 dark:text-fg-dim">
                     <div>No shared variables found in <span class="font-semibold" x-text="currentScope"></span> scope.</div>
                     <a :href="getScopeUrl(currentScope)"
-                       class="mt-1 inline-block text-xs text-coollabs hover:underline dark:text-warning"
+                       class="mt-1 inline-block text-xs text-coollabs hover:underline dark:text-brand-light"
                        target="_blank">
                         Add <span x-text="currentScope"></span> variables →
                     </a>
@@ -310,6 +312,9 @@
         </div>
     </div>
 
+    <p x-cloak x-show="hasEdgeSpace" class="mt-1 text-xs text-warning">
+        The value starts or ends with a space. Coolify keeps the space.
+    </p>
     @if (!$label && $helper)
         <x-helper :helper="$helper" />
     @endif

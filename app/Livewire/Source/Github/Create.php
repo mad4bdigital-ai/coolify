@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Source\Github;
 
+use App\Livewire\Concerns\CreatesInMountedTeam;
 use App\Models\GithubApp;
 use App\Rules\SafeExternalUrl;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
@@ -11,6 +12,7 @@ use Livewire\Component;
 class Create extends Component
 {
     use AuthorizesRequests;
+    use CreatesInMountedTeam;
 
     public string $name;
 
@@ -40,25 +42,26 @@ class Create extends Component
     public function updatingHtmlUrl(): void
     {
         $this->shouldDeriveApiUrlAfterHtmlUrlUpdate = blank($this->api_url)
-            || $this->api_url === githubApiUrlFromHtmlUrl($this->html_url);
+            || $this->api_url === githubApiUrlFromHtmlUrlOrNull($this->html_url);
     }
 
     public function updatedHtmlUrl(): void
     {
         if ($this->shouldDeriveApiUrlAfterHtmlUrlUpdate) {
-            $this->api_url = githubApiUrlFromHtmlUrl($this->html_url);
+            $this->api_url = githubApiUrlFromHtmlUrlOrNull($this->html_url) ?? '';
         }
     }
 
     public function createGitHubApp()
     {
         try {
-            $this->authorize('createAnyResource');
+            $this->authorize('create', GithubApp::class);
+            $teamId = $this->mountedTeamId();
 
             $this->organization = normalizeGithubOrganization($this->organization);
             $this->api_url = filled($this->api_url)
                 ? $this->api_url
-                : githubApiUrlFromHtmlUrl($this->html_url);
+                : (githubApiUrlFromHtmlUrlOrNull($this->html_url) ?? '');
 
             $this->validate([
                 'name' => 'required|string',
@@ -81,8 +84,11 @@ class Create extends Component
                 'custom_user' => $this->custom_user,
                 'custom_port' => $this->custom_port,
                 'is_system_wide' => $this->is_system_wide,
-                'team_id' => currentTeam()->id,
+                'team_id' => $teamId,
             ];
+            if ($this->is_system_wide) {
+                $this->authorize('makeSystemWide', GithubApp::class);
+            }
             $github_app = GithubApp::create($payload);
             if (session('from')) {
                 session(['from' => session('from') + ['source_id' => $github_app->id]]);

@@ -8,7 +8,7 @@
             <p class="text-[11px] text-neutral-500 dark:text-fg-faint">
                 New to Vultr?
                 <a href="https://coolify.io/vultr" target="_blank"
-                    class="font-medium text-coollabs hover:underline dark:text-warning">Create an account</a>
+                    class="font-medium text-coollabs hover:underline dark:text-brand-light">Create an account</a>
                 through Coolify's affiliate link.
             </p>
         </div>
@@ -135,9 +135,9 @@
                                 :placeholder="count($vultrSshKeys) ? 'Select SSH keys' : 'No account keys found'"
                                 :options="collect($vultrSshKeys)->map(fn ($sshKey) => ['value' => $sshKey['id'], 'label' => $sshKey['name']])->values()->all()" />
 
-                            <div class="grid gap-3 lg:grid-cols-2">
-                                <x-forms.checkbox id="enable_ipv6" label="Enable IPv6" fullWidth />
-                                <x-forms.checkbox id="disable_public_ipv4" label="Disable public IPv4" fullWidth />
+                            <div class="grid justify-items-start gap-3 lg:grid-cols-2">
+                                <x-forms.checkbox id="enable_ipv6" label="Enable IPv6" />
+                                <x-forms.checkbox id="disable_public_ipv4" label="Disable public IPv4" />
                             </div>
 
                             <div class="border-t border-neutral-200 pt-4 dark:border-white/[0.08]">
@@ -161,6 +161,7 @@
                             </div>
                         </div>
                     </x-application.settings-section>
+                    @include('livewire.server.new.partials.image-scanning')
                 </form>
             @endif
         </div>

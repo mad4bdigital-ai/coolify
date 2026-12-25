@@ -4,16 +4,18 @@ namespace App\Models;
 
 use App\Support\DomainPortOverrides;
 use App\Support\DomainUrlParts;
+use App\Traits\HasImageScans;
 use App\Traits\HasNoindexDomains;
 use App\Traits\HasRestartLimit;
 use App\Traits\ReleasesManagedDnsRecords;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Symfony\Component\Yaml\Exception\ParseException;
 
 class ServiceApplication extends BaseModel
 {
-    use HasFactory, HasNoindexDomains, HasRestartLimit, ReleasesManagedDnsRecords, SoftDeletes;
+    use HasFactory, HasImageScans, HasNoindexDomains, HasRestartLimit, ReleasesManagedDnsRecords, SoftDeletes;
 
     protected $appends = ['url'];
 
@@ -38,9 +40,11 @@ class ServiceApplication extends BaseModel
         'is_gzip_enabled',
         'is_stripprefix_enabled',
         'is_force_https_enabled',
+        'is_permanent_redirect_enabled',
         'traefik_certificate_resolver',
         'last_online_at',
         'is_migrated',
+        'is_domain_removed',
     ];
 
     /**
@@ -61,10 +65,20 @@ class ServiceApplication extends BaseModel
     protected function casts(): array
     {
         return [
+            'exclude_from_status' => 'boolean',
+            'is_gzip_enabled' => 'boolean',
+            'is_include_timestamps' => 'boolean',
+            'is_log_drain_enabled' => 'boolean',
+            'is_migrated' => 'boolean',
+            'is_stripprefix_enabled' => 'boolean',
+            'required_fqdn' => 'boolean',
             'domain_dns_statuses' => 'array',
             'domain_port_overrides' => 'array',
             'noindex_domains' => 'array',
             'is_force_https_enabled' => 'boolean',
+            'is_permanent_redirect_enabled' => 'boolean',
+            'is_removed_from_compose' => 'boolean',
+            'is_domain_removed' => 'boolean',
         ];
     }
 
@@ -82,6 +96,12 @@ class ServiceApplication extends BaseModel
             if ($service->isDirty('fqdn')) {
                 $service->normalizeDomainPortOverrides();
                 $service->syncNoindexDomains();
+                // The parser generates a domain only for a part whose domain was never removed.
+                if (filled($service->fqdn)) {
+                    $service->is_domain_removed = false;
+                } elseif (filled($service->getOriginal('fqdn'))) {
+                    $service->is_domain_removed = true;
+                }
             }
         });
     }
@@ -146,6 +166,11 @@ class ServiceApplication extends BaseModel
         return $this->is_force_https_enabled;
     }
 
+    public function isPermanentRedirectEnabled(): bool
+    {
+        return (bool) $this->is_permanent_redirect_enabled;
+    }
+
     public function type()
     {
         return 'service';
@@ -180,12 +205,12 @@ class ServiceApplication extends BaseModel
 
     public function persistentStorages()
     {
-        return $this->morphMany(LocalPersistentVolume::class, 'resource');
+        return $this->morphMany(LocalPersistentVolume::class, 'resource')->orderBy('id');
     }
 
     public function fileStorages()
     {
-        return $this->morphMany(LocalFileVolume::class, 'resource');
+        return $this->morphMany(LocalFileVolume::class, 'resource')->orderBy('id');
     }
 
     public function environment_variables()
@@ -265,7 +290,7 @@ class ServiceApplication extends BaseModel
     /**
      * True when saving this URL should confirm that it does not use the required template port.
      */
-    public function portRequiresConfirmation(string $fqdn, ?int $requiredPort, ?string $previousFqdn = null): bool
+    public function portRequiresConfirmation(string $fqdn, ?int $requiredPort): bool
     {
         if ($requiredPort === null) {
             return false;
@@ -276,30 +301,44 @@ class ServiceApplication extends BaseModel
             return false;
         }
 
-        $canonical = DomainPortOverrides::withoutPort($fqdn);
         $explicit = self::extractPortFromUrl($fqdn);
 
-        if ($explicit === $requiredPort) {
+        // A domain without a port routes to the required port.
+        if ($explicit === null || $explicit === $requiredPort) {
             return false;
         }
 
-        if ($explicit === null) {
-            $previous = collect(explode(',', (string) $previousFqdn))
-                ->filter();
-            $previousUrl = $previous->first(
-                fn (string $url): bool => DomainPortOverrides::withoutPort(trim($url)) === $canonical
-            );
-
-            if (is_string($previousUrl) && self::extractPortFromUrl($previousUrl) !== null) {
-                return true;
-            }
-
-            return $previousUrl === null;
-        }
-
-        $existingOverride = $this->domain_port_overrides[$canonical] ?? null;
+        $existingOverride = $this->domain_port_overrides[DomainPortOverrides::withoutPort($fqdn)] ?? null;
 
         return (int) $existingOverride !== $explicit;
+    }
+
+    /**
+     * Keeps a routing port that only the saved generated compose knows (from the labels that an older Coolify version
+     * wrote for this container) as a port override of its domains, so the port survives when that compose is cleared.
+     */
+    public function keepSavedLegacyRoutingPort(): void
+    {
+        if (blank($this->fqdn)) {
+            return;
+        }
+
+        $service = $this->service;
+        $port = $this->getRequiredPort();
+        $savedCompose = $service->docker_compose;
+        $service->docker_compose = null;
+        $portWithoutSavedCompose = $this->getRequiredPort();
+        $service->docker_compose = $savedCompose;
+        if ($port === null || $port === $portWithoutSavedCompose) {
+            return;
+        }
+
+        $overrides = $this->domain_port_overrides ?? [];
+        foreach (array_filter(array_map('trim', explode(',', $this->fqdn))) as $domain) {
+            $overrides[DomainPortOverrides::withoutPort($domain)] ??= $port;
+        }
+        $this->domain_port_overrides = $overrides;
+        $this->save();
     }
 
     public static function withoutPort(string $url): string
@@ -347,6 +386,33 @@ class ServiceApplication extends BaseModel
 
     public function isBackupSolutionAvailable()
     {
+        return false;
+    }
+
+    /**
+     * Whether the proxy labels of this container in the Compose file add HTTP basic auth
+     * (a Traefik `basicauth` middleware or a Caddy `basic_auth` directive).
+     */
+    public function hasProxyBasicAuth(): bool
+    {
+        try {
+            $dockerCompose = parseDockerComposeYaml((string) data_get($this->service, 'docker_compose_raw'));
+        } catch (ParseException) {
+            return false;
+        }
+
+        $labels = $dockerCompose['services'][$this->name]['labels'] ?? [];
+        if (! is_array($labels)) {
+            return false;
+        }
+
+        foreach ($labels as $key => $value) {
+            $label = is_int($key) ? (string) $value : (string) $key;
+            if (preg_match('/basic_?auth/i', $label) === 1) {
+                return true;
+            }
+        }
+
         return false;
     }
 

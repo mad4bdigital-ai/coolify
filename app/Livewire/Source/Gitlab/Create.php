@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Source\Gitlab;
 
+use App\Livewire\Concerns\CreatesInMountedTeam;
 use App\Models\GitlabApp;
 use App\Rules\SafeExternalUrl;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
@@ -12,6 +13,7 @@ use Livewire\Component;
 class Create extends Component
 {
     use AuthorizesRequests;
+    use CreatesInMountedTeam;
 
     public string $name;
 
@@ -50,7 +52,8 @@ class Create extends Component
     public function createGitLabApp()
     {
         try {
-            $this->authorize('createAnyResource');
+            $this->authorize('create', GitlabApp::class);
+            $teamId = $this->mountedTeamId();
 
             $this->html_url = rtrim($this->html_url, '/');
             $this->api_url = filled($this->api_url)
@@ -67,6 +70,10 @@ class Create extends Component
                 'group_name' => 'nullable|string',
             ]);
 
+            if ($this->is_system_wide) {
+                $this->authorize('makeSystemWide', GitlabApp::class);
+            }
+
             $gitlab_app = GitlabApp::create([
                 'name' => $this->name,
                 'api_url' => $this->api_url,
@@ -76,7 +83,7 @@ class Create extends Component
                 'is_system_wide' => $this->is_system_wide,
                 'group_name' => $this->group_name,
                 'webhook_token' => Str::random(32),
-                'team_id' => currentTeam()->id,
+                'team_id' => $teamId,
             ]);
 
             if (session('from')) {

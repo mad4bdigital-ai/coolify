@@ -1,6 +1,4 @@
 @php
-    $configuredCount = collect($domainRows)->where('is_suggested', false)->count();
-    $suggestedCount = collect($domainRows)->where('is_suggested', true)->count();
     $hasRows = count($domainRows) > 0;
     $hasDnsChecksInProgress = collect($domainRows)->contains(fn ($row) => $row['dns_status'] === 'checking');
     $composeDomainGroups = collect($domainRows)
@@ -14,9 +12,9 @@
 <div id="application-domains-section" class="domains-overview-container flex flex-col gap-4"
     x-data="{
         domainSearch: '',
-        modalOpen: @js($showEditDomainModal || $editDomainDnsFailed),
+        modalOpen: @js($showEditDomainModal),
         editingServiceLabel: @js($editingService ?? ''),
-        openEditDomain(index, domain, parts, service, indexing, redirect) {
+        openEditDomain(index, domain, parts, service, indexing, redirect, inheritedPort) {
             if (index !== undefined) {
                 $wire.set('editingIndex', index, false);
                 $wire.set('editingDomain', domain, false);
@@ -28,6 +26,7 @@
                 $wire.set('editingOriginalRedirect', redirect, false);
                 $wire.set('editingDomainWasRegenerated', false, false);
                 $wire.set('editingGeneratedHost', null, false);
+                $wire.set('editingInheritedPort', inheritedPort ?? null, false);
             }
             this.editingServiceLabel = service ?? $wire.editingService ?? '';
             this.modalOpen = true;
@@ -80,18 +79,8 @@
         </x-callout>
     @endcannot
 
-    {{-- Toolbar --}}
-    <div class="flex flex-wrap items-center gap-2">
-        <div class="min-w-0 flex-1">
-            <h2 id="domains-section">Domains</h2>
-            <p class="text-[13px] text-neutral-500 dark:text-fg-dim">
-                {{ $configuredCount }} domain{{ $configuredCount === 1 ? '' : 's' }}
-                @if ($suggestedCount > 0)
-                    · {{ $suggestedCount }} not added
-                @endif
-            </p>
-        </div>
-        <div class="ml-auto flex flex-wrap items-center gap-2">
+    <x-application.settings-section id="domains-section" title="Domains" :flush="$hasRows" class="scroll-mt-28">
+        <x-slot:actions>
             @if ($hasRows)
                 <div class="relative w-full sm:w-64">
                     <x-reicon name="search"
@@ -100,90 +89,52 @@
                         class="input h-8! w-full pl-8! text-[13px]!" placeholder="Search services or domains" />
                 </div>
             @endif
-            @can('update', $application)
-                <x-forms.button wire:click="checkAllDns" :showLoadingIndicator="false" wire:loading.attr="disabled" wire:target="checkAllDns,checkDomainDns">
-                    <x-reicon name="refresh" class="size-3.5" />
-                    Check all DNS
-                </x-forms.button>
-                <div class="relative shrink-0">
-                    @include('livewire.project.shared.cloudflare-autoconfigure')
-                </div>
-                @unless ($labelsAreWritable)
-                    @if (! $isCompose || count($composeServices) > 0)
-                        <x-modal-input title="Add domain" :closeOutside="false" :wireIgnore="false"
-                            canGate="update" :canResource="$application">
-                            <x-slot:content>
-                                <button type="button"
-                                    class="button button-highlighted">
-                                    <x-reicon name="plus" class="size-3.5" />
-                                    Add domain
-                                </button>
-                            </x-slot:content>
-                            <form wire:submit="addDomain" class="application-settings-form flex flex-col gap-4">
-                                @if ($isCompose && count($composeServices) > 0)
-                                    <x-forms.listbox canGate="update" :canResource="$application" label="Service" id="newDomainService" required
-                                        :options="collect($composeServices)->map(fn ($serviceName) => [
-                                            'value' => $serviceName,
-                                            'label' => $serviceName,
-                                        ])->values()->all()"
-                                        :disabled="! auth()->user()->can('update', $application)" />
-                                @endif
+            <div class="flex flex-wrap items-center gap-2">
+                @can('update', $application)
+                    <div class="relative shrink-0">
+                        @include('livewire.project.shared.cloudflare-autoconfigure', ['showCheckAllDns' => $hasRows])
+                    </div>
+                    @unless ($labelsAreWritable)
+                        @if (! $isCompose || count($composeServices) > 0)
+                            <x-modal-input title="Add domain" :closeOutside="false" :wireIgnore="false"
+                                canGate="update" :canResource="$application">
+                                <x-slot:content>
+                                    <button type="button"
+                                        class="button button-highlighted">
+                                        <x-reicon name="plus" class="size-3.5" />
+                                        Add domain
+                                    </button>
+                                </x-slot:content>
+                                <form wire:submit="addDomain" class="application-settings-form flex flex-col gap-4">
+                                    @if ($isCompose && count($composeServices) > 0)
+                                        <x-forms.listbox canGate="update" :canResource="$application" label="Service" id="newDomainService" required
+                                            :options="collect($composeServices)->map(fn ($serviceName) => [
+                                                'value' => $serviceName,
+                                                'label' => $serviceName,
+                                            ])->values()->all()"
+                                            :disabled="! auth()->user()->can('update', $application)" />
+                                    @endif
 
-                                <x-forms.domain-input id="newDomainParts" errorId="newDomain" />
+                                    <x-forms.domain-input id="newDomainParts" errorId="newDomain" />
 
-                                @if ($addDomainDnsFailed)
-                                    <x-callout type="danger" title="DNS is not pointing to the right IP">
-                                        This domain does not currently resolve to this server.
-                                        Traffic may not reach Coolify until you update DNS.
-                                        Are you sure you want to add it anyway?
-                                        @if (filled($addDomainDnsMessage))
-                                            <div class="pt-2">{{ $addDomainDnsMessage }}</div>
-                                        @endif
-                                    </x-callout>
-                                @endif
-
-                                <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
-                                    <x-forms.button type="button" wire:click="generateDomain">
-                                        Generate domain
-                                    </x-forms.button>
-                                    <div class="flex flex-wrap gap-2">
-                                        @if ($addDomainDnsFailed)
-                                            <x-forms.button type="button" wire:click="confirmAddDomainDespiteDns" isError>
-                                                Continue
-                                            </x-forms.button>
-                                        @else
+                                    <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+                                        <x-forms.button type="button" wire:click="generateDomain">
+                                            Generate domain
+                                        </x-forms.button>
+                                        <div class="flex flex-wrap gap-2">
                                             <x-forms.button type="submit" isHighlighted>
                                                 Save
                                             </x-forms.button>
-                                        @endif
+                                        </div>
                                     </div>
-                                </div>
-                            </form>
-                        </x-modal-input>
-                    @endif
-                @endunless
-            @endcan
-        </div>
-    </div>
-
-    @if ($hasHttpsDomains && ! $labelsAreWritable)
-        <div class="flex flex-wrap items-center justify-end gap-2 service-domains-https">
-            <label for="isForceHttpsEnabled-trigger" class="mb-0! text-[12px]!">Redirect HTTP to HTTPS</label>
-            <x-helper helper="Disable only when Cloudflare Tunnel or another proxy connects to Coolify over HTTP. Keep enabled when Cloudflare uses Full or Full (Strict) SSL." />
-            <div class="w-28 shrink-0">
-                <x-forms.listbox canGate="update" :canResource="$application" id="isForceHttpsEnabled"
-                    onChange="updateForceHttps" portal
-                    :options="[
-                        ['value' => true, 'label' => 'Enabled'],
-                        ['value' => false, 'label' => 'Disabled'],
-                    ]" :disabled="! auth()->user()->can('update', $application)" />
+                                </form>
+                            </x-modal-input>
+                        @endif
+                    @endunless
+                @endcan
             </div>
-        </div>
-    @endif
+        </x-slot:actions>
 
-    {{-- Table / empty --}}
-    <div id="domains-table-section"
-        class="application-settings-section-body mt-1 scroll-mt-28 {{ $hasRows ? 'is-flush' : '' }} w-full">
         @if ($hasRows)
             <div class="data-table-header service-domains-overview-grid">
                 <span>Domain</span>
@@ -285,7 +236,31 @@
                     description="No domain matches your search." icon-name="search" />
             </div>
         @endif
-    </div>
+    </x-application.settings-section>
+
+    @if ($hasRows && ! $labelsAreWritable)
+        <x-application.settings-section id="domain-redirects-section" title="Redirects"
+            helper="Applies to all domains of this application.">
+            <div class="grid gap-4 lg:grid-cols-2">
+                @if ($hasHttpsDomains)
+                    <x-forms.listbox canGate="update" :canResource="$application" id="isForceHttpsEnabled"
+                        label="Redirect HTTP to HTTPS" onChange="updateForceHttps"
+                        helper="Disable only when Cloudflare Tunnel or another proxy connects to Coolify over HTTP. Keep enabled when Cloudflare uses Full or Full (Strict) SSL."
+                        :options="[
+                            ['value' => true, 'label' => 'Enabled'],
+                            ['value' => false, 'label' => 'Disabled'],
+                        ]" :disabled="! auth()->user()->can('update', $application)" />
+                @endif
+                <x-forms.listbox canGate="update" :canResource="$application" id="isPermanentRedirectEnabled"
+                    label="Redirect type" onChange="updatePermanentRedirect"
+                    helper="Applies to the HTTP to HTTPS and www redirects. Permanent (301/308) is better for SEO, but browsers cache it. Use Temporary (302/307) while you test a redirect."
+                    :options="[
+                        ['value' => false, 'label' => 'Temporary'],
+                        ['value' => true, 'label' => 'Permanent'],
+                    ]" :disabled="! auth()->user()->can('update', $application)" />
+            </div>
+        </x-application.settings-section>
+    @endif
 
     {{-- One dialog for address edits and automatically saved domain settings. --}}
     <div class="relative h-auto w-auto" :class="{ 'z-40': modalOpen }"
@@ -299,7 +274,7 @@
                     class="absolute inset-0 h-full w-full bg-black/50 backdrop-blur-[2px]"
                     @click="closeEditDomain()"></div>
                 <div class="relative flex min-h-full items-start justify-center p-4 sm:items-center">
-                    <div x-show="modalOpen" x-trap.inert.noscroll="modalOpen"
+                    <div x-show="modalOpen" x-trap.inert.noscroll="modalOpen" role="dialog" aria-modal="true" aria-labelledby="{{ $this->getId() }}-domain-settings-title"
                         x-transition:enter="ease-out duration-100"
                         x-transition:enter-start="opacity-0 -translate-y-2 sm:scale-95"
                         x-transition:enter-end="opacity-100 translate-y-0 sm:scale-100"
@@ -309,7 +284,7 @@
                         class="application-settings-form application-settings-section relative flex max-h-[calc(100dvh-2rem)] w-full flex-col overflow-hidden lg:w-auto lg:min-w-2xl lg:max-w-4xl"
                         style="box-shadow: 0 0 0 1px var(--coollabs-hairline), var(--shadow-modal)">
                         <header class="flex-nowrap!">
-                            <h3 class="min-w-0 flex-1 truncate">Domain settings</h3>
+                            <h3 id="{{ $this->getId() }}-domain-settings-title" class="min-w-0 flex-1 truncate">Domain settings</h3>
                             <button type="button" @click="closeEditDomain()"
                                 class="icon-button shrink-0" aria-label="Close">
                                 <x-reicon name="x" class="size-4" />
@@ -318,27 +293,16 @@
                         <div class="application-settings-section-body relative flex min-h-0 flex-1 flex-col overflow-hidden">
                             <form wire:submit="updateDomain" class="flex min-h-0 flex-1 flex-col">
                                 <div data-testid="domain-settings-scroll"
-                                    class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain pb-4"
-                                    style="-webkit-overflow-scrolling: touch;">
+                                    class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain pb-4">
                                 <div x-show="editingServiceLabel" x-cloak class="w-full">
                                     <div class="mb-1.5 flex h-4 w-full items-center gap-1.5">
-                                        <label class="mb-0! flex items-center gap-1 text-sm font-medium leading-4">Service</label>
+                                        <label for="{{ $this->getId() }}-service" class="mb-0! flex items-center gap-1 text-sm font-medium leading-4">Service</label>
                                     </div>
-                                    <input type="text" class="input" readonly x-bind:value="editingServiceLabel" />
+                                    <input id="{{ $this->getId() }}-service" type="text" class="input" readonly x-bind:value="editingServiceLabel" />
                                 </div>
 
-                                <x-forms.domain-input id="editingDomainParts" errorId="editingDomain" />
-
-                                @if ($editDomainDnsFailed)
-                                    <x-callout type="danger" title="DNS is not pointing to the right IP">
-                                        This domain does not currently resolve to this server.
-                                        Traffic may not reach Coolify until you update DNS.
-                                        Are you sure you want to save it anyway?
-                                        @if (filled($editDomainDnsMessage))
-                                            <div class="pt-2">{{ $editDomainDnsMessage }}</div>
-                                        @endif
-                                    </x-callout>
-                                @endif
+                                <x-forms.domain-input id="editingDomainParts" errorId="editingDomain"
+                                    inheritedPortExpression="$wire.editingInheritedPort" />
 
                                 @unless ($labelsAreWritable)
                                     @can('update', $application)
@@ -371,15 +335,9 @@
                                         wire:target="regenerateEditingDomain">
                                         Regenerate hostname
                                     </x-forms.button>
-                                    @if ($editDomainDnsFailed)
-                                        <x-forms.button type="button" isError wire:click="confirmUpdateDomainDespiteDns">
-                                            Continue
-                                        </x-forms.button>
-                                    @else
-                                        <x-forms.button type="submit" wire:target="updateDomain" isHighlighted>
-                                            Save
-                                        </x-forms.button>
-                                    @endif
+                                    <x-forms.button type="submit" wire:target="updateDomain" isHighlighted>
+                                        Save
+                                    </x-forms.button>
                                     </div>
                                 </div>
                             </form>
@@ -401,11 +359,11 @@
                 <div x-show="modalOpen"
                     class="fixed inset-0 z-99 flex min-h-full items-center justify-center overflow-y-auto p-4" x-cloak>
                     <div class="absolute inset-0 bg-black/50 backdrop-blur-[2px]"></div>
-                    <div x-show="modalOpen" x-trap.inert.noscroll="modalOpen"
+                    <div x-show="modalOpen" x-trap.inert.noscroll="modalOpen" role="dialog" aria-modal="true" aria-labelledby="{{ $this->getId() }}-use-a-different-port-title"
                         class="application-settings-form application-settings-section relative w-full lg:min-w-[36rem] lg:max-w-2xl"
                         style="box-shadow: 0 0 0 1px var(--coollabs-hairline), var(--shadow-modal)">
                         <header>
-                            <h3>Use a different port?</h3>
+                            <h3 id="{{ $this->getId() }}-use-a-different-port-title">Use a different port?</h3>
                             <button type="button"
                                 @click="modalOpen = false; $wire.call('cancelUseUnknownPort')"
                                 class="icon-button" aria-label="Close">

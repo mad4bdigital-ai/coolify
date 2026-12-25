@@ -75,7 +75,7 @@ class ValidateAndInstallServerJob implements ShouldBeEncrypted, ShouldQueue
             // Validate OS
             $supportedOsType = $this->server->validateOS();
             if (! $supportedOsType) {
-                $errorMessage = 'Server OS type is not supported. Please install Docker manually before continuing: <a target="_blank" class="underline" href="https://docs.docker.com/engine/install/#server">documentation</a>.';
+                $errorMessage = Server::UNSUPPORTED_OS_MESSAGE;
                 $this->server->update([
                     'validation_logs' => $errorMessage,
                     'is_validating' => false,
@@ -160,14 +160,14 @@ class ValidateAndInstallServerJob implements ShouldBeEncrypted, ShouldQueue
             // Validate Docker version
             $dockerVersion = $this->server->validateDockerEngineVersion();
             if (! $dockerVersion) {
-                $requiredDockerVersion = str(config('constants.docker.minimum_required_version'))->before('.');
-                $errorMessage = 'Minimum Docker Engine version '.$requiredDockerVersion.' is not installed. Please install Docker manually before continuing: <a target="_blank" class="underline" href="https://docs.docker.com/engine/install/#server">documentation</a>.';
+                $errorMessage = $this->server->dockerEngineVersionError();
                 $this->server->update([
                     'validation_logs' => $errorMessage,
                     'is_validating' => false,
                 ]);
                 Log::error('ValidateAndInstallServer: Docker version not sufficient', [
                     'server_id' => $this->server->id,
+                    'docker_version' => $this->server->dockerVersion(),
                 ]);
 
                 return;
@@ -178,17 +178,6 @@ class ValidateAndInstallServerJob implements ShouldBeEncrypted, ShouldQueue
                 'server_id' => $this->server->id,
                 'server_name' => $this->server->name,
             ]);
-
-            // Start proxy if needed
-            if (! $this->server->isBuildServer()) {
-                $proxyShouldRun = CheckProxy::run($this->server, true);
-                if ($proxyShouldRun) {
-                    // Ensure networks exist BEFORE dispatching async proxy startup
-                    // This prevents race condition where proxy tries to start before networks are created
-                    instant_remote_process(ensureProxyNetworksExist($this->server)->toArray(), $this->server, false);
-                    StartProxy::dispatch($this->server);
-                }
-            }
 
             // Mark validation as complete
             $this->server->update(['is_validating' => false]);
@@ -206,6 +195,7 @@ class ValidateAndInstallServerJob implements ShouldBeEncrypted, ShouldQueue
                 CheckAndStartSentinelJob::dispatch($this->server);
             }
 
+            $this->startProxy();
         } catch (\Throwable $e) {
             Log::error('ValidateAndInstallServer: Exception occurred', [
                 'server_id' => $this->server->id,
@@ -216,6 +206,32 @@ class ValidateAndInstallServerJob implements ShouldBeEncrypted, ShouldQueue
             $this->server->update([
                 'validation_logs' => 'An error occurred during validation: '.htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8'),
                 'is_validating' => false,
+            ]);
+        }
+    }
+
+    /**
+     * The server is valid even when the proxy cannot start (for example, another process uses port 80),
+     * so a proxy failure must not change the validation result.
+     */
+    private function startProxy(): void
+    {
+        if (! $this->server->isProxyShouldRun()) {
+            return;
+        }
+
+        try {
+            if (! CheckProxy::run($this->server, true)) {
+                return;
+            }
+            // Ensure networks exist BEFORE dispatching async proxy startup
+            // This prevents race condition where proxy tries to start before networks are created
+            instant_remote_process(ensureProxyNetworksExist($this->server)->toArray(), $this->server, false);
+            StartProxy::dispatch($this->server);
+        } catch (\Throwable $e) {
+            Log::warning('ValidateAndInstallServer: Proxy cannot start after validation', [
+                'server_id' => $this->server->id,
+                'error' => $e->getMessage(),
             ]);
         }
     }

@@ -13,6 +13,7 @@ use App\Models\Service;
 use App\Models\ServiceApplication;
 use App\Models\ServiceDatabase;
 use App\Services\Dns\ManagedDnsRecordCleanup;
+use App\Services\Dns\ResourceDnsRecords;
 use App\Support\ValidationPatterns;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Support\Collection;
@@ -83,6 +84,8 @@ class Index extends Component
 
     public $requiredPort = null;
 
+    public ?int $requestedPort = null;
+
     public ?string $fqdn = null;
 
     public bool $isGzipEnabled = false;
@@ -103,9 +106,8 @@ class Index extends Component
     protected $rules = [
         'humanName' => 'nullable',
         'description' => 'nullable',
-        'image' => 'required',
         'excludeFromStatus' => 'required|boolean',
-        'publicPort' => 'nullable|integer|min:1|max:65535',
+        'publicPort' => 'nullable|required_if:isPublic,true|integer|min:1|max:65535',
         'publicPortTimeout' => 'nullable|integer|min:1',
         'isPublic' => 'required|boolean',
         'isLogDrainEnabled' => 'required|boolean',
@@ -121,6 +123,10 @@ class Index extends Component
     protected $validationAttributes = [
         'certificateResolverMode' => 'certificate resolver',
         'certificateResolverName' => 'certificate resolver name',
+    ];
+
+    protected $messages = [
+        'publicPort.required_if' => 'The Public Port is required when the database is public.',
     ];
 
     public function mount(
@@ -168,8 +174,6 @@ class Index extends Component
                 return;
             }
             $this->parameters = get_route_parameters();
-            $this->query = request()->query();
-            $this->currentRoute = request()->route()->getName();
             $project = currentTeam()
                 ->projects()
                 ->select('id', 'uuid', 'team_id')
@@ -181,32 +185,12 @@ class Index extends Component
                 ->firstOrFail();
             $this->service = $environment->services()->whereUuid($this->parameters['service_uuid'])->firstOrFail();
             $this->authorize('view', $this->service);
-            if (in_array($this->currentRoute, ['project.service.index', 'project.service.index.advanced'], true)) {
-                return redirect()->route(
-                    'project.service.configuration',
-                    collect($this->parameters)->except('stack_service_uuid')->all(),
-                );
-            }
-            $service = $this->service->applications()->whereUuid($this->parameters['stack_service_uuid'])->first();
-            if ($service) {
-                $this->serviceApplication = $service;
-                $this->resourceType = 'application';
-                $this->serviceApplication->getFilesFromServer();
-                $this->initializeApplicationProperties();
-            } else {
-                $this->serviceDatabase = $this->service->databases()->whereUuid($this->parameters['stack_service_uuid'])->first();
-                if (! $this->serviceDatabase) {
-                    return redirect()->route('project.service.configuration', [
-                        'project_uuid' => $this->parameters['project_uuid'],
-                        'environment_uuid' => $this->parameters['environment_uuid'],
-                        'service_uuid' => $this->parameters['service_uuid'],
-                    ]);
-                }
-                $this->resourceType = 'database';
-                $this->serviceDatabase->getFilesFromServer();
-                $this->initializeDatabaseProperties();
-            }
-            $this->s3s = $this->serviceTeamS3Storages();
+
+            // The settings of a stack service open in a modal on the configuration page.
+            return redirect()->route(
+                'project.service.configuration',
+                collect($this->parameters)->except('stack_service_uuid')->all(),
+            );
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
@@ -338,6 +322,11 @@ class Index extends Component
                 ->except('database_uuid')
                 ->all();
 
+            // The application has no public port, so the proxy of a public database must not keep forwarding to it.
+            if ($serviceDatabase->is_public) {
+                StopDatabaseProxy::run($serviceDatabase);
+            }
+
             $serviceApplication = DB::transaction(function () use ($service, $serviceDatabase) {
                 $serviceApplication = $service->applications()->create([
                     'name' => $serviceDatabase->name,
@@ -394,6 +383,12 @@ class Index extends Component
                 }
                 $this->persistPublicAccess();
                 StartDatabaseProxy::run($this->serviceDatabase);
+                if (! $this->serviceDatabase->is_public) {
+                    $this->isPublic = false;
+                    $this->dispatch('error', "Public port {$this->publicPort} is already in use on the server.");
+
+                    return;
+                }
                 $this->db_url_public = $this->serviceDatabase->getServiceDatabaseUrl();
                 $this->dispatch('success', 'Database is now publicly accessible.');
             } else {
@@ -429,7 +424,7 @@ class Index extends Component
     {
         try {
             $this->authorize('update', $this->serviceDatabase);
-            $this->validate();
+            $this->validate($this->rulesFor($this->serviceDatabase));
             $this->syncDatabaseData(true);
             $changedFields = auditChangedFields($this->serviceDatabase);
             $this->serviceDatabase->save();
@@ -492,6 +487,16 @@ class Index extends Component
         }
     }
 
+    /**
+     * A compose service that has only a `build` key has no image, so its image stays optional.
+     *
+     * @return array<string, mixed>
+     */
+    private function rulesFor(ServiceApplication|ServiceDatabase $persistedPart): array
+    {
+        return [...$this->rules, 'image' => filled($persistedPart->image) ? 'required' : 'nullable'];
+    }
+
     private function validateCertificateResolver(): void
     {
         $this->validate([
@@ -538,27 +543,6 @@ class Index extends Component
             $this->serviceApplication->save();
             $this->auditServiceSubResourceUpdate($this->serviceApplication, $changedFields);
             $this->dispatch('success', 'Settings saved.');
-        } catch (\Throwable $e) {
-            return handleError($e, $this);
-        }
-    }
-
-    public function instantSaveApplicationAdvanced()
-    {
-        try {
-            $this->authorize('update', $this->serviceApplication);
-            if (! $this->serviceApplication->service->destination->server->isLogDrainEnabled()) {
-                $this->isLogDrainEnabled = false;
-                $this->dispatch('error', 'Log drain is not enabled on the server. Please enable it first.');
-
-                return;
-            }
-            $this->validateCertificateResolver();
-            $this->syncApplicationData(true);
-            $changedFields = auditChangedFields($this->serviceApplication);
-            $this->serviceApplication->save();
-            $this->auditServiceSubResourceUpdate($this->serviceApplication, $changedFields);
-            $this->dispatch('success', 'You need to restart the service for the changes to take effect.');
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
@@ -650,7 +634,7 @@ class Index extends Component
         try {
             $persistedApplication = $this->serviceApplication->fresh();
             $previousDnsHostnames = app(ManagedDnsRecordCleanup::class)->hostnamesOf($persistedApplication);
-            $previousEditableUrls = $persistedApplication->url;
+            $previousServiceDnsHostnames = array_keys(app(ResourceDnsRecords::class)->hostnameUsers($this->service));
             $previousFqdn = $persistedApplication->fqdn;
             $previousPortOverrides = $persistedApplication->domain_port_overrides;
             $this->authorize('update', $this->serviceApplication);
@@ -689,8 +673,9 @@ class Index extends Component
                             continue;
                         }
 
-                        if ($this->serviceApplication->portRequiresConfirmation($fqdn, $requiredPort, $previousEditableUrls)) {
+                        if ($this->serviceApplication->portRequiresConfirmation($fqdn, $requiredPort)) {
                             $this->requiredPort = $requiredPort;
+                            $this->requestedPort = ServiceApplication::extractPortFromUrl($fqdn);
                             $this->showPortWarningModal = true;
                             $this->serviceApplication->fqdn = $previousFqdn;
                             $this->serviceApplication->domain_port_overrides = $previousPortOverrides;
@@ -703,12 +688,13 @@ class Index extends Component
                 $this->forceRemovePort = false;
             }
 
-            $this->validate();
+            $this->validate($this->rulesFor($persistedApplication));
             $changedFields = auditChangedFields($this->serviceApplication);
             $this->serviceApplication->save();
             $this->auditServiceSubResourceUpdate($this->serviceApplication, $changedFields);
             $this->serviceApplication->refresh();
             app(ManagedDnsRecordCleanup::class)->queueReleaseOfRemovedHostnames($this->serviceApplication, $previousDnsHostnames, $this->service->team()->id);
+            app(ResourceDnsRecords::class)->queueAutomaticRecords($this->service, $previousServiceDnsHostnames);
             $this->syncApplicationData(false);
             updateCompose($this->serviceApplication);
             if (str($this->serviceApplication->fqdn)->contains(',')) {

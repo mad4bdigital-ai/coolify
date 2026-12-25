@@ -8,6 +8,7 @@ use App\Models\InstanceSettings;
 use App\Models\OauthSetting;
 use App\Models\Team;
 use App\Models\User;
+use Database\Seeders\OauthSettingSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Once;
 use Livewire\Livewire;
@@ -38,22 +39,6 @@ beforeEach(function () {
     OauthSetting::create(['provider' => 'bitbucket']);
 });
 
-it('keeps every oauth provider on one page', function () {
-    actingAsInstanceAdmin();
-
-    $this->withoutMiddleware(DecideWhatToDoWithUser::class)
-        ->get(route('settings.oauth'))
-        ->assertSuccessful()
-        ->assertSee('Authentication')
-        ->assertSee('Registration')
-        ->assertSee('Authentik')
-        ->assertSee('Bitbucket')
-        ->assertSee('OpenID Connect')
-        ->assertSee('Disable password registration when OAuth is enabled')
-        ->assertSee('Client secret')
-        ->assertDontSee(route('settings.oauth.provider', 'authentik'), false);
-});
-
 it('lists openid connect before the other oauth providers', function () {
     actingAsInstanceAdmin();
 
@@ -78,28 +63,6 @@ it('auto saves registration policy', function () {
     expect(instanceSettings()->fresh()->disable_registration_when_oauth_enabled)->toBeTrue();
 });
 
-it('shows oidc fields with a naked okta issuer url example', function () {
-    actingAsInstanceAdmin();
-
-    $this->withoutMiddleware(DecideWhatToDoWithUser::class)
-        ->get(route('settings.oauth'))
-        ->assertSuccessful()
-        ->assertSee('OpenID Connect')
-        ->assertSee('https://example.okta.com', false)
-        ->assertDontSee('/oauth2/default', false);
-});
-
-it('shows oidc option checkboxes', function () {
-    actingAsInstanceAdmin();
-
-    $this->withoutMiddleware(DecideWhatToDoWithUser::class)
-        ->get(route('settings.oauth'))
-        ->assertSuccessful()
-        ->assertSee('Allow OIDC user creation')
-        ->assertSee('Require verified email')
-        ->assertSee('Use PKCE');
-});
-
 it('does not show unknown oauth providers', function () {
     actingAsInstanceAdmin();
 
@@ -109,6 +72,8 @@ it('does not show unknown oauth providers', function () {
 });
 
 it('defaults oidc user creation and verified email requirement to enabled', function () {
+    OauthSetting::query()->delete();
+    (new OauthSettingSeeder)->run();
     $setting = OauthSetting::where('provider', 'oidc')->first();
 
     expect($setting->allow_registration)->toBeTrue()
@@ -182,6 +147,35 @@ it('validates oidc url fields before saving', function (string $field, string $v
     'non-http redirect uri' => ['redirect_uri', 'javascript:alert(1)'],
     'invalid issuer url' => ['base_url', 'not-a-url'],
     'non-http issuer url' => ['base_url', 'ftp://idp.example.com'],
+]);
+
+it('rejects a redirect uri that does not point to the provider callback route', function (string $redirectUri) {
+    actingAsInstanceAdmin();
+
+    Livewire::test(SettingsOauth::class, ['provider' => 'authentik'])
+        ->set('oauth_settings_map.authentik.redirect_uri', $redirectUri)
+        ->call('submit')
+        ->assertHasErrors(['oauth_settings_map.authentik.redirect_uri']);
+
+    expect(OauthSetting::where('provider', 'authentik')->first()->redirect_uri)->toBeNull();
+})->with([
+    'swapped segments' => ['https://coolify.example.com/auth/callback/authentik'],
+    'other provider' => ['https://coolify.example.com/auth/github/callback'],
+    'no path' => ['https://coolify.example.com'],
+]);
+
+it('accepts a redirect uri on the provider callback route', function (string $redirectUri) {
+    actingAsInstanceAdmin();
+
+    Livewire::test(SettingsOauth::class, ['provider' => 'authentik'])
+        ->set('oauth_settings_map.authentik.redirect_uri', $redirectUri)
+        ->call('submit')
+        ->assertHasNoErrors();
+
+    expect(OauthSetting::where('provider', 'authentik')->first()->redirect_uri)->toBe($redirectUri);
+})->with([
+    'callback route' => ['https://coolify.example.com/auth/authentik/callback'],
+    'trailing slash' => ['https://coolify.example.com/auth/authentik/callback/'],
 ]);
 
 it('does not enable oidc without required fields', function () {
@@ -263,3 +257,25 @@ it('stores instance authentication audit events without the admin current team',
         ->assertDontSee($instanceAdmin->email)
         ->assertDontSee($event->description);
 });
+
+it('refuses oauth provider actions after the user lost the instance admin role without returning the stored secret', function (string $method, array $params) {
+    $user = actingAsInstanceAdmin();
+    $component = Livewire::test(SettingsOauth::class, ['provider' => 'oidc']);
+
+    OauthSetting::where('provider', 'oidc')->first()->update([
+        'client_id' => 'rotated-client-id',
+        'client_secret' => 'rotated-oauth-client-secret',
+    ]);
+    $user->teams()->updateExistingPivot(0, ['role' => 'member']);
+    $user->unsetRelation('teams');
+
+    $component->call($method, ...$params)->assertForbidden();
+
+    expect(json_encode($component->get('oauth_settings_map')))
+        ->not->toContain('rotated-oauth-client-secret')
+        ->not->toContain('rotated-client-id');
+})->with([
+    'toggleProvider' => ['toggleProvider', ['oidc']],
+    'instantSave' => ['instantSave', ['oidc']],
+    'submit' => ['submit', []],
+]);

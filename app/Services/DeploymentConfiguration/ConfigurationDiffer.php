@@ -50,8 +50,15 @@ class ConfigurationDiffer
             }
 
             $item = $current ?? $previous;
-            $sensitive = (bool) data_get($item, 'sensitive', false);
             $type = $previous === null ? 'added' : ($current === null ? 'removed' : 'changed');
+            // A value is hidden when either snapshot hides it. A removed environment variable may
+            // have been locked after the previous deployment, which no snapshot records, so its
+            // old value is hidden too. Environment variables are matched by key, so the same holds
+            // when the key now belongs to another variable: the deployed one was deleted or renamed.
+            $sensitive = (bool) data_get($previous, 'sensitive', false)
+                || (bool) data_get($current, 'sensitive', false)
+                || (data_get($item, 'section') === 'environment'
+                    && ($type === 'removed' || ($type === 'changed' && ! $this->isSameEnvironmentVariable($previous, $current))));
             $displaySummary = $sensitive && $type === 'changed' ? 'Changed' : null;
             $diffMode = data_get($item, 'diff_mode', 'default');
 
@@ -103,6 +110,20 @@ class ConfigurationDiffer
         }
 
         return ConfigurationDiff::fromChanges($changes);
+    }
+
+    /**
+     * Whether both snapshots describe the same environment variable. Snapshots taken before
+     * the variable uuid was recorded cannot prove it, so they count as a different variable.
+     *
+     * @param  array<string, mixed>  $previous
+     * @param  array<string, mixed>  $current
+     */
+    private function isSameEnvironmentVariable(array $previous, array $current): bool
+    {
+        $previousUuid = data_get($previous, 'variable_uuid');
+
+        return $previousUuid !== null && $previousUuid === data_get($current, 'variable_uuid');
     }
 
     /**

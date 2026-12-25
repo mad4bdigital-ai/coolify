@@ -2,7 +2,10 @@
 
 namespace App\Actions\Server;
 
+use App\Enums\ApplicationDeploymentStatus;
+use App\Models\ApplicationDeploymentQueue;
 use App\Models\Server;
+use App\Services\RcloneTransfer;
 use App\Support\Actions\UniqueUntilProcessingJobDecorator;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
@@ -40,6 +43,11 @@ class CleanupDocker implements ShouldBeUnique
      * window. The scheduled cleanup still runs.
      */
     public const STOP_CLEANUP_COOLDOWN = 3600;
+
+    /**
+     * Cleanup log command of the entry that records a skipped build cache prune.
+     */
+    public const BUILD_CACHE_KEPT_LOG_COMMAND = 'docker builder prune, docker buildx prune';
 
     public int $jobTries = 1;
 
@@ -84,6 +92,29 @@ class CleanupDocker implements ShouldBeUnique
     }
 
     /**
+     * The deployment that is queued or running on the server (as target or build server), if any.
+     * Pruning the build caches fails a build that uses them, so the cleanup keeps them while such a
+     * deployment exists. A deployment that wrote no log for longer than the deployment timeout is
+     * stuck and does not count.
+     */
+    public static function activeDeployment(Server $server): ?ApplicationDeploymentQueue
+    {
+        return ApplicationDeploymentQueue::query()
+            ->where(fn ($query) => $query->where('server_id', $server->id)->orWhere('build_server_id', $server->id))
+            ->whereIn('status', [ApplicationDeploymentStatus::QUEUED->value, ApplicationDeploymentStatus::IN_PROGRESS->value])
+            ->where('updated_at', '>=', now()->subSeconds($server->settings->dynamic_timeout ?? 3600))
+            ->first(['id', 'deployment_uuid']);
+    }
+
+    /**
+     * The reason the build cache was kept, read from a cleanup log, if it was kept.
+     */
+    public static function buildCacheKeptReason(array $cleanupLog): ?string
+    {
+        return collect($cleanupLog)->firstWhere('command', self::BUILD_CACHE_KEPT_LOG_COMMAND)['output'] ?? null;
+    }
+
+    /**
      * Cleanup after a resource stop: skipped when a cleanup ran recently, and the queued run
      * only cleans when the disk usage is at or above the server cleanup threshold.
      */
@@ -120,7 +151,11 @@ class CleanupDocker implements ShouldBeUnique
         ];
     }
 
-    public function handle(Server $server, bool $deleteUnusedVolumes = false, bool $deleteUnusedNetworks = false, bool $onlyAboveThreshold = false)
+    /**
+     * @param  bool  $pruneBuildCacheDuringDeployment  Also prune the build caches while a deployment is active
+     *                                                 (a manual cleanup). Otherwise they stay until the next run.
+     */
+    public function handle(Server $server, bool $deleteUnusedVolumes = false, bool $deleteUnusedNetworks = false, bool $onlyAboveThreshold = false, bool $pruneBuildCacheDuringDeployment = false)
     {
         $this->deadline = now()->getTimestamp() + self::REMOTE_COMMANDS_DEADLINE;
 
@@ -131,13 +166,7 @@ class CleanupDocker implements ShouldBeUnique
             }
         }
         $helperImageVersion = getHelperVersion();
-        $helperImage = coolifyHelperImage();
-        $helperImageWithVersion = "$helperImage:$helperImageVersion";
-        $helperImageWithoutPrefix = 'coollabsio/coolify-helper';
-        $helperImageWithoutPrefixVersion = "coollabsio/coolify-helper:$helperImageVersion";
-        $buildxMetadataVolume = isDev() && $server->isLocalhost()
-            ? 'coolify-buildx'
-            : '$HOME/.docker/buildx';
+        $helperImageWithVersion = coolifyHelperImage().":$helperImageVersion";
 
         $cleanupLog = [];
 
@@ -163,11 +192,20 @@ class CleanupDocker implements ShouldBeUnique
         $commands = [
             $this->buildContainerPruneCommand(),
             $imagePruneCmd,
-            'docker builder prune -af',
-            "docker run --rm -v {$buildxMetadataVolume}:/root/.docker/buildx -v /var/run/docker.sock:/var/run/docker.sock {$helperImageWithVersion} docker buildx prune --builder coolify-railpack -af 2>/dev/null || true",
-            "docker images --filter before=$helperImageWithVersion --filter reference=$helperImage | grep $helperImage | awk '{print $3}' | xargs -r docker rmi -f",
-            "docker images --filter before=$helperImageWithoutPrefixVersion --filter reference=$helperImageWithoutPrefix | grep $helperImageWithoutPrefix | awk '{print $3}' | xargs -r docker rmi -f",
         ];
+
+        $activeDeployment = $pruneBuildCacheDuringDeployment ? null : self::activeDeployment($server);
+        if (! $activeDeployment) {
+            $commands[] = 'docker builder prune -af';
+            $commands[] = railpackBuilderHelperCommand(railpackBuildxMetadataVolume($server), $helperImageWithVersion, railpackBuilderPruneScript());
+        } else {
+            $cleanupLog[] = [
+                'command' => self::BUILD_CACHE_KEPT_LOG_COMMAND,
+                'output' => 'Skipped: the build cache was not pruned because deployment '.$activeDeployment->deployment_uuid.' is queued or running on this server.',
+            ];
+        }
+
+        $commands[] = $this->buildCoolifyImageCleanupCommand($helperImageVersion);
 
         if ($deleteUnusedVolumes) {
             $commands[] = 'docker volume prune -af';
@@ -182,7 +220,7 @@ class CleanupDocker implements ShouldBeUnique
             if ($commandOutput !== null) {
                 $cleanupLog[] = [
                     'command' => $command,
-                    'output' => $commandOutput,
+                    'output' => remove_iip($commandOutput),
                 ];
             }
         }
@@ -222,6 +260,40 @@ class CleanupDocker implements ShouldBeUnique
     }
 
     /**
+     * Build a command that removes unused images of the Coolify helper, realtime and sentinel,
+     * from any registry. They have the coolify.managed=true label, so the generic image prune
+     * skips them. The current helper version stays, and docker rmi (without -f) keeps images
+     * that a container uses, for example the running sentinel.
+     */
+    private function buildCoolifyImageCleanupCommand(string $helperImageVersion): string
+    {
+        $escapedHelperVersion = preg_replace('/([.\\\\+*?\[\]^$(){}|])/', '\\\\$1', $helperImageVersion);
+
+        return "docker images --format '{{.Repository}}:{{.Tag}}' | ".
+            "grep -E '(^|/)coollabsio/(coolify-helper|coolify-realtime|sentinel):' | ".
+            "grep -v -E ':<none>$|(^|/)coollabsio/coolify-helper:{$escapedHelperVersion}$' | ".
+            'xargs -r docker rmi 2>/dev/null || true';
+    }
+
+    /**
+     * Pattern that matches an image reference as `docker images` lists it, with any registry prefix.
+     * An image pulled by digest is listed as repo@digest, so its digest identifies it.
+     */
+    private static function imageListPattern(string $image): string
+    {
+        $escape = fn (string $value) => preg_replace('/([.\\\\+*?\[\]^$(){}|])/', '\\\\$1', $value);
+
+        if (str_contains($image, '@')) {
+            return '@'.$escape(substr($image, strrpos($image, '@') + 1)).'$';
+        }
+
+        $name = preg_replace('#^[^/]*[.:][^/]*/|^localhost/#', '', $image);
+        $name = preg_replace('#^library/#', '', $name);
+
+        return '(^|/)'.$escape(str_contains(basename($name), ':') ? $name : "{$name}:latest").'$';
+    }
+
+    /**
      * Build a docker image prune command that excludes application image repositories.
      *
      * Since docker image prune doesn't support excluding by repository name directly,
@@ -250,23 +322,28 @@ class CleanupDocker implements ShouldBeUnique
         $escapedHelperVersion = preg_replace('/([.\\\\+*?\[\]^$(){}|])/', '\\\\$1', $helperImageVersion);
         $infraExcludePattern = "(^|/)coollabsio/coolify-helper:{$escapedHelperVersion}$";
 
+        // Keep the current rclone image of storage transfers (SFTP backups), so each backup does not pull it again.
+        $infraExcludePattern = "({$infraExcludePattern})|(".self::imageListPattern(RcloneTransfer::image()).')';
+
         // Delete unused images that:
         // - Are not application images (don't match app repos)
         // - Are not current Coolify helper image (any registry)
         // - Don't have coolify.managed=true label
         // Images in use by containers will fail silently with docker rmi
         // Pattern matches both uuid:tag and uuid_servicename:tag (Docker Compose with build)
+        // Images pulled by digest have no tag and are not dangling, so they are listed as repo@digest
         $grepCommands = "grep -v '<none>'";
 
         // Add application repo exclusion if there are applications
         if ($applicationImageRepos->isNotEmpty()) {
-            $grepCommands .= " | grep -v -E '^({$appExcludePatterns})[_:].+'";
+            // The repository names come from application data, so quote the pattern for the shell.
+            $grepCommands .= ' | grep -v -E '.escapeshellarg("^({$appExcludePatterns})[_:@].+");
         }
 
         // Add infrastructure image exclusion (matches any registry prefix)
-        $grepCommands .= " | grep -v -E '{$infraExcludePattern}'";
+        $grepCommands .= ' | grep -v -E '.escapeshellarg($infraExcludePattern);
 
-        $commands[] = "docker images --format '{{.Repository}}:{{.Tag}}' | ".
+        $commands[] = "docker images --digests --format '{{if eq .Tag \"<none>\"}}{{.Repository}}@{{.Digest}}{{else}}{{.Repository}}:{{.Tag}}{{end}}' | ".
             $grepCommands.' | '.
             "xargs -r -I {} sh -c 'docker inspect --format \"{{index .Config.Labels \\\"coolify.managed\\\"}}\" \"{}\" 2>/dev/null | grep -q true || docker rmi \"{}\" 2>/dev/null' || true";
 
@@ -292,72 +369,89 @@ class CleanupDocker implements ShouldBeUnique
 
         $disableRetention = $server->settings->disable_application_image_retention ?? false;
 
-        // Image of each container, keyed by container name
+        // Images that a container uses, running or stopped
         $containerImages = collect(explode("\n", $this->runRemoteCommand("docker ps -a --format '{{.Names}}#{{.Image}}' 2>/dev/null || true", $server) ?? ''))
             ->filter()
-            ->mapWithKeys(function (string $line) {
-                [$name, $image] = array_pad(explode('#', $line, 2), 2, '');
+            ->map(fn (string $line) => array_pad(explode('#', $line, 2), 2, '')[1])
+            ->unique();
 
-                return [$name => $image];
-            });
-
-        $serverImages = collect(explode("\n", $this->runRemoteCommand("docker images --format '{{.Repository}}#{{.Tag}}#{{.CreatedAt}}' 2>/dev/null || true", $server) ?? ''))
+        // An image pulled by digest has no tag, so it is listed and removed as repo@digest.
+        // docker ps can show the image of a container as its short image ID (for example an image
+        // pulled by digest with the containerd image store), so the ID also marks an image in use.
+        $serverImages = collect(explode("\n", $this->runRemoteCommand("docker images --format '{{.Repository}}#{{.Tag}}#{{.CreatedAt}}#{{.Digest}}#{{.ID}}' --digests 2>/dev/null || true", $server) ?? ''))
             ->filter()
             ->map(function (string $line) {
-                [$repository, $tag, $createdAt] = array_pad(explode('#', $line, 3), 3, '');
+                [$repository, $tag, $createdAt, $digest, $id] = array_pad(explode('#', $line, 5), 5, '');
+                $isTagged = $tag !== '' && $tag !== '<none>';
 
                 return [
                     'repository' => $repository,
                     'tag' => $tag,
                     'created_at' => $createdAt,
-                    'image_ref' => "{$repository}:{$tag}",
+                    'id' => $id,
+                    'image_ref' => match (true) {
+                        $isTagged => "{$repository}:{$tag}",
+                        str_starts_with($digest, 'sha256:') => "{$repository}@{$digest}",
+                        default => null,
+                    },
                 ];
             })
-            ->filter(fn ($image) => $image['tag'] !== '' && $image['tag'] !== '<none>');
+            ->filter(fn ($image) => $image['image_ref'] !== null && $image['repository'] !== '<none>');
+
+        // A deployment starts the containers of its new images only after the build or pull,
+        // so the images of an application with a queued or running deployment all stay.
+        $deployingApplicationIds = ApplicationDeploymentQueue::query()
+            ->whereIn('application_id', $applications->map(fn ($application) => (string) $application->id))
+            ->whereIn('status', [ApplicationDeploymentStatus::QUEUED->value, ApplicationDeploymentStatus::IN_PROGRESS->value])
+            ->where('updated_at', '>=', now()->subSeconds($server->settings->dynamic_timeout ?? 3600))
+            ->pluck('application_id');
 
         $imagesToDelete = collect();
 
         foreach ($applications as $application) {
-            $imagesToKeep = $disableRetention ? 0 : ($application->settings->docker_images_to_keep ?? 2);
-            $imageRepository = $application->docker_registry_image_name ?? $application->uuid;
-
-            // Tag of the image of the running container (named after the application uuid)
-            $currentTag = preg_match('/:([^:]+)$/', $containerImages->get($application->uuid, ''), $matches) ? $matches[1] : '';
-
-            // Matches both uuid:tag and uuid_servicename:tag (Docker Compose with build), like
-            // the docker images --filter reference='<repository>*' filter
-            $images = $serverImages->filter(fn ($image) => str_starts_with($image['repository'], $imageRepository)
-                && ! str_contains(substr($image['repository'], strlen($imageRepository)), '/'));
-
-            if ($images->isEmpty()) {
+            if ($deployingApplicationIds->contains((string) $application->id)) {
                 continue;
             }
 
-            // Separate images into categories
-            // PR images (pr-*) are always deleted
-            // Build images (*-build) are cleaned up to match retained regular images
-            $prImages = $images->filter(fn ($image) => str_starts_with($image['tag'], 'pr-'));
-            $buildImages = $images->filter(fn ($image) => ! str_starts_with($image['tag'], 'pr-') && str_ends_with($image['tag'], '-build'));
-            $regularImages = $images->filter(fn ($image) => ! str_starts_with($image['tag'], 'pr-') && ! str_ends_with($image['tag'], '-build'));
+            $imagesToKeep = $disableRetention ? 0 : ($application->settings->docker_images_to_keep ?? 2);
+            $imageRepository = $application->docker_registry_image_name ?? $application->uuid;
 
-            // Filter out current running image from regular images and sort by creation date
-            $sortedRegularImages = $regularImages
-                ->filter(fn ($image) => $image['tag'] !== $currentTag)
-                ->sortByDesc('created_at')
-                ->values();
+            // Matches both uuid:tag and uuid_servicename:tag (Docker Compose with build), like
+            // the docker images --filter reference='<repository>*' filter. Each repository (the
+            // application, or one Docker Compose service) has its own retention.
+            $repositories = $serverImages
+                ->filter(fn ($image) => str_starts_with($image['repository'], $imageRepository)
+                    && ! str_contains(substr($image['repository'], strlen($imageRepository)), '/'))
+                ->groupBy('repository');
 
-            // Clean up build images (-build suffix) that don't correspond to retained regular images
-            // Build images are intermediate artifacts (e.g. Nixpacks) not used by running containers.
-            // If a build is in progress, docker rmi will fail silently since the image is in use.
-            $keptTags = $sortedRegularImages->take($imagesToKeep)->pluck('tag');
-            if ($currentTag !== '') {
-                $keptTags->push($currentTag);
+            foreach ($repositories as $images) {
+                // Images that a container uses
+                $currentImages = $images->filter(fn ($image) => $containerImages->contains($image['image_ref'])
+                    || ($image['id'] !== '' && $containerImages->contains($image['id'])));
+                $currentTags = $currentImages->pluck('tag');
+
+                // Separate images into categories
+                // PR images (pr-*) are always deleted
+                // Build images (*-build) are cleaned up to match retained regular images
+                $prImages = $images->filter(fn ($image) => str_starts_with($image['tag'], 'pr-'));
+                $buildImages = $images->filter(fn ($image) => ! str_starts_with($image['tag'], 'pr-') && str_ends_with($image['tag'], '-build'));
+                $regularImages = $images->filter(fn ($image) => ! str_starts_with($image['tag'], 'pr-') && ! str_ends_with($image['tag'], '-build'));
+
+                // Filter out the images in use from regular images and sort by creation date
+                $sortedRegularImages = $regularImages
+                    ->reject(fn ($image) => $currentImages->contains('image_ref', $image['image_ref']))
+                    ->sortByDesc('created_at')
+                    ->values();
+
+                // Clean up build images (-build suffix) that don't correspond to retained regular images
+                // Build images are intermediate artifacts (e.g. Nixpacks) not used by running containers.
+                $keptTags = $sortedRegularImages->take($imagesToKeep)->pluck('tag')->concat($currentTags);
+
+                $imagesToDelete = $imagesToDelete
+                    ->concat($prImages)
+                    ->concat($sortedRegularImages->skip($imagesToKeep))
+                    ->concat($buildImages->reject(fn ($image) => $keptTags->contains(preg_replace('/-build$/', '', $image['tag']))));
             }
-
-            $imagesToDelete = $imagesToDelete
-                ->concat($prImages)
-                ->concat($sortedRegularImages->skip($imagesToKeep))
-                ->concat($buildImages->reject(fn ($image) => $keptTags->contains(preg_replace('/-build$/', '', $image['tag']))));
         }
 
         // Images in use fail silently; docker rmi continues with the next image
@@ -365,7 +459,7 @@ class CleanupDocker implements ShouldBeUnique
             $deleteOutput = $this->runRemoteCommand($deleteCommand, $server);
             $cleanupLog[] = [
                 'command' => $deleteCommand,
-                'output' => $deleteOutput ?? 'Images removed or were in use',
+                'output' => remove_iip($deleteOutput ?? 'Images removed or were in use'),
             ];
         }
 

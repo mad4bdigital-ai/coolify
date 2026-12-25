@@ -17,10 +17,11 @@ class GitlabAppPolicy
 
     /**
      * Determine whether the user can view the model.
+     * A public source (the seeded Public GitLab) holds no credentials, so every user can use it.
      */
     public function view(User $user, GitlabApp $gitlabApp): bool
     {
-        if ($gitlabApp->is_system_wide) {
+        if ($gitlabApp->is_system_wide || $gitlabApp->is_public) {
             return true;
         }
 
@@ -33,6 +34,14 @@ class GitlabAppPolicy
     public function create(User $user): bool
     {
         return $user->isAdmin();
+    }
+
+    /**
+     * Determine whether the user can make a Gitlab App available to every team on the instance.
+     */
+    public function makeSystemWide(User $user): bool
+    {
+        return $user->canAccessSystemResources();
     }
 
     /**

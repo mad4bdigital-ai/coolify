@@ -3,8 +3,10 @@
 namespace App\Livewire\Project\Database;
 
 use App\Models\ScheduledDatabaseBackup;
+use App\Models\ScheduledDatabaseBackupExecution;
 use App\Models\ServiceDatabase;
 use App\Traits\ListensToTeamChannel;
+use App\Traits\PreparesBackupDownloads;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Support\Collection;
 use Livewire\Component;
@@ -13,6 +15,7 @@ class BackupExecutions extends Component
 {
     use AuthorizesRequests;
     use ListensToTeamChannel;
+    use PreparesBackupDownloads;
 
     public ?ScheduledDatabaseBackup $backup = null;
 
@@ -38,6 +41,11 @@ class BackupExecutions extends Component
 
     public $delete_backup_sftp = false;
 
+    /**
+     * @var array{known: array<int, string>, locked: array<int, string>}|null
+     */
+    private ?array $messageRedactionSecrets = null;
+
     public function getListeners(): array
     {
         return $this->teamChannelListeners([
@@ -48,7 +56,7 @@ class BackupExecutions extends Component
     public function cleanupFailed()
     {
         try {
-            $this->authorize('manageBackups', $this->database);
+            $this->authorize('delete', $this->database);
             if ($this->backup) {
                 $this->backup->executions()->where('status', 'failed')->delete();
                 $this->refreshBackupExecutions();
@@ -62,11 +70,10 @@ class BackupExecutions extends Component
     public function cleanupDeleted()
     {
         try {
-            $this->authorize('manageBackups', $this->database);
+            $this->authorize('delete', $this->database);
             if ($this->backup) {
-                $deletedCount = $this->backup->executions()->where('local_storage_deleted', true)->count();
+                $deletedCount = $this->backup->executions()->where('local_storage_deleted', true)->withoutLiveS3Copies()->delete();
                 if ($deletedCount > 0) {
-                    $this->backup->executions()->where('local_storage_deleted', true)->delete();
                     $this->refreshBackupExecutions();
                     $this->dispatch('success', "Cleaned up {$deletedCount} backup entries deleted from local storage.");
                 } else {
@@ -81,7 +88,7 @@ class BackupExecutions extends Component
     public function deleteBackup($executionId, $password, $selectedActions = [])
     {
         try {
-            $this->authorize('manageBackups', $this->database);
+            $this->authorize('delete', $this->database);
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
@@ -109,12 +116,8 @@ class BackupExecutions extends Component
                 deleteBackupsLocally($execution->filename, $server, throwError: true);
             }
 
-            if ($deleteFromS3 && $execution->s3_uploaded && ! $execution->s3_storage_deleted) {
-                if (! $execution->scheduledDatabaseBackup->s3) {
-                    throw new \RuntimeException('The S3 storage is unavailable.');
-                }
-
-                deleteBackupsS3($execution->filename, $execution->scheduledDatabaseBackup->s3);
+            if ($deleteFromS3) {
+                $execution->deleteS3Copies();
             }
 
             $execution->delete();
@@ -130,9 +133,30 @@ class BackupExecutions extends Component
         return true;
     }
 
-    public function download_file($exeuctionId)
+    protected function authorizeBackupDownload(): void
     {
-        return redirect()->route('download.backup', $exeuctionId);
+        $this->authorize('manageBackups', $this->database);
+    }
+
+    public function download_file($executionId): void
+    {
+        try {
+            $this->authorizeBackupDownload();
+            $execution = $this->backup->executions()->whereKey($executionId)->first();
+            if (! $execution) {
+                $this->dispatch('error', 'Backup execution not found.');
+
+                return;
+            }
+
+            $this->prepareBackupDownload(
+                $execution->local_storage_deleted ? null : $this->server(),
+                $execution->filename,
+                route('download.backup', $execution->id),
+            );
+        } catch (\Throwable $e) {
+            handleError($e, $this);
+        }
     }
 
     public function refreshBackupExecutions(): void
@@ -199,6 +223,30 @@ class BackupExecutions extends Component
         $this->currentPage = intval($this->skip / $this->defaultTake) + 1;
     }
 
+    /**
+     * The output of an execution of this schedule with secrets hidden.
+     * The browser can call this method with any execution id, so the execution must belong to this schedule.
+     */
+    public function executionMessage(ScheduledDatabaseBackupExecution $execution): ?string
+    {
+        if (! $this->backup || (int) $execution->scheduled_database_backup_id !== (int) $this->backup->id || ! $this->canReadOutput()) {
+            return null;
+        }
+
+        return $execution->redactedMessage($this->messageRedactionSecrets ??= ScheduledDatabaseBackupExecution::messageRedactionSecretsFor($this->database));
+    }
+
+    /**
+     * Backup output can contain secrets, so only users who can read the secrets of the database may read it, as in the API.
+     * The secrets of a service database are those of its service.
+     */
+    public function canReadOutput(): bool
+    {
+        $resource = $this->database instanceof ServiceDatabase ? $this->database->service : $this->database;
+
+        return $resource && (auth()->user()?->can('viewSensitive', $resource) ?? false);
+    }
+
     public function mount(ScheduledDatabaseBackup $backup)
     {
         $this->backup = $backup;
@@ -207,7 +255,7 @@ class BackupExecutions extends Component
         $this->loadExecutions();
     }
 
-    public function server()
+    protected function server()
     {
         if ($this->database) {
             $server = null;
@@ -227,6 +275,8 @@ class BackupExecutions extends Component
 
     public function render()
     {
-        return view('livewire.project.database.backup-executions');
+        return view('livewire.project.database.backup-executions', [
+            's3Downloads' => $this->s3BackupDownloadsEnabled(),
+        ]);
     }
 }
