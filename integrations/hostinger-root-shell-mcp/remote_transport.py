@@ -10,6 +10,7 @@ import binascii
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import shlex
@@ -32,6 +33,7 @@ MAX_BYTES = 5 * 1024 * 1024
 BACKUP_SECONDS = 300
 BACKUP_MAX_BYTES = 4 * 1024**3
 BACKUP_DIRECTORY = Path(os.environ.get("MIGRATION_BACKUP_DIR", "/var/lib/mad4b/migration-backups"))
+RELEASE_ARTIFACT_DIR = Path(os.environ.get("RELEASE_ARTIFACTS_DIR", "/run/mad4b/release-artifacts"))
 
 
 def scope_for(target_id, scope_id, *, readback=False, managed=False):
@@ -1150,6 +1152,169 @@ async def production_install_signed_zip(
             "state": "DENIED",
             "reason": str(exc)[:120],
             "rolled_back": False,
+        }
+
+
+async def stage_release_zip_from_primary(
+    target_id: str,
+    scope_id: str,
+    filename: str,
+    expected_sha256: str,
+) -> dict:
+    """Stage one checksum-pinned release ZIP from the mounted release directory.
+
+    Reads only a regular non-symlink ZIP inside RELEASE_ARTIFACT_DIR, verifies
+    its SHA-256 locally before SCP, and verifies remote readback after atomic
+    placement inside the enrolled scope's upload directory. Never overwrites a
+    conflicting artifact or accepts caller-supplied paths.
+    """
+    contract = "mad4b.registry-stage-release-zip.v1"
+    try:
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
+            raise ValueError("invalid_filename_or_digest")
+        source_dir = RELEASE_ARTIFACT_DIR
+        if not source_dir.is_dir() or source_dir.is_symlink() or source_dir.resolve() != source_dir.absolute():
+            raise ValueError("release_directory_not_ready")
+        source_path = source_dir / filename
+        try:
+            fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            raise ValueError("release_artifact_missing") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_BYTES:
+                raise ValueError("release_artifact_invalid_size_or_type")
+            hasher = hashlib.sha256()
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if hasher.hexdigest() != expected_sha256:
+            raise ValueError("source_checksum_mismatch")
+        await assert_scope(target, scope)
+        parent = upload_dir(scope)
+        await ssh(target, "mkdir -p " + shlex.quote(parent))
+        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+            raise ValueError("destination_scope_mismatch")
+        destination = parent + "/" + filename
+        exists = await ssh(target, "test -f " + shlex.quote(destination) + " && echo exists || echo absent")
+        if exists == "exists":
+            digest = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
+            if digest != expected_sha256:
+                raise ValueError("conflicting_artifact_exists")
+            return {
+                "contract": contract,
+                "state": "READBACK_VERIFIED",
+                "idempotent": True,
+                "sha256": digest,
+                "target": target_id,
+                "scope": scope_id,
+                "remote_path": destination,
+            }
+        suffix = uuid.uuid4().hex
+        temp_remote = destination + ".upload-" + suffix
+        opts, dest = ssh_args(target)
+        await call([
+            "scp", "-B", "-P", str(target["port"] or 22),
+            *opts, str(source_path), dest + ":" + temp_remote,
+        ])
+        digest = (await ssh(target, "sha256sum " + shlex.quote(temp_remote))).split()[0]
+        if digest != expected_sha256:
+            raise ValueError("uploaded_checksum_mismatch")
+        await ssh(target, "mv -n " + shlex.quote(temp_remote) + " " + shlex.quote(destination))
+        digest = (await ssh(target, "sha256sum " + shlex.quote(destination))).split()[0]
+        if digest != expected_sha256:
+            raise ValueError("readback_checksum_mismatch")
+        return {
+            "contract": contract,
+            "state": "READBACK_VERIFIED",
+            "idempotent": False,
+            "sha256": expected_sha256,
+            "target": target_id,
+            "scope": scope_id,
+            "remote_path": destination,
+        }
+    except (OSError, ValueError, IndexError) as exc:
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "reason": str(exc)[:120],
+            "mutation_performed": False,
+        }
+
+
+async def issue_production_plugin_deploy_approval(
+    target_id: str,
+    scope_id: str,
+    plugin_slug: str,
+    filename: str,
+    expected_sha256: str,
+    approved_commit_sha: str,
+) -> dict:
+    """Verify production deploy preconditions and issue the bound approval token.
+
+    Read-only fail-closed gate: confirms an enrolled Production scope with
+    target.production_plugin_deploy_enabled=True, a valid /public_html root,
+    and a regular non-symlink staged ZIP matching expected_sha256 before
+    returning the exact approval_token required by production_install_signed_zip.
+    """
+    contract = "mad4b.registry-production-deploy-approval.v1"
+    try:
+        if not scope_id.endswith(":production") and ":production:" not in scope_id:
+            raise ValueError("production_scope_required")
+        if not PLUGIN_SLUG.fullmatch(plugin_slug):
+            raise ValueError("invalid_plugin_slug")
+        if not FILENAME.fullmatch(filename) or not filename.lower().endswith(".zip") or not SHA256.fullmatch(expected_sha256):
+            raise ValueError("invalid_filename_or_digest")
+        if not COMMIT_SHA.fullmatch(approved_commit_sha):
+            raise ValueError("invalid_commit_sha")
+        target, scope = scope_for(target_id, scope_id, managed=True)
+        if target.get("production_plugin_deploy_enabled") is not True:
+            raise ValueError("production_plugin_deploy_not_enrolled")
+        root = await assert_scope(target, scope)
+        if root.endswith("/staging") or not root.endswith("/public_html"):
+            raise ValueError("production_root_boundary_violation")
+        parent = upload_dir(scope)
+        if await ssh(target, "realpath " + shlex.quote(parent)) != parent:
+            raise ValueError("artifact_scope_mismatch")
+        artifact = parent + "/" + filename
+        is_regular = await ssh(
+            target,
+            "test -f " + shlex.quote(artifact) + " && test ! -L " + shlex.quote(artifact) + " && echo ok || echo missing",
+        )
+        if is_regular != "ok":
+            raise ValueError("staged_artifact_missing")
+        digest = (await ssh(target, "sha256sum " + shlex.quote(artifact))).split()[0]
+        if digest != expected_sha256:
+            raise ValueError("artifact_checksum_mismatch")
+        token = f"APPROVE_PRODUCTION_DEPLOY:{scope_id}:{approved_commit_sha}:{expected_sha256}"
+        return {
+            "contract": contract,
+            "state": "APPROVED",
+            "target": target_id,
+            "scope": scope_id,
+            "production_root": root,
+            "plugin_slug": plugin_slug,
+            "filename": filename,
+            "remote_path": artifact,
+            "sha256": digest,
+            "approved_commit_sha": approved_commit_sha,
+            "approval_token": token,
+            "mutation_performed": False,
+        }
+    except (OSError, ValueError, IndexError) as exc:
+        return {
+            "contract": contract,
+            "state": "DENIED",
+            "reason": str(exc)[:120],
+            "mutation_performed": False,
         }
 
 
