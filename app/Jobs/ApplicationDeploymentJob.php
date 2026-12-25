@@ -1322,22 +1322,6 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     }
 
     /**
-     * Parses the Compose file for this deployment and writes the volume warnings of the parser
-     * (for example an external volume that the resource does not use yet) to the deployment log.
-     *
-     * @return Collection<array-key, mixed>
-     */
-    private function parseComposeFileForDeployment(): Collection
-    {
-        $composeFile = collect($this->application->parse(pull_request_id: $this->pull_request_id, preview_id: data_get($this->preview, 'id'), commit: $this->commit));
-        foreach ($this->application->composeVolumeWarnings() as $warning) {
-            $this->application_deployment_queue->addLogEntry("Warning: {$warning}", 'stderr');
-        }
-
-        return $composeFile;
-    }
-
-    /**
      * Check resolved external volumes on the deployment destination while the
      * current containers are still running. Compose config is held in memory,
      * never written to the deployment log (it can contain runtime secrets).
